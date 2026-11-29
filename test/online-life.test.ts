@@ -10,7 +10,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { once } from 'node:events';
 import { fauxAssistantMessage as answer, fauxToolCall as call } from '@earendil-works/pi-ai';
 import { bilibiliReference } from '../packages/bilibili/index.js';
-import { xiaohongshuReference } from '../packages/xiaohongshu/index.js';
+import { xiaohongshuReference, xiaohongshuShareLink } from '../packages/xiaohongshu/index.js';
 import { PlatformNetwork, ReadingHistory, networkDefaults } from '../packages/online-reading/index.js';
 import { createPlugins } from './helpers.js';
 import { createPlugins as createAllPlugins } from '../src/plugins/index.js';
@@ -785,4 +785,81 @@ test('Bilibili card sharing requires explicit instance when multiple QQ adapters
     assert.deepEqual(sentTo, ['qq_alt']);
     assert.equal(store.actions().find(item => item.id === result.actionId)?.conversation, 'qq:901:group:100');
   } finally { store.close(); }
+});
+
+test('Xiaohongshu sharing sends the note link alone in one QQ message, with the token it needs to open, and preserves unknown outcomes', async t => {
+  fastClock(t);
+  const transport = xhsTransport();
+  const qqCalls: { action: string; args: Record<string, unknown> }[] = [];
+  let loseSend = false;
+  const f = fixture({
+    execute: async (action, args) => {
+      qqCalls.push({ action, args });
+      if (action === 'send_group_msg' || action === 'send_private_msg') {
+        if (loseSend) throw new Error('receipt lost');
+        return { message_id: action === 'send_group_msg' ? -101 : -202 };
+      }
+      return {};
+    },
+  });
+  try {
+    const xhs = await loadedPlugin(t, 'xiaohongshu', f.cfg, f.store, transport.fetcher);
+    f.plugins.install([...f.plugins.installed(), xhs]);
+    f.brain.thought.lifeOnly = false;
+    const tool = (name: string) => f.tools.current().find(item => item.name === name);
+    const run = async (name: string, args: Record<string, unknown> = {}) => {
+      const result = await tool(name)!.execute('test', args);
+      return JSON.parse((result.content[0] as { text: string }).text);
+    };
+    const sends = () => qqCalls.filter(call => call.action.startsWith('send_'));
+    const activities = () => f.plugins.activityPrompts(new Set(f.tools.current().map(item => item.name)));
+
+    assert.ok(tool('xhs_share'));
+    assert.ok(!f.reviewTools.current().some(item => item.name === 'xhs_share'));
+    assert.equal(f.plugins.chatTarget('xhs_share', { id: note, group_id: 100 }), 'qq:900:group:100');
+    assert.ok(activities().some(item => item.tools.includes('xhs_share')));
+
+    // Without the access token the link would not open for anyone, so nothing is sent.
+    await assert.rejects(run('xhs_share', { id: note, group_id: 100 }), /access token/);
+    assert.equal(sends().length, 0);
+
+    await run('xhs_browse');
+    const requestsAfterBrowse = transport.requests.length;
+    const shared = await run('xhs_share', { id: note, group_id: 100 });
+    const link = xiaohongshuShareLink(note, 'note-access-token');
+    assert.equal(shared.outcome, 'success'); assert.equal(shared.url, link); assert.equal(shared.title, 'Cloud painting');
+    assert.equal(shared.message_id, -101); assert.equal(transport.requests.length, requestsAfterBrowse, 'sharing asks nothing of Xiaohongshu');
+    assert.deepEqual(sends().at(-1), { action: 'send_group_msg', args: { group_id: 100, message: [{ type: 'text', data: { text: link } }] } });
+    const action = f.store.actions().find(item => item.id === shared.actionId)!;
+    assert.equal(action.kind, 'plugin:xiaohongshu:share');
+    assert.equal(action.conversation, 'qq:900:group:100');
+    assert.equal(f.store.sentMessage(-101, { platform: 'qq', accountId: '900' }), true);
+
+    // A note URL that carries its token is shared with that token.
+    const privateShare = await run('xhs_share', { id: `https://www.xiaohongshu.com/explore/${note}?xsec_token=from-link`, user_id: 7 });
+    assert.equal(privateShare.url, xiaohongshuShareLink(note, 'from-link'));
+    assert.equal(f.store.actions().find(item => item.id === privateShare.actionId)?.conversation, 'qq:900:private:7');
+
+    // A lost receipt leaves an unknown outcome, and the share is not sent again.
+    loseSend = true;
+    await assert.rejects(run('xhs_share', { id: note, group_id: 200 }), /"outcome":"unknown"/);
+    const sendsBeforeRetry = sends().length;
+    await assert.rejects(run('xhs_share', { id: note, group_id: 200 }), /"reused":true/);
+    assert.equal(sends().length, sendsBeforeRetry);
+    loseSend = false;
+
+    await assert.rejects(run('xhs_share', { id: note, group_id: 100, user_id: 7 }), /exactly one/);
+    await assert.rejects(run('xhs_share', { id: 'https://xhslink.com/a/abc', group_id: 100 }), /Short links/);
+    f.cfg.adapters[0]!.tools = { allow: '*', deny: ['send_private_msg'] };
+    assert.ok(tool('xhs_share'));
+    await assert.rejects(run('xhs_share', { id: note, user_id: 8 }), /send_private_msg/);
+    f.cfg.adapters[0]!.tools = { allow: '*', deny: ['send_private_msg', 'send_group_msg'] };
+    assert.ok(!tool('xhs_share'));
+    assert.ok(!activities().some(item => item.tools.includes('xhs_share')));
+  } finally { f.store.close(); }
+});
+
+test('the Xiaohongshu share link carries the access token and where it came from', () => {
+  assert.equal(xiaohongshuShareLink(note, 'AB+c/d='), `https://www.xiaohongshu.com/discovery/item/${note}?source=webshare&xhsshare=pc_web&xsec_token=AB%2Bc%2Fd%3D&xsec_source=pc_share`);
+  assert.deepEqual(xiaohongshuReference(xiaohongshuShareLink(note, 'AB+c/d=')), { id: note, token: 'AB+c/d=' });
 });

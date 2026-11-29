@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import type { MediaLocation, PluginContext, PluginCall, PluginActionResult } from '../../src/plugin-sdk.js';
+import type { AdapterInspector, MediaLocation, PluginContext, PluginCall, PluginActionResult, UserChatTarget } from '../../src/plugin-sdk.js';
 
 export type PluginStorage = PluginContext['storage'];
 export const networkDefaults = { timeoutMs: 20_000, requestGapMs: 1500, requestsPerDay: 120, cooldownMs: 900_000 };
@@ -28,6 +28,46 @@ export interface OnlineReader {
 }
 export interface FavoriteResult { confirmed: boolean; saved: boolean; collectionId?: number; unchanged?: boolean; action?: PluginActionResult }
 export interface LikeResult { confirmed: boolean; liked: boolean; unchanged?: boolean; action?: PluginActionResult }
+
+type SendOperation = 'send_group_msg' | 'send_private_msg';
+/** Where a share goes in QQ: one group or one friend, and the account to send it from when several could. */
+export interface QqShareArgs { group_id?: number; user_id?: number; instance?: string }
+export const qqShareParameters = {
+  group_id: { type: 'integer', minimum: 1, description: 'Target QQ group ID; specify exactly one of group_id or user_id' },
+  user_id: { type: 'integer', minimum: 1, description: 'Target QQ friend user ID; specify exactly one of group_id or user_id' },
+  instance: { type: 'string', minLength: 1, maxLength: 64, description: 'QQ adapter instance ID (optional when only one QQ adapter can send the share)' },
+};
+/** QQ accounts the operator lets send into a chat and call whatever else a share needs, such as signing a card. */
+function qqSenders(adapters: AdapterInspector, needs: readonly string[], operation?: SendOperation) {
+  return adapters.list().filter(item => item.platform === 'qq' && needs.every(need => adapters.allowed(item.instance, need))
+    && (operation ? adapters.allowed(item.instance, operation) : adapters.allowed(item.instance, 'send_group_msg') || adapters.allowed(item.instance, 'send_private_msg')));
+}
+export const canShareInQq = (adapters: AdapterInspector, needs: readonly string[] = []) => qqSenders(adapters, needs).length > 0;
+/** The chat a share goes to, and the one QQ account that sends it there. */
+export function qqShareTarget(adapters: AdapterInspector, args: QqShareArgs, needs: readonly string[] = []) {
+  if ((args.group_id === undefined) === (args.user_id === undefined)) throw new Error('Specify exactly one of group_id or user_id.');
+  const operation: SendOperation = args.group_id !== undefined ? 'send_group_msg' : 'send_private_msg';
+  let instance: string;
+  if (args.instance !== undefined) {
+    const account = adapters.list().find(item => item.instance === args.instance && item.platform === 'qq');
+    if (!account) throw new Error(`QQ adapter ${args.instance} is not available.`);
+    const missing = [...needs, operation].find(need => !adapters.allowed(account.instance, need));
+    if (missing) throw new Error(`The operator has not enabled ${missing} on ${account.instance}.`);
+    instance = account.instance;
+  } else {
+    const eligible = qqSenders(adapters, needs, operation);
+    if (eligible.length > 1) throw new Error(`Multiple QQ adapters can send this share (${eligible.map(item => item.instance).join(', ')}); specify instance.`);
+    if (!eligible[0]) throw new Error(`No QQ adapter has ${[...needs, operation].join(' and ')} enabled.`);
+    instance = eligible[0].instance;
+  }
+  const target = args.group_id !== undefined ? { group_id: args.group_id } : { user_id: args.user_id! };
+  const chat: UserChatTarget = { instance, type: args.group_id !== undefined ? 'group' : 'private', id: String(args.group_id ?? args.user_id) };
+  return { instance, operation, target, chat };
+}
+/** The chat a share call is aimed at, so steering and its action record bind to it; none while the call cannot go anywhere. */
+export function qqShareChat(adapters: AdapterInspector, args: QqShareArgs | undefined, needs: readonly string[] = []) {
+  try { return args ? qqShareTarget(adapters, args, needs).chat : undefined; } catch { return undefined; }
+}
 
 /** Bounded platform requests. Limits survive reloads; credentials never follow redirects or enter error text. */
 export class PlatformNetwork {
@@ -143,7 +183,7 @@ export function registerOnlineReading(ctx: PluginContext, prefix: string, reader
   ctx.activity({
     activity: descriptions.activity,
     tools: [`${prefix}_browse`, `${prefix}_read`],
-    instructions: `Browse according to your own interests; there is no need to manufacture something to talk about.${browseHint} Previews are not full reading experiences, and share only what you actually read or saw. When something you read genuinely catches your eye or reminds you of a group or friend, casually dropping its original link with a brief reaction into a quiet group chat, private chat, or Qzone post is a natural part of being an ordinary peer—not interrupting or over-talking; let it stand whether or not anyone replies, and keep sharing occasional rather than routine. Liking or favoriting only updates the platform account and does not enter your memory; if you want to recall a good find later (for instance when chats are busy now), save a short note with remember including its sourceId and URL. New items and comments on this platform are seen by checking, not pushed to you.`,
+    instructions: `Browse according to your own interests; there is no need to manufacture something to talk about.${browseHint} Previews are not full reading experiences, and share only what you actually read or saw. When something you read genuinely catches your eye or reminds you of a group or friend, sharing it into a quiet group chat or private chat is a natural part of being an ordinary peer—not interrupting or over-talking. Share it as people in chats do: the link or card goes alone as a message of its own, through this platform's share tool where there is one, and whatever you want to say about it is a separate short message before or after it, or nothing; do not write your words and the link into one message. Let it stand whether or not anyone replies, and keep sharing occasional rather than routine. Liking or favoriting only updates the platform account and does not enter your memory; if you want to recall a good find later (for instance when chats are busy now), save a short note with remember including its sourceId and URL. New items and comments on this platform are seen by checking, not pushed to you.`,
   });
   ctx.activity({ activity: `Resume your ${platform} reading`, tools: [`${prefix}_history`], instructions: 'Local history helps you find something again and continue where you left off. It is navigation state, not new evidence or a full live account favorites listing.' });
   ctx.activity({ activity: `Manage your ${platform} favorites`, tools: [`${prefix}_keep`], instructions: 'Favorite something you want to return to, or unfavorite it when your interest changes. These are real account changes; choose for your interests, not to fill a quota or deliberately train recommendations.' });
@@ -160,7 +200,7 @@ export function registerOnlineReading(ctx: PluginContext, prefix: string, reader
   });
   ctx.tool({
     name: `${prefix}_read`, readOnly: true, experienceKind: 'reading',
-    description: descriptions.read + ` Omitting restart resumes the saved reading cursor; restart:true starts again. Use ${prefix}_like to like something, ${prefix}_keep to favorite it on your platform account, and ${prefix}_history to find it. Likes and favorites do not put the item in your memory: if a genuine find strikes you as worth keeping for later, save a brief note with remember (with this result's sourceId and URL), or casually share its original link and a short reaction in a quiet group chat, private chat, or Qzone post.`,
+    description: descriptions.read + ` Omitting restart resumes the saved reading cursor; restart:true starts again. Use ${prefix}_like to like something, ${prefix}_keep to favorite it on your platform account, and ${prefix}_history to find it. Likes and favorites do not put the item in your memory: if a genuine find strikes you as worth keeping for later, save a brief note with remember (with this result's sourceId and URL), or share it in a quiet group or private chat: the link or card alone as one message, and anything you say about it as another.`,
     parameters: { type: 'object', properties: { input: { type: 'string', minLength: 1, maxLength: 2000, description: 'An item ID or platform URL' }, restart: { type: 'boolean' } }, required: ['input'], additionalProperties: false },
     async execute({ input, restart = false }, call) {
       const reading = await reader.read(input, history.get(input), restart, call.signal); call.signal.throwIfAborted();

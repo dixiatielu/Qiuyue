@@ -1,6 +1,6 @@
 import type { MediaLocation, PluginContext, PluginDefinition, PluginCall } from '../../src/plugin-sdk.js';
 import metadata from './plugin.json' with { type: 'json' };
-import { registerOnlineReading, PlatformNetwork, ReadingHistory, type PluginStorage, type NetworkSettings, type OnlineReader, type ReadingEntry, type ReadingItem } from '../online-reading/index.js';
+import { registerOnlineReading, PlatformNetwork, ReadingHistory, canShareInQq, qqShareChat, qqShareParameters, qqShareTarget, type PluginStorage, type NetworkSettings, type OnlineReader, type QqShareArgs, type ReadingEntry, type ReadingItem } from '../online-reading/index.js';
 const text = (value: unknown, max = 1000) => String(value ?? '').slice(0, max);
 const idPattern = /^[a-f\d]{24}$/i;
 function picture(image: any): string | undefined {
@@ -30,6 +30,14 @@ export function subRipLines(srt: string): { from: number; text: string }[] {
   }
   return lines;
 }
+/**
+ * The link the Xiaohongshu web page copies when a note is shared. A note opens for someone else only with its access
+ * token and where that came from. In November 2026 the plain note URL led to Xiaohongshu's 404 page ("当前笔记暂时无法浏览",
+ * error 300031, on the desktop site), as did a link with the token alone in QQ's mobile browser, where this link opened
+ * the note without a login; the desktop site asked to log in first.
+ */
+export const xiaohongshuShareLink = (id: string, token: string) =>
+  `https://www.xiaohongshu.com/discovery/item/${id}?source=webshare&xhsshare=pc_web&xsec_token=${encodeURIComponent(token)}&xsec_source=pc_share`;
 export function xiaohongshuReference(input: string): { id: string; token?: string } {
   if (idPattern.test(input)) return { id: input };
   let url: URL; try { url = new URL(input); } catch { throw new Error('Use a Xiaohongshu note ID or full note URL.'); }
@@ -120,6 +128,32 @@ export class XiaohongshuReader implements OnlineReader {
     return { confirmed: action.outcome.status === 'success' && !action.reused, liked, action };
   }
   /**
+   * Send a note into a QQ chat as someone sharing it does: its share link, alone in a message. There is no card to sign
+   * from a desktop QQ account, and what she says of it is a message of her own.
+   */
+  async share(args: { id: string } & QqShareArgs, call: PluginCall) {
+    const { instance, operation, target, chat } = qqShareTarget(call.adapters, args);
+    const reference = xiaohongshuReference(args.id);
+    const entry = this.history.get(reference.id);
+    const token = reference.token || entry?.locator?.token;
+    if (!token) throw new Error('This note needs a current access token to open for others. Find it again with xhs_browse before sharing.');
+    const url = xiaohongshuShareLink(reference.id, token);
+    const { outcome, reused } = await call.adapters.perform('share', { instance, ...target, id: reference.id }, async dispatch => {
+      const receipt = await dispatch(instance, operation, { ...target, message: [{ type: 'text', data: { text: url } }] }) as Record<string, unknown> | null;
+      const messageId = typeof receipt?.message_id === 'number' ? receipt.message_id : undefined;
+      return { ...(messageId === undefined ? {} : { message_id: messageId }), receipt, id: reference.id, url, instance };
+    }, { target: chat });
+    if (outcome.status !== 'success') throw new Error(JSON.stringify({ actionId: outcome.id, outcome: outcome.status, reused, error: outcome.result, instruction: 'Use inspect_actions to check the action record.' }));
+    const saved = (outcome.result ?? {}) as { message_id?: number; receipt?: unknown; url?: string };
+    const summary = {
+      id: reference.id, title: entry?.title ?? '', url: saved.url ?? url, instance, ...target, actionId: outcome.id, reused,
+      ...(saved.message_id === undefined ? {} : { message_id: saved.message_id }),
+      receipt: saved.receipt ?? null,
+    };
+    const recorded = call.record('share', summary);
+    return { sourceId: recorded.sourceId, outcome: 'success', ...summary };
+  }
+  /**
    * Where a video note's video can be played now. Its addresses are signed and lapse, so the note is read again with the
    * access token kept from browsing. Of the files that hold picture and sound together, the smallest is taken: HEVC at
    * about 0.9 Mbit/s where H.264 runs 2 to 3.4.
@@ -200,6 +234,29 @@ export function setup(ctx: PluginContext) {
     read: 'Read a discovered Xiaohongshu note ID or full URL: text, sampled comments and actual images together in one response. imageDelivery identifies attached, failed and omitted images; no extra viewing call is needed for attached images. Reading a video note is not watching it; to watch and hear it yourself, call view_event_media with the returned sourceId.',
     activity: 'Browse Xiaohongshu pictures and notes that interest you, or revisit something kept in xhs_history; stop, keep it to yourself, or share a genuine find',
     browseGuidance: 'Search by topics you genuinely enjoy, or occasionally browse recommendations without a query.',
+  });
+  ctx.tool({
+    name: 'xhs_share',
+    experienceKind: 'share',
+    stale: true,
+    available: adapters => canShareInQq(adapters),
+    chatTarget: (args, adapters) => qqShareChat(adapters, args),
+    description: 'Share a Xiaohongshu note into a QQ group or private chat: its share link is sent alone as one message, the way a note arrives when someone shares it. The note URL in browse and read results does not open for anyone else; this link does. Pass the note ID or URL, and specify exactly one of group_id or user_id; omit instance when only one QQ adapter can send. Anything you want to say about the note is a separate chat message, before or after this one, or nothing.',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', minLength: 1, maxLength: 2000, description: 'Xiaohongshu note ID or note URL' },
+        ...qqShareParameters,
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    execute: (args, call) => reader.share(args, call),
+  });
+  ctx.activity({
+    activity: 'Share a Xiaohongshu note in QQ',
+    tools: ['xhs_share'],
+    instructions: 'To share a Xiaohongshu note in a QQ group or private chat, use xhs_share; do not paste the note URL from browse or read results yourself, since it does not open for others. Share only notes you actually read, choosing a fitting audience and timing; anything you want to say about it goes in your own chat message, sent separately. Keep sharing occasional and natural rather than routine.',
   });
 }
 

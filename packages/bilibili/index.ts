@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
-import type { AdapterInspector, MediaLocation, PluginContext, PluginDefinition, PluginCall } from '../../src/plugin-sdk.js';
+import type { MediaLocation, PluginContext, PluginDefinition, PluginCall } from '../../src/plugin-sdk.js';
 import metadata from './plugin.json' with { type: 'json' };
-import { registerOnlineReading, PlatformNetwork, ReadingHistory, type PluginStorage, type NetworkSettings, type OnlineReader, type ReadingEntry, type ReadingItem } from '../online-reading/index.js';
+import { registerOnlineReading, PlatformNetwork, ReadingHistory, canShareInQq, qqShareChat, qqShareParameters, qqShareTarget, type PluginStorage, type NetworkSettings, type OnlineReader, type QqShareArgs, type ReadingEntry, type ReadingItem } from '../online-reading/index.js';
+/** Signing the card is what a Bilibili share needs beside sending it. */
+const cardSigning = ['get_mini_app_ark'];
 const api = 'https://api.bilibili.com';
 const agent = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
 // Bilibili's WBI permutation, also documented by Aurabot's src/bili/api.js.
@@ -57,25 +59,6 @@ export function extractBilibiliMiniAppCard(response: unknown): string {
   }
   return card;
 }
-function qqShareAdapters(adapters: AdapterInspector, operation?: 'send_group_msg' | 'send_private_msg') {
-  return adapters.list().filter(item => item.platform === 'qq'
-    && adapters.allowed(item.instance, 'get_mini_app_ark')
-    && (operation ? adapters.allowed(item.instance, operation) : adapters.allowed(item.instance, 'send_group_msg') || adapters.allowed(item.instance, 'send_private_msg')));
-}
-function resolveQqShareAdapter(adapters: AdapterInspector, requested?: string, operation?: 'send_group_msg' | 'send_private_msg') {
-  if (requested !== undefined) {
-    const account = adapters.list().find(item => item.instance === requested && item.platform === 'qq');
-    if (!account) throw new Error(`QQ adapter ${requested} is not available.`);
-    if (!adapters.allowed(account.instance, 'get_mini_app_ark')) throw new Error(`The operator has not enabled get_mini_app_ark on ${account.instance}.`);
-    if (operation && !adapters.allowed(account.instance, operation)) throw new Error(`The operator has not enabled ${operation} on ${account.instance}.`);
-    return account;
-  }
-  const eligible = qqShareAdapters(adapters, operation);
-  if (eligible.length === 1) return eligible[0]!;
-  if (eligible.length > 1) throw new Error(`Multiple QQ adapters can share Bilibili cards (${eligible.map(item => item.instance).join(', ')}); specify instance.`);
-  throw new Error(operation ? `No QQ adapter has get_mini_app_ark and ${operation} enabled.` : 'No QQ adapter with get_mini_app_ark and send permission is available.');
-}
-
 export class BilibiliReader implements OnlineReader {
   private signing?: { img: string; sub: string; at: number };
   private buvid?: string;
@@ -200,11 +183,8 @@ export class BilibiliReader implements OnlineReader {
     }
     return reference;
   }
-  async share(args: { input: string; group_id?: number; user_id?: number; instance?: string }, call: PluginCall) {
-    if ((args.group_id === undefined) === (args.user_id === undefined)) throw new Error('Specify exactly one of group_id or user_id.');
-    const operation = args.group_id !== undefined ? 'send_group_msg' : 'send_private_msg';
-    const target = args.group_id !== undefined ? { group_id: args.group_id } : { user_id: args.user_id! };
-    const account = resolveQqShareAdapter(call.adapters, args.instance, operation);
+  async share(args: { input: string } & QqShareArgs, call: PluginCall) {
+    const { instance, operation, target, chat } = qqShareTarget(call.adapters, args, cardSigning);
     const reference = await this.resolveReference(args.input, call.signal);
     let prefetched: ReadingItem | undefined;
     let bvid = reference.bvid;
@@ -214,7 +194,7 @@ export class BilibiliReader implements OnlineReader {
       bvid = prefetched.id;
       this.history.discover([prefetched]);
     }
-    const actionArgs = { instance: account.instance, ...target, id: bvid, ...(reference.part ? { part: reference.part } : {}) };
+    const actionArgs = { instance, ...target, id: bvid, ...(reference.part ? { part: reference.part } : {}) };
     const { outcome, reused } = await call.adapters.perform('share', actionArgs, async (dispatch, signal) => {
       let video: ReadingItem | undefined = prefetched ?? this.history.get(bvid);
       let aid = Number(video?.locator?.aid);
@@ -231,19 +211,19 @@ export class BilibiliReader implements OnlineReader {
       const webUrl = `https://www.bilibili.com/video/${bvid}${reference.part ? `?p=${reference.part}` : ''}`;
       const jumpUrl = `pages/video/video?avid=${aid}&bvid=${bvid}`;
       const desc = text(video.description || video.author || video.title, 200);
-      const ark = await call.adapters.query(account.instance, 'get_mini_app_ark', {
+      const ark = await call.adapters.query(instance, 'get_mini_app_ark', {
         type: 'bili', title: video.title, desc, pic_url: video.cover, jump_url: jumpUrl, web_url: webUrl,
       });
       const card = extractBilibiliMiniAppCard(ark);
-      const receipt = await dispatch(account.instance, operation, { ...target, message: [{ type: 'json', data: { data: card } }] }) as Record<string, unknown> | null;
+      const receipt = await dispatch(instance, operation, { ...target, message: [{ type: 'json', data: { data: card } }] }) as Record<string, unknown> | null;
       const messageId = typeof receipt?.message_id === 'number' ? receipt.message_id : undefined;
-      return { ...(messageId === undefined ? {} : { message_id: messageId }), receipt, id: bvid, title: video.title, url: webUrl, instance: account.instance, card };
-    }, { target: { instance: account.instance, type: args.group_id !== undefined ? 'group' : 'private', id: String(args.group_id ?? args.user_id) } });
+      return { ...(messageId === undefined ? {} : { message_id: messageId }), receipt, id: bvid, title: video.title, url: webUrl, instance, card };
+    }, { target: chat });
     if (outcome.status !== 'success') throw new Error(JSON.stringify({ actionId: outcome.id, outcome: outcome.status, reused, error: outcome.result, instruction: 'Use inspect_actions to check the action record.' }));
     const saved = (outcome.result ?? {}) as { message_id?: number; receipt?: unknown; id?: string; title?: string; url?: string };
     const summary = {
       id: saved.id ?? bvid, title: saved.title ?? '', url: saved.url ?? `https://www.bilibili.com/video/${bvid}`,
-      instance: account.instance, ...target, actionId: outcome.id, reused,
+      instance, ...target, actionId: outcome.id, reused,
       ...(saved.message_id === undefined ? {} : { message_id: saved.message_id }),
       receipt: saved.receipt ?? null,
     };
@@ -346,23 +326,14 @@ export function setup(ctx: PluginContext) {
     name: 'bili_share',
     experienceKind: 'share',
     stale: true,
-    available: adapters => qqShareAdapters(adapters).length > 0,
-    chatTarget: (args, adapters) => {
-      if (!args || (args.group_id === undefined) === (args.user_id === undefined)) return;
-      const operation = args.group_id !== undefined ? 'send_group_msg' : 'send_private_msg';
-      try {
-        const account = resolveQqShareAdapter(adapters, args.instance, operation);
-        return { instance: account.instance, type: args.group_id !== undefined ? 'group' : 'private', id: String(args.group_id ?? args.user_id) };
-      } catch { return; }
-    },
+    available: adapters => canShareInQq(adapters, cardSigning),
+    chatTarget: (args, adapters) => qqShareChat(adapters, args, cardSigning),
     description: 'Share a Bilibili video into a QQ group or private chat as a Bilibili mini-app card (signed via SnowLuma get_mini_app_ark and sent as a json card). Pass a BV/av ID, video URL, or b23.tv link, and specify exactly one of group_id or user_id; omit instance when only one QQ adapter is available. Share only videos you actually read or saw, choosing a fitting audience and timing. If you want to add a brief reaction alongside the card, send a separate chat message.',
     parameters: {
       type: 'object',
       properties: {
         input: { type: 'string', minLength: 1, maxLength: 2000, description: 'Bilibili BV/av ID, video URL, or b23.tv link' },
-        group_id: { type: 'integer', minimum: 1, description: 'Target QQ group ID; specify exactly one of group_id or user_id' },
-        user_id: { type: 'integer', minimum: 1, description: 'Target QQ friend user ID; specify exactly one of group_id or user_id' },
-        instance: { type: 'string', minLength: 1, maxLength: 64, description: 'QQ adapter instance ID (optional when only one QQ adapter supports Bilibili card sharing)' },
+        ...qqShareParameters,
       },
       required: ['input'],
       additionalProperties: false,

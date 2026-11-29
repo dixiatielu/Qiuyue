@@ -1,7 +1,7 @@
 {
   "id": "bilibili",
   "apiVersion": 2,
-  "version": "0.5.0",
+  "version": "0.5.1",
   "name": "B 站",
   "description": "搜索与阅读视频简介、可用字幕和评论，并能亲自观看视频（长视频分段看），保留续读进度；使用已登录账号原生点赞／取消点赞、收藏／取消收藏，并支持以 QQ 小程序卡片形式转发视频到聊天。",
   "defaultEnabled": false,
