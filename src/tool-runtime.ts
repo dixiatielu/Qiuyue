@@ -4,9 +4,10 @@ import type { Config } from './config.js';
 import type { Action, EnvironmentEvent, Memory } from './domain.js';
 import { Store, type RevisionReach } from './store.js';
 import { ActionNotDispatchedError, definitelyFailed, nativeErrorResult, nativeToolName, type NativeActionDefinition } from './platform.js';
-import type { AdapterInfo } from './plugin-sdk.js';
-import { fetchImage } from './web.js';
+import type { AdapterInfo, EventMedia, MediaLocation } from './plugin-sdk.js';
+import { fetchImage, publicFetch, publicTarget } from './web.js';
 import { mediaModality, mediaSeconds, mediaTokens, pdfPages, type ContentBlock, type MediaContent } from './media.js';
+import { cutVideo, type VideoCutter } from './media-cut.js';
 
 export interface ToolImage {
   label: string;
@@ -31,28 +32,112 @@ export interface ToolMedia {
   /** If set, the media cannot be fetched at all, as when its message carries no address for it. */
   missingReason?: string;
   /** Fetch it in a form a model takes, refusing anything larger than `maxBytes`. */
-  load(maxBytes: number, signal?: AbortSignal): Promise<{ data: Buffer; mimeType: string; seconds?: number }>;
+  load?(maxBytes: number, signal?: AbortSignal): Promise<{ data: Buffer; mimeType: string; seconds?: number }>;
+  /** Where it can be read now, for the host to fetch whole or, for a video, cut a part of. */
+  locate?(signal?: AbortSignal): Promise<MediaLocation>;
 }
+type MediaLimits = { maxMediaBytes: number; maxMediaSeconds: number; contextTokens?: number };
+/** A plugin's or adapter's media as the host takes it: its bytes as a Buffer, and nothing fetched once its owner has stopped. */
+export function hostMedia(item: EventMedia, guard: () => void, lifetime: AbortSignal): ToolMedia {
+  const within = (signal?: AbortSignal) => AbortSignal.any([lifetime, ...(signal ? [signal] : [])]);
+  const { load, locate } = item;
+  return {
+    kind: item.kind,
+    ...(typeof item.seconds === 'number' && item.seconds > 0 ? { seconds: item.seconds } : {}),
+    ...(typeof item.bytes === 'number' && item.bytes > 0 ? { bytes: item.bytes } : {}),
+    ...(load ? { load: async (maxBytes: number, signal?: AbortSignal) => { guard(); const loaded = await load.call(item, maxBytes, within(signal)); return { ...loaded, data: Buffer.from(loaded.data) }; } } : {}),
+    ...(locate ? { locate: async (signal?: AbortSignal) => { guard(); return await locate.call(item, within(signal)); } } : {}),
+  };
+}
+export const isEventMedia = (item: unknown): item is EventMedia => {
+  const media = item as EventMedia | null;
+  return typeof media === 'object' && media !== null && ['voice', 'audio', 'video', 'document'].includes(media.kind) && (typeof media.load === 'function' || typeof media.locate === 'function');
+};
 export const mediaLabel = (source: Pick<ToolMedia, 'kind'>, index: number, from: string) => `${source.kind} ${index} from ${from}`;
 const megabytes = (bytes: number) => `${(bytes / 1_000_000).toFixed(1)} MB`;
-/** Fetch one piece of media within the operator's limits, as the block a model perceives. */
-export async function loadEventMedia(limits: { maxMediaBytes: number; maxMediaSeconds: number; contextTokens?: number }, source: ToolMedia, signal?: AbortSignal): Promise<MediaContent> {
-  if (source.missingReason) throw new Error(source.missingReason);
-  const tooLarge = (bytes: number) => new Error(`This ${source.kind} is ${megabytes(bytes)}; at most ${megabytes(limits.maxMediaBytes)} can be perceived.`);
-  const tooLong = (seconds: number) => new Error(`This ${source.kind} runs ${Math.round(seconds)}s; at most ${limits.maxMediaSeconds}s can be perceived.`);
-  if (source.bytes !== undefined && source.bytes > limits.maxMediaBytes) throw tooLarge(source.bytes);
-  if (source.seconds !== undefined && source.seconds > limits.maxMediaSeconds) throw tooLong(source.seconds);
-  const loaded = await source.load(limits.maxMediaBytes, signal);
-  if (loaded.data.byteLength > limits.maxMediaBytes) throw tooLarge(loaded.data.byteLength);
+/** A time in a video, as a player shows it: `4:05`, `1:02:09`. */
+export function clock(seconds: number): string {
+  const whole = Math.max(0, Math.floor(seconds)); const hours = Math.floor(whole / 3600); const minutes = Math.floor(whole / 60) % 60; const rest = String(whole % 60).padStart(2, '0');
+  return hours ? `${hours}:${String(minutes).padStart(2, '0')}:${rest}` : `${minutes}:${rest}`;
+}
+const tooLarge = (kind: string, bytes: number, limits: MediaLimits) => new Error(`This ${kind} is ${megabytes(bytes)}; at most ${megabytes(limits.maxMediaBytes)} can be perceived.`);
+const tooLong = (kind: string, seconds: number, limits: MediaLimits) => new Error(`This ${kind} runs ${Math.round(seconds)}s; at most ${limits.maxMediaSeconds}s can be perceived.`);
+/** Fetched bytes as the block a model perceives, within the operator's limits. */
+function perceivable(limits: MediaLimits, kind: ToolMedia['kind'], loaded: { data: Buffer; mimeType: string; seconds?: number }): MediaContent {
+  if (loaded.data.byteLength > limits.maxMediaBytes) throw tooLarge(kind, loaded.data.byteLength, limits);
   const modality = mediaModality(loaded.mimeType);
-  if (!modality || (modality === 'pdf') !== (source.kind === 'document')) throw new Error(`Unsupported media format: ${loaded.mimeType || 'unknown'}.`);
-  const seconds = modality === 'pdf' ? undefined : loaded.seconds ?? source.seconds ?? mediaSeconds(loaded.data, loaded.mimeType);
-  if (seconds !== undefined && seconds > limits.maxMediaSeconds) throw tooLong(seconds);
+  if (!modality || (modality === 'pdf') !== (kind === 'document')) throw new Error(`Unsupported media format: ${loaded.mimeType || 'unknown'}.`);
+  const seconds = modality === 'pdf' ? undefined : loaded.seconds ?? mediaSeconds(loaded.data, loaded.mimeType);
+  if (seconds !== undefined && seconds > limits.maxMediaSeconds) throw tooLong(kind, seconds, limits);
   const pages = modality === 'pdf' ? pdfPages(loaded.data) : undefined;
   const media: MediaContent = { type: 'media', mimeType: loaded.mimeType, data: loaded.data.toString('base64'), ...(seconds === undefined ? {} : { seconds: Math.round(seconds * 10) / 10 }), ...(pages === undefined ? {} : { pages }) };
   // A long document costs by the page whatever its size, and one tool result must not crowd out the rest of the context.
-  if (limits.contextTokens !== undefined && mediaTokens(media) > limits.contextTokens / 4) throw new Error(`This ${source.kind} would take about ${mediaTokens(media)} tokens, more than a quarter of the context; it cannot be perceived whole.`);
+  if (limits.contextTokens !== undefined && mediaTokens(media) > limits.contextTokens / 4) throw new Error(`This ${kind} would take about ${mediaTokens(media)} tokens, more than a quarter of the context; it cannot be perceived whole.`);
   return media;
+}
+/** Where located media is, checked before anything is read from it. */
+async function located(source: ToolMedia, signal?: AbortSignal): Promise<MediaLocation> {
+  const location = await source.locate!(signal);
+  if (typeof location?.url !== 'string' || typeof location.mimeType !== 'string') throw new Error(`No address was found for this ${source.kind}.`);
+  if (!mediaModality(location.mimeType)) throw new Error(`Unsupported media format: ${location.mimeType || 'unknown'}.`);
+  return location;
+}
+const fetchLocated = async (location: MediaLocation, maxBytes: number, signal: AbortSignal | undefined, fetchUrl: typeof publicFetch) => {
+  const fetched = await fetchUrl(location.url, { maxBytes, timeoutMs: 120_000, ...(signal ? { signal } : {}), ...(location.headers ? { headers: location.headers } : {}) });
+  return { data: fetched.data, mimeType: location.mimeType, ...(location.seconds === undefined ? {} : { seconds: location.seconds }) };
+};
+/** Fetch one piece of media whole, within the operator's limits, as the block a model perceives. */
+export async function loadEventMedia(limits: MediaLimits, source: ToolMedia, signal?: AbortSignal, fetchUrl: typeof publicFetch = publicFetch): Promise<MediaContent> {
+  if (source.missingReason) throw new Error(source.missingReason);
+  if (source.bytes !== undefined && source.bytes > limits.maxMediaBytes) throw tooLarge(source.kind, source.bytes, limits);
+  if (source.seconds !== undefined && source.seconds > limits.maxMediaSeconds) throw tooLong(source.kind, source.seconds, limits);
+  const loaded = source.load ? await source.load(limits.maxMediaBytes, signal) : source.locate ? await fetchLocated(await located(source, signal), limits.maxMediaBytes, signal, fetchUrl) : undefined;
+  if (!loaded) throw new Error(`This ${source.kind} cannot be fetched.`);
+  return perceivable(limits, source.kind, { ...loaded, seconds: loaded.seconds ?? source.seconds });
+}
+/** The line before media perceived on request: which it is and, for a part of a long video, where it lies and where the next begins. */
+export function watchedLabel(source: Pick<ToolMedia, 'kind'>, index: number, eventId: string, part?: WatchedMedia['part']): string {
+  const label = mediaLabel(source, index, `event ${eventId}`);
+  const named = label[0]!.toUpperCase() + label.slice(1);
+  if (!part) return named;
+  const span = `${named}, ${clock(part.from)} to ${clock(part.to)}${part.of === undefined ? '' : ` of ${clock(part.of)}`}`;
+  return part.of !== undefined && part.to >= part.of - 1 ? `${span}, to its end` : `${span}; from=${Math.floor(part.to)} continues${part.of === undefined ? ' if it goes on' : ''}`;
+}
+/** Media perceived on request: whole, or the part of a long video that was cut, from and to seconds into it. */
+export interface WatchedMedia { media: MediaContent; part?: { from: number; to: number; of?: number } }
+/**
+ * Perceive media as `view_event_media` does. A video whose address is known is fetched whole when it is within the
+ * limits; one that is longer or larger is watched in parts, each as long as the limits allow, cut from `from` by ffmpeg.
+ */
+export async function watchEventMedia(limits: MediaLimits, source: ToolMedia, options: { from?: number; signal?: AbortSignal; fetchUrl?: typeof publicFetch; cut?: VideoCutter } = {}): Promise<WatchedMedia> {
+  const { from = 0, signal, fetchUrl = publicFetch, cut = cutVideo } = options;
+  if (source.missingReason) throw new Error(source.missingReason);
+  if (source.kind !== 'video' || !source.locate) {
+    if (from > 0) throw new Error(`This ${source.kind} is perceived whole; from applies to a long video.`);
+    return { media: await loadEventMedia(limits, source, signal, fetchUrl) };
+  }
+  const location = await located(source, signal);
+  if (mediaModality(location.mimeType) !== 'video') throw new Error(`Unsupported media format: ${location.mimeType}.`);
+  const total = location.seconds ?? source.seconds;
+  const bytes = location.bytes ?? source.bytes;
+  if (total !== undefined && from >= total) throw new Error(`This video is ${clock(total)} long; from must be under ${Math.floor(total)}.`);
+  if (from === 0 && total !== undefined && total <= limits.maxMediaSeconds && (bytes === undefined || bytes <= limits.maxMediaBytes)) {
+    try { return { media: perceivable(limits, 'video', await fetchLocated({ ...location, seconds: total }, limits.maxMediaBytes, signal, fetchUrl)) }; }
+    // A video larger than it said is cut instead, like one known to be.
+    catch (error) { signal?.throwIfAborted(); if (!/size limit/.test(error instanceof Error ? error.message : '')) throw error; }
+  }
+  // As long as the limits allow, and shorter where the video's own bit rate would carry a part past the byte limit.
+  const rate = total && bytes ? bytes / total : undefined;
+  let length = Math.min(limits.maxMediaSeconds, rate ? Math.floor(limits.maxMediaBytes * 0.9 / rate) : Infinity);
+  if (total !== undefined) length = Math.min(length, Math.ceil(total - from));
+  if (length < 1) throw new Error(`This video's bit rate is too high for any part of it to fit within ${megabytes(limits.maxMediaBytes)}.`);
+  const within = AbortSignal.any([AbortSignal.timeout(180_000), ...(signal ? [signal] : [])]);
+  await publicTarget(new URL(location.url), within);
+  const part = await cut({ url: location.url, ...(location.headers ? { headers: location.headers } : {}) }, from, length, limits.maxMediaBytes, within);
+  // The container may round a part a fraction of a second past what was asked; it plays no more than that.
+  const seconds = Math.min(length, part.seconds);
+  const media = perceivable(limits, 'video', { data: part.data, mimeType: 'video/mp4', seconds });
+  return { media, part: { from, to: from + seconds, ...(total === undefined ? {} : { of: total }) } };
 }
 export interface ToolExtensions {
   resolveMedia(value: unknown, actionName?: string): unknown;

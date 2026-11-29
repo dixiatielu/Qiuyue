@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { AdapterInspector, PluginContext, PluginDefinition, PluginCall } from '../../src/plugin-sdk.js';
+import type { AdapterInspector, MediaLocation, PluginContext, PluginDefinition, PluginCall } from '../../src/plugin-sdk.js';
 import metadata from './plugin.json' with { type: 'json' };
 import { registerOnlineReading, PlatformNetwork, ReadingHistory, type PluginStorage, type NetworkSettings, type OnlineReader, type ReadingEntry, type ReadingItem } from '../online-reading/index.js';
 const api = 'https://api.bilibili.com';
@@ -14,6 +14,8 @@ export function signBilibili(parameters: Record<string, string | number>, img: s
 }
 const text = (value: unknown, max = 1000) => String(value ?? '').replace(/<[^>]*>/g, '').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').slice(0, max);
 const imageUrl = (value: unknown) => typeof value === 'string' ? value.startsWith('//') ? `https:${value}` : value : undefined;
+/** Bilibili's own video hosts, its peer CDN, and the CDN it uses abroad. */
+const videoHost = /(^|\.)(bilivideo\.com|bilivideo\.cn|szbdyd\.com|akamaized\.net)$/;
 function parseDuration(value: unknown): number | undefined {
   if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return Math.round(value);
   if (typeof value !== 'string') return undefined;
@@ -248,6 +250,33 @@ export class BilibiliReader implements OnlineReader {
     const recorded = call.record('share', summary);
     return { sourceId: recorded.sourceId, outcome: 'success', ...summary };
   }
+  /**
+   * Where a part of a video can be played now. The address lapses, so it is asked for when watching. The HTML5 player's
+   * file is one MP4 holding picture and sound at 360p, about 3 MB a minute, which its CDN serves without a Referer.
+   */
+  async locate(bvid: string, part: number, cid: number | undefined, signal?: AbortSignal): Promise<MediaLocation> {
+    if (cid === undefined) {
+      const data = await this.signed('/x/web-interface/wbi/view', { bvid }, signal);
+      const page = (Array.isArray(data.pages) ? data.pages : []).find((page: any) => page.page === part);
+      if (!page || !Number.isSafeInteger(page.cid)) throw new Error('The requested video part is unavailable.');
+      cid = page.cid as number;
+    }
+    const data = await this.signed('/x/player/wbi/playurl', { bvid, cid, qn: 16, fnval: 1, platform: 'html5', high_quality: 1 }, signal);
+    const files = Array.isArray(data.durl) ? data.durl : [];
+    if (files.length !== 1 || typeof files[0].url !== 'string' || !/^mp4/.test(String(data.format))) throw new Error('Bilibili offered no single MP4 file for this video.');
+    const url = new URL(files[0].url);
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || !videoHost.test(url.hostname)) throw new Error('Unexpected video host.');
+    const seconds = Number(files[0].length) / 1000, bytes = Number(files[0].size);
+    // No Cookie: credentials go to Bilibili's fixed API alone.
+    return { url: url.href, mimeType: 'video/mp4', headers: { 'User-Agent': agent, Referer: 'https://www.bilibili.com/' },
+      ...(seconds > 0 ? { seconds } : {}), ...(bytes > 0 ? { bytes } : {}) };
+  }
+  video(reading: Record<string, unknown>) {
+    const bvid = reading.id, part = Number(reading.part ?? 1), cid = Number(reading.cid), seconds = Number(reading.durationSeconds);
+    if (typeof bvid !== 'string' || !/^BV[0-9A-Za-z]{10}$/.test(bvid) || !Number.isSafeInteger(part) || part < 1) return;
+    // A reading recorded before the part's cid was kept finds it from the video's parts.
+    return { ...(seconds > 0 ? { seconds } : {}), locate: (signal: AbortSignal) => this.locate(bvid, part, Number.isSafeInteger(cid) && cid > 0 ? cid : undefined, signal) };
+  }
   async read(input: string, previous: ReadingEntry | undefined, restart: boolean, signal?: AbortSignal) {
     const reference = await this.resolveReference(input, signal);
     const data = await this.signed('/x/web-interface/wbi/view', reference.bvid ? { bvid: reference.bvid } : { aid: reference.aid! }, signal);
@@ -294,8 +323,8 @@ export class BilibiliReader implements OnlineReader {
     return {
       item, cursor: { part: nextPart, subtitleOffset: nextPart === part ? offset : 0 },
       content: {
-        perception: 'Video description, available subtitle text and a sample of comments. No video frames or audio were perceived. A cover URL is not a viewed image; use view_event_image with this result sourceId and URL to inspect it.',
-        part, partTitle: text(page.part, 300), totalParts: pages.length, durationSeconds: page.duration,
+        perception: 'Video description, available subtitle text and a sample of comments. The video itself has not been watched: view_event_media with this sourceId (index 0) plays this part for you to see and hear, in parts when it is long. A cover URL is not a viewed image; use view_event_image with this result sourceId and URL to inspect it.',
+        part, partTitle: text(page.part, 300), totalParts: pages.length, durationSeconds: page.duration, cid: page.cid,
         parts: pages.slice(0, 100).map((entry: any) => ({ part: entry.page, title: text(entry.part, 200), url: `${item.url}?p=${entry.page}` })),
         subtitles: subtitles ?? { status: 'unavailable' }, comments: comments ?? null, commentsAreSample: true, warnings,
         partReadingComplete: complete, reachedLastPart: part === pages.length,
@@ -309,7 +338,7 @@ export function setup(ctx: PluginContext) {
   const reader = new BilibiliReader(new PlatformNetwork(ctx.id, ctx.storage, options), ctx.storage, () => ctx.credential(options.cookieEnv), options.favoriteFolderId);
   registerOnlineReading(ctx, 'bili', reader, {
     browse: 'Find Bilibili videos by your own query, or omit query to browse generic popular videos (not a personalized feed). Items may include category and durationSeconds.',
-    read: 'Read a Bilibili BV/av ID, video URL or b23.tv link: description, one chunk of subtitles and a sample of comments. This does not play or listen to the video. Cover images can be inspected with view_event_image using the returned sourceId and cover URL.',
+    read: 'Read a Bilibili BV/av ID, video URL or b23.tv link: description, one chunk of subtitles and a sample of comments. Reading does not play the video; to watch and hear it yourself, call view_event_media with the returned sourceId, which plays a long video in parts. Cover images can be inspected with view_event_image using the returned sourceId and cover URL.',
     activity: 'Browse Bilibili for something that interests you, or continue something kept in bili_history; stop, keep it to yourself, or share a genuine find',
     browseGuidance: 'Searching by your own topics usually fits your interests better than the generic popular chart, which is not personalized.',
   });

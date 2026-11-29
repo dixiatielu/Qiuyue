@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import type { PluginContext, PluginCall, PluginActionResult } from '../../src/plugin-sdk.js';
+import type { MediaLocation, PluginContext, PluginCall, PluginActionResult } from '../../src/plugin-sdk.js';
 
 export type PluginStorage = PluginContext['storage'];
 export const networkDefaults = { timeoutMs: 20_000, requestGapMs: 1500, requestsPerDay: 120, cooldownMs: 900_000 };
@@ -23,6 +23,8 @@ export interface OnlineReader {
   read(input: string, previous: ReadingEntry | undefined, restart: boolean, signal?: AbortSignal): Promise<Reading>;
   favorite(item: ReadingEntry, saved: boolean, call: PluginCall): Promise<FavoriteResult>;
   like(item: ReadingEntry, liked: boolean, call: PluginCall): Promise<LikeResult>;
+  /** The video a recorded reading found, which the host fetches or cuts from where `locate` says it is now. */
+  video?(reading: Record<string, unknown>): { seconds?: number; locate(signal: AbortSignal): Promise<MediaLocation> } | undefined;
 }
 export interface FavoriteResult { confirmed: boolean; saved: boolean; collectionId?: number; unchanged?: boolean; action?: PluginActionResult }
 export interface LikeResult { confirmed: boolean; liked: boolean; unchanged?: boolean; action?: PluginActionResult }
@@ -127,6 +129,16 @@ export class ReadingHistory {
 
 export function registerOnlineReading(ctx: PluginContext, prefix: string, reader: OnlineReader, descriptions: { browse: string; read: string; activity: string; browseGuidance?: string }) {
   const history = new ReadingHistory(ctx.storage), platform = ctx.id;
+  if (reader.video) {
+    if (typeof ctx.media !== 'function') throw new Error('This plugin version needs a program whose plugins can hand video to the model; rebuild and restart the program first.');
+    // The reading a tool recorded holds the video, numbered 0, which view_event_media watches.
+    ctx.media(event => {
+      if (event.kind !== `plugin:${platform}:reading`) return [];
+      const result = (event.payload as { result?: unknown } | null)?.result;
+      const video = result && typeof result === 'object' ? reader.video!(result as Record<string, unknown>) : undefined;
+      return video ? [{ kind: 'video', ...video }] : [];
+    });
+  }
   const browseHint = descriptions.browseGuidance ? ` ${descriptions.browseGuidance}` : '';
   ctx.activity({
     activity: descriptions.activity,

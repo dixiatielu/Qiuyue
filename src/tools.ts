@@ -7,7 +7,7 @@ import { actionSummary } from './runtime-context.js';
 import { ChatRecord } from './record.js';
 import type { SemanticRecall } from './recall.js';
 import { PluginHost, type PluginTool } from './plugins.js';
-import { ensureCurrent, jsonResult, loadEventMedia, mediaLabel, ToolRuntime, type ThoughtContext } from './tool-runtime.js';
+import { ensureCurrent, jsonResult, ToolRuntime, watchEventMedia, watchedLabel, type ThoughtContext } from './tool-runtime.js';
 import { validatedMemoryTool } from './memory-tool.js';
 import { loadsToolsOnDemand, type ModelOwner } from './model.js';
 export { ensureCurrent, type ThoughtContext } from './tool-runtime.js';
@@ -66,14 +66,13 @@ export function createTools(config: Config, store: Store, context: () => Thought
       },
     },
     // Declared whatever the model takes: the tools a working context declares are part of its identity, and a model that takes none reads a line saying so (ADR-0029).
-    runtime.tool('view_event_media', 'Listen to a voice message or an audio file, watch a video, or read a PDF document, in an original event. index counts the voice, audio, video, and documents in that event from 0, as an observation numbers them ([voice 0], [video 0], [file paper.pdf, document 0]). You hear, see, and read it yourself; what you cannot take comes back as a line saying so.',
-      Type.Object({ id: string('Event ID', 100), index: Type.Optional(Type.Integer({ minimum: 0, description: 'Which one in the event; 0 if omitted' })) }), async (args, signal) => {
+    runtime.tool('view_event_media', 'Listen to a voice message or an audio file, watch a video, or read a PDF document, in an original event. index counts the voice, audio, video, and documents in that event from 0, as an observation numbers them ([voice 0], [video 0], [file paper.pdf, document 0]); a tool result that found a video says which. You hear, see, and read it yourself; what you cannot take comes back as a line saying so. A video too long or large to take at once is watched in parts: each part says where it ends, and from continues there.',
+      Type.Object({ id: string('Event ID', 100), index: Type.Optional(Type.Integer({ minimum: 0, description: 'Which one in the event; 0 if omitted' })), from: Type.Optional(Type.Integer({ minimum: 0, description: 'For a video: the second to start watching from; 0 if omitted' })) }), async (args, signal) => {
         const { event, index, source } = runtime.resolveEventMedia(args);
-        const media = await loadEventMedia(config.limits, source, signal);
+        const { media, part } = await watchEventMedia(config.limits, source, { from: args.from ?? 0, ...(signal ? { signal } : {}) });
         ensureCurrent(store, context(), signal);
         context().sources.add(event.id);
-        const label = mediaLabel(source, index, `event ${event.id}`);
-        return { content: [{ type: 'text', text: label[0]!.toUpperCase() + label.slice(1) }, media], details: {} };
+        return { content: [{ type: 'text', text: watchedLabel(source, index, event.id, part) }, media], details: {} };
       }),
     tool('inspect_actions', 'View recent action outcomes; specify an id to read the full record in chunks.', Type.Object({ id: Type.Optional(string('Action ID', 100)), offset: Type.Optional(Type.Integer({ minimum: 0 })) }), args => {
       if (args.id) {

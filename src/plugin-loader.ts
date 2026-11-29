@@ -16,7 +16,7 @@ import { validateManifest, validPluginId } from './plugin-manifest.js';
 import { fetchImage } from './web.js';
 import { nativeAdapterPlugin } from './adapters/native.js';
 import { nativeToolName } from './platform.js';
-import { jsonResult, type ToolRuntime } from './tool-runtime.js';
+import { hostMedia, isEventMedia, jsonResult, type ToolRuntime } from './tool-runtime.js';
 export { discoverPlugins, validPluginId } from './plugin-manifest.js';
 
 const skipped = new Set(['node_modules', '.qiuyue-cache', '.git']);
@@ -51,6 +51,7 @@ class PluginScope {
   private tools: UserTool[] = [];
   private adapters: LifePlugin[] = [];
   private observations: Parameters<PluginContext['observe']>[0][] = [];
+  private mediaProviders: Parameters<PluginContext['media']>[0][] = [];
   private activities: Parameters<PluginContext['activity']>[0][] = [];
   constructor(private id: string, private store: Store, private credential: CredentialReader) {}
   private active() { if (this.state !== 'active') throw new Error(`Plugin ${this.id} is not active.`); }
@@ -87,6 +88,7 @@ class PluginScope {
         this.tools.push({ ...tool, parameters: structuredClone(tool.parameters) });
       },
       observe: provider => { this.declare(); if (typeof provider !== 'function') throw new Error('observe needs a function.'); this.observations.push(provider); },
+      media: provider => { this.declare(); if (typeof provider !== 'function') throw new Error('media needs a function.'); this.mediaProviders.push(provider); },
       activity: activity => {
         this.declare();
         if (typeof activity?.activity !== 'string' || !activity.activity.trim() || !Array.isArray(activity.tools) || !activity.tools.length || activity.tools.some(tool => typeof tool !== 'string' || !tool.trim())) throw new Error('An activity needs a description and tool names.');
@@ -171,6 +173,14 @@ class PluginScope {
       observation: events => this.observations.flatMap(provider => {
         try { const lines = provider(structuredClone(events)); if (!Array.isArray(lines) || lines.some(line => typeof line !== 'string')) throw new Error('observe must return strings.'); return lines; }
         catch (error) { this.log('error', errorText(error)); return []; }
+      }),
+      // A plugin is asked only about what it recorded itself: another's events are not its to describe.
+      media: event => !event.kind.startsWith(`plugin:${this.id}:`) ? [] : this.mediaProviders.flatMap(provider => {
+        try {
+          const items = provider(structuredClone(event));
+          if (!Array.isArray(items) || !items.every(isEventMedia)) throw new Error('media must return items with a kind and a load or locate function.');
+          return items.map(item => hostMedia(item, () => this.active(), this.controller.signal));
+        } catch (error) { this.log('error', errorText(error)); return []; }
       }),
       tools: runtime => {
         adapterRuntime = runtime;
@@ -263,7 +273,7 @@ class PluginScope {
       tools: runtime => [...base.tools(runtime), ...adapters.flatMap(adapter => adapter.tools(runtime))],
       reviewTools: [...base.reviewTools ?? [], ...adapters.flatMap(adapter => adapter.reviewTools ?? [])],
       images: (event, helpers) => adapters.flatMap(adapter => adapter.images?.(event, helpers) ?? []),
-      media: event => adapters.flatMap(adapter => adapter.media?.(event) ?? []),
+      media: event => [...base.media!(event), ...adapters.flatMap(adapter => adapter.media?.(event) ?? [])],
       chatActions: [...base.chatActions ?? [], ...adapters.flatMap(adapter => adapter.chatActions ?? [])],
       staleActions: [...base.staleActions ?? [], ...adapters.flatMap(adapter => adapter.staleActions ?? [])],
       chatTarget: (name, args) => base.chatTarget?.(name, args) ?? adapters.map(adapter => adapter.chatTarget?.(name, args)).find(Boolean),

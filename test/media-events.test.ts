@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createModels, fauxAssistantMessage as answer, type Model } from '@earendil-works/pi-ai';
@@ -17,7 +17,15 @@ import { PluginHost } from '../src/plugins.js';
 import { snowlumaToolsPlugin } from '../src/plugins/snowluma-tools.js';
 import type { SocialAdapter } from '../src/platform.js';
 import { Store } from '../src/store.js';
-import { loadEventMedia, ToolRuntime, type ThoughtContext, type ToolMedia } from '../src/tool-runtime.js';
+import { clock, loadEventMedia, ToolRuntime, watchEventMedia, watchedLabel, type ThoughtContext, type ToolMedia } from '../src/tool-runtime.js';
+import { cutVideo, type VideoCutter } from '../src/media-cut.js';
+import { labelsEventMedia } from '../src/media.js';
+import type { MediaLocation } from '../src/plugin-sdk.js';
+import type { publicFetch } from '../src/web.js';
+import { spawnSync } from 'node:child_process';
+import { loadUserPlugin } from '../src/plugin-loader.js';
+import http from 'node:http';
+import { once } from 'node:events';
 
 /** A constant-rate MPEG-1 Layer III stream at 44.1 kHz: `rate` is the header's bit-rate index, 9 for 128 kbit/s and 5 for 64. */
 function mp3(frames: number, rate = 9, lead: number[] = []): Buffer {
@@ -94,14 +102,14 @@ test('QQ voice is converted by SnowLuma and video fetched from its address, numb
     const event = store.receive(qqEvent({ key: 'qq:media', kind: 'message', at: Date.now(), text: 'look', groupId: 100, actorId: 7, payload: { message } }, store))!;
     const media = plugin.media!(event);
     assert.deepEqual(media.map(item => [item.kind, item.missingReason]), [['voice', undefined], ['video', undefined], ['voice', undefined], ['video', 'The video has no readable address.']]);
-    assert.deepEqual(await media[0]!.load(1_000_000), { data: VOICE, mimeType: 'audio/mpeg' });
+    assert.deepEqual(await media[0]!.load!(1_000_000), { data: VOICE, mimeType: 'audio/mpeg' });
     assert.deepEqual(calls, [{ action: 'get_record', args: { file: 'spoken.amr', out_format: 'mp3' } }]);
     // QQ's media host does not name the type; the file name the message gives does.
     const clip = await loadEventMedia({ maxMediaBytes: 500_000, maxMediaSeconds: 60 }, media[1]!);
     assert.equal(clip.mimeType, 'video/mp4'); assert.equal(clip.seconds, 5);
     assert.deepEqual(fetched, ['https://multimedia.nt.qq.com.cn/clip 500000']);
-    await assert.rejects(media[2]!.load(1_000_000), /no converted audio/);
-    await assert.rejects(media[0]!.load(100), /exceeds the size limit/);
+    await assert.rejects(media[2]!.load!(1_000_000), /no converted audio/);
+    await assert.rejects(media[0]!.load!(100), /exceeds the size limit/);
     // Without a connection to convert through, a voice message cannot be fetched at all.
     assert.equal(snowlumaToolsPlugin(cfg, account).media!(event)[0]!.missingReason, 'The voice message has no readable file.');
   } finally { store.close(); }
@@ -145,7 +153,7 @@ test('Telegram voice, audio, and video come in the formats Telegram holds them, 
     assert.deepEqual(downloads, ['voice/file_1.oga', 'voice/file_1.oga']);
     await assert.rejects(loadEventMedia(limits, song![0]!), /runs 200s; at most 60s/);
     // A failure says nothing of the address, which holds the account's token.
-    await assert.rejects(voice![0]!.load(2), error => error instanceof Error && error.message === 'Telegram media unavailable; it has not been perceived.');
+    await assert.rejects(voice![0]!.load!(2), error => error instanceof Error && error.message === 'Telegram media unavailable; it has not been perceived.');
   } finally { await host.stop(); store.close(); }
 });
 
@@ -313,11 +321,11 @@ test('a QQ file is seen as an image or perceived as media by its name, fetched f
     await assert.rejects(loadEventMedia({ ...cfg.limits, maxMediaBytes: 1_000_000 }, media[0]!), /This document is 2\.0 MB; at most 1\.0 MB/);
     // When the current address cannot be had, the one the message came with is tried.
     refuse = true;
-    assert.equal((await media[1]!.load(1_000_000)).mimeType, 'audio/flac');
+    assert.equal((await media[1]!.load!(1_000_000)).mimeType, 'audio/flac');
     assert.equal(fetched.at(-1), 'https://stale.example/song 1000000');
     refuse = false; asked.length = 0;
     const direct = store.receive(qqEvent({ key: 'qq:private-file', kind: 'message', at: Date.now(), text: 'file', actorId: 7, payload: { message: [file('notes.pdf', 'notes', 500, { file_hash: 'HASH' })] } }, store))!;
-    await plugin.media!(direct)[0]!.load(1_000_000);
+    await plugin.media!(direct)[0]!.load!(1_000_000);
     assert.deepEqual(asked, [{ action: 'get_private_file_url', args: { user_id: 7, file_id: 'notes', file_hash: 'HASH' } }]);
   } finally { store.close(); }
 });
@@ -376,7 +384,136 @@ test('an image or video whose address has lapsed is fetched from the one the mes
     // Too large is not a lapsed address, and is not asked about again.
     held = true; read.length = 0;
     const large = store.receive(qqEvent({ key: 'qq:large', kind: 'message', at: Date.now(), text: 'big', groupId: 100, actorId: 7, payload: { message_id: 556, message: [{ type: 'video', data: { file: 'big.mp4', url: 'https://multimedia.nt.qq.com.cn/oversized' } }] } }, store))!;
-    await assert.rejects(plugin.media!(large)[0]!.load(1000), /exceeds the size limit/);
+    await assert.rejects(plugin.media!(large)[0]!.load!(1000), /exceeds the size limit/);
     assert.deepEqual(read, []);
   } finally { store.close(); }
+});
+
+/** A video whose address its platform gives when asked, on a public address that need not be looked up. */
+function locatedVideo(where: Partial<MediaLocation>, media: Partial<ToolMedia> = {}) {
+  const asked: number[] = [];
+  const source: ToolMedia = { kind: 'video', locate: async () => { asked.push(Date.now()); return { url: 'https://8.8.8.8/clip.mp4', mimeType: 'video/mp4', headers: { Referer: 'https://example.com/' }, ...where }; }, ...media };
+  return { source, asked };
+}
+function videoTools(fetchError?: string) {
+  const fetched: { url: string; headers?: Record<string, string>; maxBytes: number }[] = [];
+  const fetchUrl = (async (url: string, options: Parameters<typeof publicFetch>[1]) => {
+    fetched.push({ url, ...(options.headers ? { headers: options.headers } : {}), maxBytes: options.maxBytes });
+    if (fetchError) throw new Error(fetchError);
+    return { data: mp4(1000, 4000), type: 'application/octet-stream', url };
+  }) as typeof publicFetch;
+  const cuts: { url: string; from: number; seconds: number; maxBytes: number; headers?: Record<string, string> }[] = [];
+  const cut: VideoCutter = async (source, from, seconds, maxBytes) => { cuts.push({ url: source.url, from, seconds, maxBytes, ...(source.headers ? { headers: source.headers } : {}) }); return { data: mp4(1000, seconds * 1000), seconds }; };
+  return { fetched, fetchUrl, cuts, cut };
+}
+
+test('a video whose address is known is fetched whole within the limits, and otherwise watched in parts as long as they allow', async () => {
+  const limits = { maxMediaBytes: 1_000_000, maxMediaSeconds: 60 };
+  const { fetched, fetchUrl, cuts, cut } = videoTools();
+  // Within the limits it is fetched whole, with the headers its host asks for and under the type its platform gave.
+  const whole = await watchEventMedia(limits, locatedVideo({ seconds: 4, bytes: 500_000 }).source, { fetchUrl, cut });
+  assert.equal(whole.part, undefined); assert.equal(whole.media.mimeType, 'video/mp4'); assert.equal(whole.media.seconds, 4);
+  assert.deepEqual(fetched, [{ url: 'https://8.8.8.8/clip.mp4', headers: { Referer: 'https://example.com/' }, maxBytes: 1_000_000 }]); assert.equal(cuts.length, 0);
+  // Longer than the limit, a part is as long as the limit allows, and the last one stops at the end.
+  const first = await watchEventMedia(limits, locatedVideo({ seconds: 150, bytes: 900_000 }).source, { fetchUrl, cut });
+  assert.deepEqual(first.part, { from: 0, to: 60, of: 150 }); assert.equal(first.media.seconds, 60);
+  assert.deepEqual(cuts.at(-1), { url: 'https://8.8.8.8/clip.mp4', from: 0, seconds: 60, maxBytes: 1_000_000, headers: { Referer: 'https://example.com/' } });
+  const last = await watchEventMedia(limits, locatedVideo({ seconds: 150, bytes: 900_000 }).source, { from: 120, fetchUrl, cut });
+  assert.deepEqual(last.part, { from: 120, to: 150, of: 150 }); assert.equal(cuts.at(-1)!.seconds, 30);
+  // A short video at a rate that would carry a part past the byte limit is cut shorter: 4 MB in 40 s leaves 9 s for 0.9 MB.
+  const dense = await watchEventMedia(limits, locatedVideo({ seconds: 40, bytes: 4_000_000 }).source, { fetchUrl, cut });
+  assert.deepEqual(dense.part, { from: 0, to: 9, of: 40 });
+  // What the platform said when listing it stands in for what the address does not say.
+  await watchEventMedia(limits, locatedVideo({}, { seconds: 90 }).source, { fetchUrl, cut });
+  assert.deepEqual(cuts.at(-1)!.seconds, 60);
+  assert.equal(fetched.length, 1, 'nothing over the limits is fetched whole');
+  // A video larger than it said is cut instead.
+  const oversized = videoTools('The response exceeds the size limit.');
+  assert.deepEqual((await watchEventMedia(limits, locatedVideo({ seconds: 30 }).source, { fetchUrl: oversized.fetchUrl, cut: oversized.cut })).part, { from: 0, to: 30, of: 30 });
+  assert.equal(oversized.fetched.length, 1); assert.equal(oversized.cuts.length, 1);
+  const failing = videoTools('HTTP 404');
+  await assert.rejects(watchEventMedia(limits, locatedVideo({ seconds: 30 }).source, { fetchUrl: failing.fetchUrl, cut: failing.cut }), /HTTP 404/); assert.equal(failing.cuts.length, 0);
+  // Refused before anything is cut: a point past the end, a local address, and a type no model takes.
+  const before = cuts.length;
+  await assert.rejects(watchEventMedia(limits, locatedVideo({ seconds: 150 }).source, { from: 150, fetchUrl, cut }), /is 2:30 long; from must be under 150/);
+  await assert.rejects(watchEventMedia(limits, locatedVideo({ url: 'http://127.0.0.1/clip.mp4', seconds: 600 }).source, { fetchUrl, cut }), /local, private network/);
+  await assert.rejects(watchEventMedia(limits, locatedVideo({ mimeType: 'application/x-mpegurl', seconds: 600 }).source, { fetchUrl, cut }), /Unsupported media format/);
+  await assert.rejects(watchEventMedia(limits, locatedVideo({ seconds: 150 }, { missingReason: 'The video is gone.' }).source, { fetchUrl, cut }), /The video is gone/);
+  assert.equal(cuts.length, before);
+  // Media its platform hands over whole is taken whole, and a voice message has no point to start from.
+  await assert.rejects(watchEventMedia(limits, voiceSource(), { from: 5 }), /perceived whole; from applies to a long video/);
+  assert.equal((await watchEventMedia(limits, voiceSource())).media.seconds, 2.6);
+  // Audio that can only be located is fetched whole like any other.
+  const heard = await loadEventMedia(limits, { kind: 'audio', locate: async () => ({ url: 'https://8.8.8.8/song.mp3', mimeType: 'audio/mpeg' }) }, undefined, (async (url: string) => ({ data: VOICE, type: '', url })) as typeof publicFetch);
+  assert.equal(heard.mimeType, 'audio/mpeg'); assert.equal(heard.seconds, 2.6);
+});
+
+test('a part of a long video says where it lies and where the next begins, and can be brought back when folded', () => {
+  assert.equal(clock(65), '1:05'); assert.equal(clock(3729), '1:02:09'); assert.equal(clock(0), '0:00');
+  assert.equal(watchedLabel({ kind: 'video' }, 0, 'e1'), 'Video 0 from event e1');
+  assert.equal(watchedLabel({ kind: 'video' }, 0, 'e1', { from: 0, to: 300, of: 1099 }), 'Video 0 from event e1, 0:00 to 5:00 of 18:19; from=300 continues');
+  assert.equal(watchedLabel({ kind: 'video' }, 0, 'e1', { from: 900, to: 1099, of: 1099 }), 'Video 0 from event e1, 15:00 to 18:19 of 18:19, to its end');
+  assert.equal(watchedLabel({ kind: 'video' }, 1, 'e1', { from: 60, to: 120.4 }), 'Video 1 from event e1, 1:00 to 2:00; from=120 continues if it goes on');
+  assert.ok(labelsEventMedia(watchedLabel({ kind: 'video' }, 0, 'e1', { from: 0, to: 300, of: 1099 })));
+  const folded = persistableMessage({ role: 'toolResult', toolCallId: 'c', toolName: 'view_event_media', isError: false, timestamp: 0, content: [
+    { type: 'text', text: watchedLabel({ kind: 'video' }, 0, 'e1', { from: 300, to: 600, of: 1099 }) }, { type: 'media', mimeType: 'video/mp4', data: 'AAAA', seconds: 300 } as never,
+  ] } as never) as { content: { text: string }[] };
+  assert.deepEqual(folded.content.map(block => block.text), ['Video 0 from event e1, 5:00 to 10:00 of 18:19; from=600 continues', '[Folded when the thought ended; it was 300s video; view_event_media brings it back]']);
+});
+
+const ffmpeg = spawnSync('ffmpeg', ['-version']).status === 0;
+test('ffmpeg cuts a part of a video read over HTTP by range, within the byte limit, and reads nothing but the network', { skip: !ffmpeg && 'ffmpeg is not installed' }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-cut-'));
+  const source = join(dir, 'source.mp4');
+  const made = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=25', '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '20', '-c:v', 'mpeg4', '-b:v', '400k', '-c:a', 'aac', '-b:a', '64k', '-movflags', '+faststart', '-y', source]);
+  assert.equal(made.status, 0, String(made.stderr));
+  const movie = readFileSync(source);
+  const requests: { range?: string; referer?: string }[] = [];
+  const server = http.createServer((request, response) => {
+    requests.push({ ...(request.headers.range ? { range: request.headers.range } : {}), ...(request.headers.referer ? { referer: request.headers.referer } : {}) });
+    const range = /bytes=(\d+)-(\d*)/.exec(request.headers.range ?? '');
+    if (!range) { response.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': movie.length, 'Accept-Ranges': 'bytes' }); response.end(movie); return; }
+    const start = Number(range[1]); const end = range[2] ? Number(range[2]) : movie.length - 1;
+    response.writeHead(206, { 'Content-Type': 'video/mp4', 'Content-Length': end - start + 1, 'Content-Range': `bytes ${start}-${end}/${movie.length}`, 'Accept-Ranges': 'bytes' });
+    response.end(movie.subarray(start, end + 1));
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(async () => { await new Promise<void>(resolve => server.close(() => resolve())); rmSync(dir, { recursive: true, force: true }); });
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/source.mp4`;
+  const part = await cutVideo({ url, headers: { Referer: 'https://example.com/' } }, 8, 6, 10_000_000);
+  assert.ok(Math.abs(part.seconds - 6) < 1, `a part of ${part.seconds}s`);
+  assert.equal(mp4Seconds(part.data), part.seconds);
+  assert.ok(requests.some(request => request.referer === 'https://example.com/'));
+  assert.ok(requests.some(request => request.range && request.range !== 'bytes=0-'), 'the part is read by range');
+  // A part that would pass the byte limit ends early, a little under it.
+  const capped = await cutVideo({ url }, 0, 20, 300_000);
+  assert.ok(capped.data.length <= 300_000 && capped.seconds < 10, `${capped.data.length} bytes, ${capped.seconds}s`);
+  // Only the network is read, a header cannot carry another, and a cut can be called off.
+  await assert.rejects(cutVideo({ url: `file://${source}` }, 0, 1, 1_000_000), /HTTP or HTTPS/);
+  await assert.rejects(cutVideo({ url, headers: { Referer: 'a\r\nX-Injected: b' } }, 0, 1, 1_000_000), /malformed/);
+  await assert.rejects(cutVideo({ url }, 0, 6, 1_000_000, AbortSignal.abort()), error => error instanceof Error && error.name === 'AbortError');
+});
+
+test('a user plugin lists the media in what it recorded and nowhere else, and a malformed listing is logged rather than thrown', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-media-plugin-')); const store = new Store(':memory:'); const cfg = config();
+  cfg.extensions.directory = join(dir, 'plugins'); cfg.extensions.dataDirectory = join(dir, 'data'); cfg.plugins.clips = true;
+  mkdirSync(join(dir, 'plugins', 'clips'), { recursive: true });
+  writeFileSync(join(dir, 'plugins', 'clips', 'index.mjs'), `export default { id: 'clips', apiVersion: 2, setup(ctx) {
+    ctx.media(event => event.payload.result.broken ? [{ kind: 'film' }] : [{ kind: 'video', seconds: 90, locate: async signal => ({ url: 'https://8.8.8.8/' + event.payload.result.name, mimeType: 'video/mp4', headers: { live: String(!signal.aborted) } }) }]);
+  } };`);
+  const loaded = await loadUserPlugin('clips', cfg, store, () => undefined, AbortSignal.timeout(5000));
+  await loaded.plugin.start?.();
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const host = new PluginHost([loaded.plugin]);
+  const recorded = (kind: string, result: Record<string, unknown>) => store.receive({ key: crypto.randomUUID(), kind, at: Date.now(), text: '', payload: { result } }, true)!;
+  const own = recorded('plugin:clips:reading', { name: 'one.mp4' });
+  const [clip, ...more] = host.media(own);
+  assert.equal(more.length, 0); assert.equal(clip!.kind, 'video'); assert.equal(clip!.seconds, 90); assert.equal(clip!.load, undefined);
+  assert.deepEqual(await clip!.locate!(), { url: 'https://8.8.8.8/one.mp4', mimeType: 'video/mp4', headers: { live: 'true' } });
+  assert.deepEqual(host.media(recorded('plugin:other:reading', { name: 'two.mp4' })), []);
+  assert.deepEqual(host.media(recorded('plugin:clips:reading', { broken: true })), []);
+  assert.match(JSON.stringify(store.logs(5).filter(entry => entry.kind === 'plugin_log')), /media must return items with a kind and a load or locate function/);
+  // Media a plugin listed is not fetched once that plugin has stopped.
+  await loaded.plugin.stop?.();
+  await assert.rejects(clip!.locate!(), /not active/);
 });

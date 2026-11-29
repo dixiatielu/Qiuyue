@@ -28,7 +28,8 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 function fastClock(t: TestContext) { let now = Date.now(); t.mock.method(Date, 'now', () => now += 2000); return (ms: number) => { now += ms; }; }
 function biliTransport(options: { noSubtitles?: boolean; subtitleFailure?: boolean; commentFailure?: boolean; externalSubtitle?: boolean } = {}) {
   const state = { loggedIn: true, favorite: false, loseFavoriteResponse: false, failFavoriteConfirmation: false, defaultFolder: true,
-    liked: false, loseLikeResponse: false, failLikeConfirmation: false, invalidLikeState: false, likeCode: 0 };
+    liked: false, loseLikeResponse: false, failLikeConfirmation: false, invalidLikeState: false, likeCode: 0,
+    videoUrl: 'https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/clouds.mp4?deadline=1' };
   const requests: { url: URL; init?: RequestInit }[] = [];
   const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input)); requests.push({ url, init });
@@ -55,6 +56,7 @@ function biliTransport(options: { noSubtitles?: boolean; subtitleFailure?: boole
       case '/x/web-interface/wbi/search/type': return json({ code: 0, data: { result: [{ type: 'video', bvid: video, title: '<em>Clouds</em>', author: 'Painter', typename: '绘画', duration: '07:15' }, { type: 'ketang', bvid: '', title: 'Paid course' }], numPages: 2 } });
       case '/x/web-interface/wbi/view': return json({ code: 0, data: { bvid: video, aid: 42, title: 'Clouds', desc: 'Draw clouds', owner: { name: 'Painter' }, pic: 'https://i0.hdslb.com/cover.jpg', pages: [1, 2].map(page => ({ page, cid: 100 + page, part: `Part ${page}`, duration: 200 })) } });
       case '/x/player/wbi/v2': return options.subtitleFailure ? json({ code: -101 }) : json({ code: 0, data: { subtitle: { subtitles: options.noSubtitles ? [] : [{ lan: 'zh-CN', lan_doc: '中文', subtitle_url: options.externalSubtitle ? 'https://evil.example/steal' : '//i0.hdslb.com/subtitle.json' }] } } });
+      case '/x/player/wbi/playurl': return json({ code: 0, data: { quality: 16, format: 'mp4', durl: [{ url: state.videoUrl, size: 9_000_000, length: 200_000 }] } });
       case '/x/v2/reply/wbi/main': return options.commentFailure ? json({ code: -352 }) : json({ code: 0, data: { replies: [{ rpid: 12, member: { uname: 'A viewer' }, content: { message: 'Useful!' } }] } });
       default: throw new Error(`Unexpected request ${url.pathname}`);
     }
@@ -121,7 +123,7 @@ test('Bilibili discovery, real sources, saved intent and subtitle cursors surviv
     const read = await h.run('bili_read', { input: video });
     assert.equal(read.result.subtitles.lines.length, 80); assert.deepEqual(read.result.nextCursor, { part: 1, subtitleOffset: 80 });
     assert.equal(h.store.event(read.sourceId)?.kind, 'plugin:bilibili:reading'); assert.ok(h.thought.sources.has(read.sourceId));
-    assert.match(read.result.perception, /No video frames or audio/);
+    assert.match(read.result.perception, /has not been watched: view_event_media/); assert.equal(read.result.cid, 101);
     await h.run('bili_keep', { id: video, saved: true, note: 'Try the cloud shading tomorrow' });
     h.store.close(); h = await harness(t, 'bilibili', transport.fetcher, new Store(join(dir, 'life.sqlite')));
     assert.equal((await h.run('bili_history', { savedOnly: true })).items[0].note, 'Try the cloud shading tomorrow');
@@ -171,12 +173,22 @@ test('video URLs are constrained, short links lose credentials, and untrusted su
   } finally { h.store.close(); }
 });
 
+// As the service gave them in November 2026: keyed by codec under names it changes, the fragmented files silent.
+const xhsVideo = { capa: { duration: 77 }, media: { video: { duration: 77 }, stream: {
+  EF4: [{ format: 'mp4', videoCodec: 'EF4', audioCodec: 'aac', size: 21_833_628, duration: 77_368, masterUrl: 'https://sns-video-qc.xhscdn.com/stream/h264.mp4?sign=a&t=1', backupUrls: ['https://sns-bak-v6.xhscdn.com/stream/h264.mp4'] }],
+  EF5: [
+    { format: 'fmp4', videoCodec: 'EF5', audioCodec: '', size: 5_000_000, duration: 77_366, masterUrl: 'https://sns-video-qc.xhscdn.com/stream/silent.mp4?sign=b&t=1', backupUrls: [] },
+    { format: 'mp4', videoCodec: 'EF5', audioCodec: 'aac', size: 8_822_936, duration: 77_368, masterUrl: 'https://sns-video-qc.xhscdn.com/stream/hevc.mp4?sign=c&t=1', backupUrls: ['https://sns-bak-v6.xhscdn.com/stream/hevc.mp4'] },
+  ],
+} }, subtitles: { 'en-US': [{ url: 'https://sns-subtitle-s1.xhscdn.com/en.srt' }], 'zh-CN': [{ url: 'https://sns-subtitle-s1.xhscdn.com/zh.srt?sign=d' }] } };
 function xhsTransport() {
   const state = { loggedIn: true, failedDetail: false, differentNote: false, favorite: false, loseFavoriteResponse: false, images: ['https://sns-webpic-qc.xhscdn.com/cloud.jpg'],
-    liked: false, loseLikeResponse: false, failLikeConfirmation: false, invalidLikeState: false, wrongLikeReceipt: false };
+    liked: false, loseLikeResponse: false, failLikeConfirmation: false, invalidLikeState: false, wrongLikeReceipt: false,
+    video: false, subtitleFailure: false };
   const requests: { url: URL; init?: RequestInit }[] = [];
   const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input)); requests.push({ url, init });
+    if (url.hostname === 'sns-subtitle-s1.xhscdn.com') return state.subtitleFailure ? new Response('', { status: 500 }) : new Response('1\r\n00:00:01,000 --> 00:00:03,000\r\n大家好\r\n\r\n2\r\n00:00:03,500 --> 00:00:05,000\r\n<i>今天画云</i>\r\n');
     switch (url.pathname) {
       case '/api/v1/login/status': return json({ success: true, data: { is_logged_in: state.loggedIn } });
       case '/api/v1/feeds/list': case '/api/v1/feeds/search': return json({ success: true, data: { feeds: [
@@ -194,7 +206,8 @@ function xhsTransport() {
         return json({ success: true, data: { feed_id: state.wrongLikeReceipt ? 'another-note' : note, success: true, message: 'ok' } });
       }
       case '/api/v1/feeds/detail': return state.failedDetail ? json({ error: 'private-token private details' }) : json({ success: true, data: { feed_id: note, data: {
-        note: { noteId: state.differentNote ? '74f1a2b3c4d5e6f7a8b9c0d1' : note, title: 'Cloud painting', desc: 'My watercolor method', type: 'normal', user: { nickname: 'Artist' }, imageList: state.images.map(urlDefault => ({ urlDefault })), interactInfo: { liked: state.invalidLikeState ? null : state.liked } },
+        note: { noteId: state.differentNote ? '74f1a2b3c4d5e6f7a8b9c0d1' : note, title: 'Cloud painting', desc: 'My watercolor method', type: state.video ? 'video' : 'normal', user: { nickname: 'Artist' }, imageList: state.images.map(urlDefault => ({ urlDefault })), interactInfo: { liked: state.invalidLikeState ? null : state.liked },
+          ...(state.video ? { video: xhsVideo } : {}) },
         comments: { list: [{ id: 'c1', content: 'Nice clouds', userInfo: { nickname: 'Viewer' } }], hasMore: true },
       } } });
       default: throw new Error(`Unexpected ${url.pathname}`);
@@ -242,6 +255,64 @@ test('missing Xiaohongshu login and missing access tokens are actionable failure
     transport.state.loggedIn = true;
     const read = await h.run('xhs_read', { input: `https://www.xiaohongshu.com/explore/${note}?xsec_token=from-link` });
     assert.equal(read.result.title, 'Cloud painting');
+  } finally { h.store.close(); }
+});
+
+test('a Bilibili reading holds its video, found afresh as one MP4 when watched, and the CDN gets no account Cookie', async t => {
+  fastClock(t); const transport = biliTransport(); const h = await harness(t, 'bilibili', transport.fetcher);
+  try {
+    const read = await h.run('bili_read', { input: `https://www.bilibili.com/video/${video}?p=2` });
+    const media = h.host.media(h.store.event(read.sourceId)!);
+    assert.equal(media.length, 1); assert.equal(media[0]!.kind, 'video'); assert.equal(media[0]!.seconds, 200);
+    assert.equal(transport.requests.some(r => r.url.pathname === '/x/player/wbi/playurl'), false, 'reading asks for no video address');
+    const location = await media[0]!.locate!();
+    assert.deepEqual({ ...location, headers: undefined }, { url: transport.state.videoUrl, mimeType: 'video/mp4', seconds: 200, bytes: 9_000_000, headers: undefined });
+    assert.equal(location.headers?.Referer, 'https://www.bilibili.com/'); assert.equal(location.headers?.Cookie, undefined);
+    const playurl = transport.requests.find(r => r.url.pathname === '/x/player/wbi/playurl')!;
+    assert.deepEqual(['bvid', 'cid', 'qn', 'fnval', 'platform'].map(key => playurl.url.searchParams.get(key)), [video, '102', '16', '1', 'html5']);
+    assert.ok(playurl.url.searchParams.has('w_rid'));
+    // A reading recorded before its part's cid was kept finds the cid among the video's parts.
+    const older = h.store.receive({ key: 'older-reading', kind: 'plugin:bilibili:reading', at: Date.now(), text: '', payload: { result: { id: video, part: 1, durationSeconds: 200 } } }, true)!;
+    const views = transport.requests.filter(r => r.url.pathname === '/x/web-interface/wbi/view').length;
+    await h.host.media(older)[0]!.locate!();
+    assert.equal(transport.requests.filter(r => r.url.pathname === '/x/web-interface/wbi/view').length, views + 1);
+    assert.equal(transport.requests.findLast(r => r.url.pathname === '/x/player/wbi/playurl')!.url.searchParams.get('cid'), '101');
+    // Only Bilibili's own video hosts are taken, and only what this plugin recorded is its to describe.
+    transport.state.videoUrl = 'https://evil.example/clouds.mp4';
+    await assert.rejects(media[0]!.locate!(), /Unexpected video host/);
+    const foreign = h.store.receive({ key: 'foreign-reading', kind: 'plugin:other:reading', at: Date.now(), text: '', payload: { result: { id: video, part: 1 } } }, true)!;
+    assert.deepEqual(h.host.media(foreign), []);
+    assert.deepEqual(h.host.media(h.store.event((await h.run('bili_browse')).sourceId)!), [], 'a search preview holds no video');
+  } finally { h.store.close(); }
+});
+
+test('a Xiaohongshu video note is read with its subtitles and watched from the smallest file holding its sound, found afresh', async t => {
+  fastClock(t); const transport = xhsTransport(); transport.state.video = true; const h = await harness(t, 'xiaohongshu', transport.fetcher);
+  try {
+    await h.run('xhs_browse');
+    const read = await h.run('xhs_read', { input: note });
+    assert.equal(read.result.noteType, 'video'); assert.deepEqual(read.result.video, { seconds: 77, index: 0 });
+    assert.deepEqual(read.result.subtitles, { status: 'available', language: 'zh-CN', lines: [{ from: 1, text: '大家好' }, { from: 3.5, text: '今天画云' }], total: 2, truncated: false });
+    assert.match(read.result.perception, /has not been watched: view_event_media/);
+    const subtitle = transport.requests.find(r => r.url.hostname === 'sns-subtitle-s1.xhscdn.com')!;
+    assert.equal(subtitle.url.pathname, '/zh.srt'); assert.equal(new Headers(subtitle.init?.headers).get('authorization'), null);
+    const [media, ...rest] = h.host.media(h.store.event(read.sourceId)!);
+    assert.equal(rest.length, 0); assert.equal(media!.kind, 'video'); assert.equal(media!.seconds, 77);
+    const details = () => transport.requests.filter(r => r.url.pathname.endsWith('/detail')).length;
+    const before = details();
+    const location = await media!.locate!();
+    // The fragmented file is smaller but silent; of the files with sound, HEVC is the smaller.
+    assert.deepEqual({ ...location, headers: undefined }, { url: 'https://sns-video-qc.xhscdn.com/stream/hevc.mp4?sign=c&t=1', mimeType: 'video/mp4', seconds: 77.368, bytes: 8_822_936, headers: undefined });
+    assert.equal(location.headers?.Authorization, undefined); assert.equal(details(), before + 1);
+    // Failed subtitles leave the reading and say so; an image note holds no video.
+    transport.state.subtitleFailure = true;
+    assert.match((await h.run('xhs_read', { input: note })).result.warnings[0], /subtitles: xiaohongshu HTTP 500/);
+    transport.state.video = false;
+    const image = await h.run('xhs_read', { input: note });
+    assert.equal(image.result.video, undefined); assert.deepEqual(h.host.media(h.store.event(image.sourceId)!), []);
+    // A note whose access token was never kept must be found again before it can be watched.
+    const stranger = h.store.receive({ key: 'stranger', kind: 'plugin:xiaohongshu:reading', at: Date.now(), text: '', payload: { result: { id: '74f1a2b3c4d5e6f7a8b9c0d1', noteType: 'video' } } }, true)!;
+    await assert.rejects(h.host.media(stranger)[0]!.locate!(), /access token/);
   } finally { h.store.close(); }
 });
 

@@ -13,10 +13,9 @@ export function publicAddress(address: string): boolean {
   return isIP(address) === 6 && /^[23]/.test(normalized) && !(parts[0] === '2001' && (second < 0x200 || second === 0xdb8)) && !normalized.startsWith('2002:');
 }
 
-export async function publicFetch(input: string, options: { maxBytes: number; timeoutMs: number; signal?: AbortSignal; headers?: Record<string, string>; method?: 'GET' | 'POST'; body?: string }, redirects = 0): Promise<{ data: Buffer; type: string; url: string }> {
-  const signal = AbortSignal.any([AbortSignal.timeout(options.timeoutMs), ...(options.signal ? [options.signal] : [])]);
-  const url = new URL(input);
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || redirects > 4) throw new Error('Only public HTTP/HTTPS URLs are allowed, with at most four redirects.');
+/** The address a public HTTP(S) URL resolves to, refusing one that reaches a local, private, or reserved network. */
+export async function publicTarget(url: URL, signal: AbortSignal): Promise<{ address: string; family: number }> {
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Only public HTTP/HTTPS URLs are allowed.');
   const host = url.hostname.replace(/^\[|\]$/g, '');
   signal.throwIfAborted();
   let aborted!: () => void;
@@ -26,8 +25,15 @@ export async function publicFetch(input: string, options: { maxBytes: number; ti
     finally { signal.removeEventListener('abort', aborted); }
   })();
   if (!addresses.length || addresses.some(x => !publicAddress(x.address))) throw new Error('The web tool cannot access local, private network, or reserved addresses.');
-  const target = addresses[0]!;
   signal.throwIfAborted();
+  return addresses[0]!;
+}
+
+export async function publicFetch(input: string, options: { maxBytes: number; timeoutMs: number; signal?: AbortSignal; headers?: Record<string, string>; method?: 'GET' | 'POST'; body?: string }, redirects = 0): Promise<{ data: Buffer; type: string; url: string }> {
+  const signal = AbortSignal.any([AbortSignal.timeout(options.timeoutMs), ...(options.signal ? [options.signal] : [])]);
+  const url = new URL(input);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || redirects > 4) throw new Error('Only public HTTP/HTTPS URLs are allowed, with at most four redirects.');
+  const target = await publicTarget(url, signal);
   const result = await new Promise<{ data: Buffer; type: string; redirect?: string }>((resolve, reject) => {
     const request = (url.protocol === 'https:' ? httpsRequest : httpRequest)(url, {
       signal,

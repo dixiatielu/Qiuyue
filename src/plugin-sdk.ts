@@ -78,6 +78,11 @@ export interface PluginContext {
   /** Register an entire native API catalog during setup. */
   adapter(adapter: NativeAdapterDefinition): void;
   observe(provider: (events: readonly PluginEvent[]) => string[]): void;
+  /**
+   * List the audio and video in events this plugin recorded, such as a video its reading tool found, so the model can
+   * perceive them through `view_event_media` (ADR-0029). Only this plugin's own events are passed.
+   */
+  media(provider: (event: PluginEvent) => EventMedia[]): void;
   activity(activity: UserActivity): void;
   /** Begins after activation. Calls never overlap and are drained before reload. */
   every(ms: number, work: (signal: AbortSignal) => void | Promise<void>): void;
@@ -108,6 +113,28 @@ export interface PluginDefinition extends PluginManifest {
 }
 export const definePlugin = <T extends PluginDefinition>(definition: T): T => definition;
 
+/** Where audio or video can be read over HTTP(S) at this moment. */
+export interface MediaLocation {
+  url: string;
+  mimeType: string;
+  /** Sent when reading it, such as a User-Agent or Referer its host asks for. Never credentials. */
+  headers?: Record<string, string>;
+  seconds?: number;
+  bytes?: number;
+}
+/**
+ * A voice message, audio, video, or PDF document in an event, in the order the event's record numbers them (ADR-0029).
+ * `load` returns it whole in a format models take (such as MP3, Ogg, MP4, or PDF) and refuses anything over `maxBytes`.
+ * `locate` says where a video is: the host fetches it whole when it is within the limits and otherwise cuts the part
+ * asked for with ffmpeg, so a long video is watched in parts. Give at least one of them.
+ */
+export interface EventMedia {
+  kind: 'voice' | 'audio' | 'video' | 'document';
+  seconds?: number;
+  bytes?: number;
+  load?(maxBytes: number, signal: AbortSignal): Promise<{ data: Uint8Array; mimeType: string; seconds?: number }>;
+  locate?(signal: AbortSignal): Promise<MediaLocation>;
+}
 /** Resolved local media asset passed to platform adapters for native encoding (e.g. multipart upload or base64 URI). */
 export interface AdapterMediaAsset {
   readonly data: Uint8Array;
@@ -143,12 +170,8 @@ export interface NativeAdapterDefinition {
   };
   /** Images come from the event's actual native media, and are loaded only when shown. */
   images?(event: PluginEvent): { label: string; autoView?: boolean; load(signal: AbortSignal): Promise<{ data: Uint8Array; mimeType: string }> }[];
-  /**
-   * The voice messages, audio, video, and PDF documents in an event, in the order the event's record numbers them. A voice
-   * message is heard with its observation by a model that takes audio; the rest is perceived on request. `load` returns a
-   * format models take (such as MP3, Ogg, MP4, or PDF) and refuses anything over `maxBytes`.
-   */
-  media?(event: PluginEvent): { kind: 'voice' | 'audio' | 'video' | 'document'; seconds?: number; bytes?: number; load(maxBytes: number, signal: AbortSignal): Promise<{ data: Uint8Array; mimeType: string; seconds?: number }> }[];
+  /** The media in an event. A voice message is heard with its observation by a model that takes audio; the rest is perceived on request. */
+  media?(event: PluginEvent): EventMedia[];
   start?(context: AdapterContext): void | Promise<void>;
   stop?(): void | Promise<void>;
 }
