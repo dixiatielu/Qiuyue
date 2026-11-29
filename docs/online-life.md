@@ -82,7 +82,7 @@ npm run dev -- plugins reload xiaohongshu --config config.json
 - B 站请求 `playurl` 的 HTML5 版本（`qn=16`、`fnval=1`、`platform=html5`），得到一个同时含画面和声音的 360p H.264/AAC MP4，通常每分钟 1.5–3 MB。只接受 B 站自己的视频 CDN，Cookie 不会发给 CDN。
 - 小红书用浏览时私下保存的访问令牌重新读取笔记详情，从带音轨的 MP4 中选最小的一个（通常是 HEVC，约 0.9 Mbit/s，H.264 版本要大 2–3 倍）；无音轨的 `fmp4` 不选。令牌不在时需要先用 `xhs_browse` 重新找到这条笔记。
 
-宿主决定怎么取：视频在 `limits.maxMediaSeconds` 和 `limits.maxMediaBytes` 以内就整段下载；更长或更大的分段观看，每段在这两个上限内，由 `ffmpeg` 按字节范围直接从地址剪出，不重新编码。每段的说明写明起止时间和下一段的 `from`，例如 `Video 0 from event …, 10:00 to 15:00 of 33:31; from=900 continues`，看到哪里、要不要继续由秋月自己决定。观看进度不另存，结束思考后折叠的说明里仍留有这些时间。常驻进程的 `PATH` 里需要有 `ffmpeg`；没有时，只有能整段放下的视频可以看，较长的会说明原因。一段视频按播放时长计费，约每秒 100 token，默认 5 分钟一段约 3 万 token。
+宿主决定怎么取：视频在 `limits.maxMediaSeconds` 和 `limits.maxMediaBytes` 以内就整段下载；更长或更大的分段观看，每段在这两个上限内，由 `ffmpeg` 按字节范围直接从地址剪出，不重新编码。每段的说明写明起止时间和下一段的 `from`，例如 `Video 0 from event …, 10:00 to 15:00 of 33:31; from=900 continues`，看到哪里、要不要继续由秋月自己决定。观看进度不另存，结束思考后折叠的说明里仍留有这些时间。常驻进程的 `PATH` 里需要有 `ffmpeg`；没有时，只有能整段放下的视频可以看，较长的会说明原因。一段视频按播放时长计费，约每秒 100 token，默认 5 分钟一段约 3 万 token。思考所用模型不收视频时（例如复盘用的 Claude），同一段改为最多 `limits.maxImages` 张静帧（不超过 10 张，相隔至少 3 秒，长边不超过 768 像素），注明没有动态和声音；B 站 8 张约 6 秒取完。
 
 这一能力需要支持插件交出媒体的主程序（`ctx.media`）。旧版主程序加载 0.5.0 B 站或 0.4.0 小红书插件时会拒绝并保留旧版本运行，需先 `npm run build` 并重启常驻进程。
 

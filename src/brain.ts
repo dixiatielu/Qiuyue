@@ -10,6 +10,7 @@ import { eventChat, ambientEvent, ownEvent } from './domain.js';
 import { Store, digest } from './store.js';
 import { normalizeImageBlocks } from './image.js';
 import { ensureCurrent, FIND_TOOLS, isLookup, type ThoughtContext, type ToolSet } from './tools.js';
+import { stillViewer } from './tool-runtime.js';
 import { foldNoopCalls, foldReplies, portableMessages, TokenMeter, toModelMessages, type ContextCheckpoint } from './context.js';
 import { applyRuntimeUpdate, carry, runtimeUpdate, type RuntimeSnapshot } from './runtime-context.js';
 import type { SemanticRecall } from './recall.js';
@@ -116,6 +117,7 @@ export class PiBrain implements Brain {
     const summary = compactionBackend ?? (config.compaction.model ? createModelBackend(use.compaction, credential, { requireVision: false }) : undefined);
     this.summaryBackend = summary && { model: summary.model, stream: loading(summary.stream) };
     if (!model.input.includes('image')) throw new Error('Select a model that supports image input.');
+    tools.perceiveWith(model);
     this.identity = contextIdentity(config, tools);
     this.compactor = new ContextCompactor({
       config, store, owner, credential, meter: this.meter, stream: this.stream, summaryBackend: this.summaryBackend,
@@ -494,7 +496,7 @@ export class PiBrain implements Brain {
   /** `ended`: the thought came to its own end, so lookups that led to nothing else leave with it. */
   private fold(everything = true, ended = false) {
     const acted = [...this.otherCalls].some(id => !this.noopCalls.has(id));
-    const options = { everything, noopCalls: this.noopCalls, ...(ended && !acted ? { lookupCalls: this.lookupCalls } : {}), imageViewer: (label: string) => this.tools.plugins.imageViewer(label) };
+    const options = { everything, noopCalls: this.noopCalls, ...(ended && !acted ? { lookupCalls: this.lookupCalls } : {}), imageViewer: (label: string) => this.tools.plugins.imageViewer(label) ?? stillViewer(label) };
     const result = foldThoughtMessages(this.agent.state.messages, options);
     if (!result.changed) return;
     this.store.archiveContext(this.agent.state.messages, [...this.thought.sources]);

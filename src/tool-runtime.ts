@@ -6,8 +6,8 @@ import { Store, type RevisionReach } from './store.js';
 import { ActionNotDispatchedError, definitelyFailed, nativeErrorResult, nativeToolName, type NativeActionDefinition } from './platform.js';
 import type { AdapterInfo, EventMedia, MediaLocation } from './plugin-sdk.js';
 import { fetchImage, publicFetch, publicTarget } from './web.js';
-import { mediaModality, mediaSeconds, mediaTokens, pdfPages, type ContentBlock, type MediaContent } from './media.js';
-import { cutVideo, type VideoCutter } from './media-cut.js';
+import { mediaModality, mediaSeconds, mediaTokens, pdfPages, type ContentBlock, type MediaContent, type MediaModality } from './media.js';
+import { cutVideo, videoStills, type StillTaker, type VideoCutter, type VideoInput, type VideoStill } from './media-cut.js';
 
 export interface ToolImage {
   label: string;
@@ -96,12 +96,57 @@ export async function loadEventMedia(limits: MediaLimits, source: ToolMedia, sig
   return perceivable(limits, source.kind, { ...loaded, seconds: loaded.seconds ?? source.seconds });
 }
 /** The line before media perceived on request: which it is and, for a part of a long video, where it lies and where the next begins. */
-export function watchedLabel(source: Pick<ToolMedia, 'kind'>, index: number, eventId: string, part?: WatchedMedia['part']): string {
+export function watchedLabel(source: Pick<ToolMedia, 'kind'>, index: number, eventId: string, part?: WatchedMedia['part'], note?: string): string {
   const label = mediaLabel(source, index, `event ${eventId}`);
   const named = label[0]!.toUpperCase() + label.slice(1);
-  if (!part) return named;
+  const noted = note ? `; ${note}` : '';
+  if (!part) return named + noted;
   const span = `${named}, ${clock(part.from)} to ${clock(part.to)}${part.of === undefined ? '' : ` of ${clock(part.of)}`}`;
-  return part.of !== undefined && part.to >= part.of - 1 ? `${span}, to its end` : `${span}; from=${Math.floor(part.to)} continues${part.of === undefined ? ' if it goes on' : ''}`;
+  return (part.of !== undefined && part.to >= part.of - 1 ? `${span}, to its end` : `${span}; from=${Math.floor(part.to)} continues${part.of === undefined ? ' if it goes on' : ''}`) + noted;
+}
+/** The modality a model must take to perceive media of this kind. */
+export const kindModality = (kind: ToolMedia['kind']): MediaModality => kind === 'document' ? 'pdf' : kind === 'video' ? 'video' : 'audio';
+/** The line before a still, which says once it is folded how to see its part again. */
+export const stillLabel = (at: number, index: number, eventId: string) => `Still at ${clock(at)} of video ${index} from event ${eventId}`;
+export const stillViewer = (label: string) => /^Still at [\d:]+ of video \d+ from event /.test(label) ? 'view_event_media' : undefined;
+/** Stills of a part of a video, from and to seconds into it, and how far apart they were taken. */
+export interface VideoStills { stills: VideoStill[]; part: { from: number; to: number; of?: number }; every: number }
+/**
+ * Frames of a part of a video, for a model that takes images and no video: up to `limits.maxImages` of them (at most 10)
+ * spread over a part as long as `maxMediaSeconds`, a few seconds apart at least. They show what is on screen, without
+ * motion or sound.
+ */
+export async function watchVideoStills(limits: MediaLimits & { maxImages: number }, source: ToolMedia, options: { from?: number; signal?: AbortSignal; stills?: StillTaker } = {}): Promise<VideoStills> {
+  const { from = 0, signal, stills = videoStills } = options;
+  if (source.missingReason) throw new Error(source.missingReason);
+  if (source.kind !== 'video') throw new Error(`Stills are taken of a video, not of this ${source.kind}.`);
+  const count = Math.min(limits.maxImages, 10);
+  if (count < 1) throw new Error('limits.maxImages is 0, so no stills of a video can be shown.');
+  const within = AbortSignal.any([AbortSignal.timeout(180_000), ...(signal ? [signal] : [])]);
+  let input: VideoInput; let total: number | undefined;
+  if (source.locate) {
+    const location = await located(source, within);
+    if (mediaModality(location.mimeType) !== 'video') throw new Error(`Unsupported media format: ${location.mimeType}.`);
+    total = location.seconds ?? source.seconds;
+    await publicTarget(new URL(location.url), within);
+    input = { url: location.url, ...(location.headers ? { headers: location.headers } : {}) };
+  } else if (source.load) {
+    // A video its platform hands over whole is fetched whole, within the byte limit, and the stills are taken from its bytes.
+    if (source.bytes !== undefined && source.bytes > limits.maxMediaBytes) throw tooLarge('video', source.bytes, limits);
+    const loaded = await source.load(limits.maxMediaBytes, within);
+    if (loaded.data.byteLength > limits.maxMediaBytes) throw tooLarge('video', loaded.data.byteLength, limits);
+    total = loaded.seconds ?? source.seconds ?? mediaSeconds(loaded.data, loaded.mimeType);
+    input = { data: loaded.data };
+  } else throw new Error('This video cannot be fetched.');
+  if (total !== undefined && from >= total) throw new Error(`This video is ${clock(total)} long; from must be under ${Math.floor(total)}.`);
+  const length = total === undefined ? limits.maxMediaSeconds : Math.min(limits.maxMediaSeconds, total - from);
+  const shown = Math.max(1, Math.min(count, Math.floor(length / 3)));
+  const every = length / shown;
+  // Each from within its stretch, so none is the black of a first frame. ffmpeg keeps the frame nearest each point and
+  // decides on the last only once it sees half a stretch beyond it; at the middle that fell on the end of the video.
+  const taken = await stills(input, { start: from + every * 0.4, every, count: shown }, within);
+  if (!taken.length) throw new Error('No stills could be taken from this part of the video.');
+  return { stills: taken, part: { from, to: from + length, ...(total === undefined ? {} : { of: total }) }, every };
 }
 /** Media perceived on request: whole, or the part of a long video that was cut, from and to seconds into it. */
 export interface WatchedMedia { media: MediaContent; part?: { from: number; to: number; of?: number } }

@@ -7,7 +7,9 @@ import { actionSummary } from './runtime-context.js';
 import { ChatRecord } from './record.js';
 import type { SemanticRecall } from './recall.js';
 import { PluginHost, type PluginTool } from './plugins.js';
-import { ensureCurrent, jsonResult, ToolRuntime, watchEventMedia, watchedLabel, type ThoughtContext } from './tool-runtime.js';
+import { ensureCurrent, jsonResult, kindModality, stillLabel, ToolRuntime, watchEventMedia, watchedLabel, watchVideoStills, type ThoughtContext } from './tool-runtime.js';
+import { mediaCarriage } from './model-config.js';
+import type { Api, Model } from '@earendil-works/pi-ai';
 import { validatedMemoryTool } from './memory-tool.js';
 import { loadsToolsOnDemand, type ModelOwner } from './model.js';
 export { ensureCurrent, type ThoughtContext } from './tool-runtime.js';
@@ -31,6 +33,8 @@ export interface ToolSet {
   };
   /** The same tools narrowed to those a filter keeps, loading on their own for the model that will use them. */
   only(keep: (tool: AgentTool) => boolean, owner: ModelOwner): ToolSet;
+  /** Name the model the thinking process holding these tools uses, so that media it cannot take is not fetched for it (ADR-0029). */
+  perceiveWith(model: Pick<Model<Api>, 'api' | 'input'>): void;
   readonly plugins: PluginHost;
 }
 /** A review reads what happened and keeps what it learns, and schedules a commitment it finds still owed; it sends nothing, and activity and life plans stay with the conversations (ADR-0012). */
@@ -50,6 +54,8 @@ export function createTools(config: Config, store: Store, context: () => Thought
   const limits = { ...config.development, experienceChars: config.memory.experienceChars };
   const runtime = new ToolRuntime(config, store, context, plugins);
   const tool = runtime.jsonTool.bind(runtime);
+  /** The model the thinking process holding these tools uses; unnamed, media is fetched whatever it takes. */
+  let perceiver: Pick<Model<Api>, 'api' | 'input'> | undefined;
   const withPlugins = plugins.bind(runtime);
   const builtins: AgentTool[] = [
     {
@@ -66,9 +72,21 @@ export function createTools(config: Config, store: Store, context: () => Thought
       },
     },
     // Declared whatever the model takes: the tools a working context declares are part of its identity, and a model that takes none reads a line saying so (ADR-0029).
-    runtime.tool('view_event_media', 'Listen to a voice message or an audio file, watch a video, or read a PDF document, in an original event. index counts the voice, audio, video, and documents in that event from 0, as an observation numbers them ([voice 0], [video 0], [file paper.pdf, document 0]); a tool result that found a video says which. You hear, see, and read it yourself; what you cannot take comes back as a line saying so. A video too long or large to take at once is watched in parts: each part says where it ends, and from continues there.',
+    runtime.tool('view_event_media', 'Listen to a voice message or an audio file, watch a video, or read a PDF document, in an original event. index counts the voice, audio, video, and documents in that event from 0, as an observation numbers them ([voice 0], [video 0], [file paper.pdf, document 0]); a tool result that found a video says which. You hear, see, and read it yourself; what you cannot take comes back as a line saying so, and if you take no video you are shown stills of it instead, without motion or sound. A video too long or large to take at once is watched in parts: each part says where it ends, and from continues there.',
       Type.Object({ id: string('Event ID', 100), index: Type.Optional(Type.Integer({ minimum: 0, description: 'Which one in the event; 0 if omitted' })), from: Type.Optional(Type.Integer({ minimum: 0, description: 'For a video: the second to start watching from; 0 if omitted' })) }), async (args, signal) => {
         const { event, index, source } = runtime.resolveEventMedia(args);
+        const modality = kindModality(source.kind);
+        // Nothing is fetched for a model that cannot take it: audio and documents are refused, and a video is shown as stills.
+        if (perceiver && !mediaCarriage(perceiver, modality)) {
+          if (modality !== 'video') throw new Error(`The model you are thinking with takes no ${modality === 'pdf' ? 'documents' : 'audio'}, so this ${source.kind} was not fetched.`);
+          const { stills, part, every } = await watchVideoStills(config.limits, source, { from: args.from ?? 0, ...(signal ? { signal } : {}) });
+          ensureCurrent(store, context(), signal);
+          context().sources.add(event.id);
+          const note = `shown as ${stills.length} ${stills.length === 1 ? 'still' : `stills, one every ${Math.round(every)}s,`} without motion or sound, as the model you are thinking with takes no video`;
+          return { content: [{ type: 'text', text: watchedLabel(source, index, event.id, part, note) }, ...stills.flatMap(still => [
+            { type: 'text' as const, text: stillLabel(still.at, index, event.id) }, { type: 'image' as const, data: still.data.toString('base64'), mimeType: 'image/jpeg' },
+          ])], details: {} };
+        }
         const { media, part } = await watchEventMedia(config.limits, source, { from: args.from ?? 0, ...(signal ? { signal } : {}) });
         ensureCurrent(store, context(), signal);
         context().sources.add(event.id);
@@ -239,6 +257,7 @@ export function createTools(config: Config, store: Store, context: () => Thought
         restore: declared => { const waiting = deferrable(all()); loaded.clear(); for (const name of declared) if (waiting.has(name)) loaded.add(name); },
       },
       only: (keep, reviewer) => view(item => visible(item) && keep(item), reviewer),
+      perceiveWith: model => { perceiver = model; },
     };
   }
 }

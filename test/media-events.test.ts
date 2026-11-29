@@ -13,12 +13,13 @@ import { mediaSeconds, mediaTokens, mp3Seconds, mp4Seconds, pdfPages, type Media
 import { nativeAdapterPlugin } from '../src/adapters/native.js';
 import { telegramAdapter } from '../src/adapters/telegram/index.js';
 import type { AdapterConfig } from '../src/config.js';
-import { PluginHost } from '../src/plugins.js';
+import { PluginHost, type LifePlugin } from '../src/plugins.js';
 import { snowlumaToolsPlugin } from '../src/plugins/snowluma-tools.js';
 import type { SocialAdapter } from '../src/platform.js';
 import { Store } from '../src/store.js';
-import { clock, loadEventMedia, ToolRuntime, watchEventMedia, watchedLabel, type ThoughtContext, type ToolMedia } from '../src/tool-runtime.js';
-import { cutVideo, type VideoCutter } from '../src/media-cut.js';
+import { clock, loadEventMedia, stillViewer, ToolRuntime, watchEventMedia, watchedLabel, watchVideoStills, type ThoughtContext, type ToolMedia } from '../src/tool-runtime.js';
+import { cutVideo, videoStills, type StillTaker, type VideoInput, type VideoCutter } from '../src/media-cut.js';
+import { foldImages } from '../src/context.js';
 import { labelsEventMedia } from '../src/media.js';
 import type { MediaLocation } from '../src/plugin-sdk.js';
 import type { publicFetch } from '../src/web.js';
@@ -462,12 +463,29 @@ test('a part of a long video says where it lies and where the next begins, and c
 });
 
 const ffmpeg = spawnSync('ffmpeg', ['-version']).status === 0;
+/** Twenty seconds of a 720p test pattern with a tone, made once by ffmpeg. */
+let made: Buffer | undefined;
+function testMovie(): Buffer {
+  if (made) return made;
+  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-movie-'));
+  try {
+    const result = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=10', '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '20', '-c:v', 'mpeg4', '-b:v', '400k', '-c:a', 'aac', '-b:a', '64k', '-movflags', '+faststart', '-y', join(dir, 'movie.mp4')]);
+    assert.equal(result.status, 0, String(result.stderr));
+    return made = readFileSync(join(dir, 'movie.mp4'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+/** Width and height from a JPEG's frame header. */
+function jpegSize(data: Buffer): [number, number] | undefined {
+  for (let at = 2; at + 9 < data.length;) {
+    const marker = data[at + 1]!;
+    if (marker >= 0xc0 && marker <= 0xc2) return [data.readUInt16BE(at + 7), data.readUInt16BE(at + 5)];
+    at += 2 + data.readUInt16BE(at + 2);
+  }
+}
 test('ffmpeg cuts a part of a video read over HTTP by range, within the byte limit, and reads nothing but the network', { skip: !ffmpeg && 'ffmpeg is not installed' }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'qiuyue-cut-'));
   const source = join(dir, 'source.mp4');
-  const made = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=25', '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '20', '-c:v', 'mpeg4', '-b:v', '400k', '-c:a', 'aac', '-b:a', '64k', '-movflags', '+faststart', '-y', source]);
-  assert.equal(made.status, 0, String(made.stderr));
-  const movie = readFileSync(source);
+  const movie = testMovie(); writeFileSync(source, movie);
   const requests: { range?: string; referer?: string }[] = [];
   const server = http.createServer((request, response) => {
     requests.push({ ...(request.headers.range ? { range: request.headers.range } : {}), ...(request.headers.referer ? { referer: request.headers.referer } : {}) });
@@ -486,12 +504,18 @@ test('ffmpeg cuts a part of a video read over HTTP by range, within the byte lim
   assert.ok(requests.some(request => request.referer === 'https://example.com/'));
   assert.ok(requests.some(request => request.range && request.range !== 'bytes=0-'), 'the part is read by range');
   // A part that would pass the byte limit ends early, a little under it.
-  const capped = await cutVideo({ url }, 0, 20, 300_000);
-  assert.ok(capped.data.length <= 300_000 && capped.seconds < 10, `${capped.data.length} bytes, ${capped.seconds}s`);
+  const capped = await cutVideo({ url }, 0, 20, 600_000);
+  assert.ok(capped.data.length <= 600_000 && capped.seconds < 15, `${capped.data.length} bytes, ${capped.seconds}s`);
   // Only the network is read, a header cannot carry another, and a cut can be called off.
   await assert.rejects(cutVideo({ url: `file://${source}` }, 0, 1, 1_000_000), /HTTP or HTTPS/);
   await assert.rejects(cutVideo({ url, headers: { Referer: 'a\r\nX-Injected: b' } }, 0, 1, 1_000_000), /malformed/);
   await assert.rejects(cutVideo({ url }, 0, 6, 1_000_000, AbortSignal.abort()), error => error instanceof Error && error.name === 'AbortError');
+  // Stills are sought one by one, no larger than 768 pixels a side, and a point past the end gives none.
+  const stills = await videoStills({ url, headers: { Referer: 'https://example.com/' } }, { start: 2.5, every: 7, count: 4 });
+  assert.deepEqual(stills.map(still => still.at), [2.5, 9.5, 16.5]);
+  for (const still of stills) { assert.deepEqual([...still.data.subarray(0, 2)], [0xff, 0xd8]); assert.deepEqual(jpegSize(still.data), [768, 432]); }
+  assert.deepEqual((await videoStills({ data: movie }, { start: 5, every: 10, count: 1 })).map(still => [still.at, jpegSize(still.data)]), [[5, [768, 432]]]);
+  await assert.rejects(videoStills({ url: `file://${source}` }, { start: 1, every: 1, count: 1 }), /HTTP or HTTPS/);
 });
 
 test('a user plugin lists the media in what it recorded and nowhere else, and a malformed listing is logged rather than thrown', async t => {
@@ -516,4 +540,70 @@ test('a user plugin lists the media in what it recorded and nowhere else, and a 
   // Media a plugin listed is not fetched once that plugin has stopped.
   await loaded.plugin.stop?.();
   await assert.rejects(clip!.locate!(), /not active/);
+});
+
+test('stills of a video are spread over a part as long as the limits allow, a few seconds apart, as many as maxImages', async () => {
+  const limits = { maxMediaBytes: 1_000_000, maxMediaSeconds: 300, maxImages: 8 };
+  const asked: { input: VideoInput; times: number[] }[] = [];
+  const stills: StillTaker = async (input, at) => {
+    const times = Array.from({ length: at.count }, (_, i) => Math.round((at.start + at.every * i) * 10) / 10);
+    asked.push({ input, times });
+    return times.filter(time => time < 1099).map(time => ({ at: time, data: Buffer.from([0xff, 0xd8]) }));
+  };
+  const long = locatedVideo({ seconds: 1099, bytes: 90_000_000 });
+  const first = await watchVideoStills(limits, long.source, { stills });
+  assert.deepEqual(asked[0]!.input, { url: 'https://8.8.8.8/clip.mp4', headers: { Referer: 'https://example.com/' } });
+  assert.deepEqual(asked[0]!.times, [15, 52.5, 90, 127.5, 165, 202.5, 240, 277.5]);
+  assert.deepEqual(first.part, { from: 0, to: 300, of: 1099 }); assert.equal(first.every, 37.5);
+  // The last part is as long as what remains; a short video shows a still every three seconds at most; ten at most are taken.
+  assert.deepEqual((await watchVideoStills(limits, long.source, { from: 1000, stills })).part, { from: 1000, to: 1099, of: 1099 });
+  assert.equal((await watchVideoStills(limits, locatedVideo({ seconds: 7 }).source, { stills })).stills.length, 2);
+  assert.equal((await watchVideoStills({ ...limits, maxImages: 40 }, long.source, { stills })).stills.length, 10);
+  // A video its platform hands over whole is fetched whole and its stills taken from its bytes, with its length read from them.
+  const whole = await watchVideoStills(limits, { kind: 'video', load: async () => ({ data: mp4(1000, 60_000), mimeType: 'video/mp4' }) }, { stills });
+  assert.ok('data' in asked.at(-1)!.input); assert.deepEqual(whole.part, { from: 0, to: 60, of: 60 });
+  // Refused before anything is taken.
+  const before = asked.length;
+  await assert.rejects(watchVideoStills({ ...limits, maxImages: 0 }, long.source, { stills }), /maxImages is 0/);
+  await assert.rejects(watchVideoStills(limits, long.source, { from: 1099, stills }), /from must be under 1099/);
+  await assert.rejects(watchVideoStills(limits, locatedVideo({ url: 'http://10.0.0.1/clip.mp4' }).source, { stills }), /local, private network/);
+  await assert.rejects(watchVideoStills(limits, { kind: 'video', bytes: 2_000_000, load: async () => { throw new Error('fetched'); } }, { stills }), /at most 1\.0 MB/);
+  await assert.rejects(watchVideoStills(limits, voiceSource(), { stills }), /not of this voice/);
+  assert.equal(asked.length, before);
+  await assert.rejects(watchVideoStills(limits, long.source, { stills: async () => [] }), /No stills could be taken/);
+});
+
+test('a model that takes no audio is told so when it asks for a voice message, and nothing is fetched for it', async () => {
+  const { social, converted } = converting();
+  const f = listening({ api: 'anthropic-messages', input: ['text', 'image'] } as unknown as Partial<Model<any>>, social);
+  try {
+    const voice = f.said('spoken.amr');
+    f.brain.thought.lifeOnly = false; f.brain.thought.generation = f.store.settings().generation;
+    await assert.rejects(f.tools.current().find(tool => tool.name === 'view_event_media')!.execute('ask', { id: voice.id }), /The model you are thinking with takes no audio, so this voice was not fetched/);
+    assert.deepEqual(converted, []);
+  } finally { f.store.close(); }
+});
+
+test('a model that takes no video is shown stills of it, which fold to a pointer back; one that takes video watches it', { skip: !ffmpeg && 'ffmpeg is not installed' }, async () => {
+  const cfg = config(); const store = new Store(':memory:'); const movie = testMovie();
+  const clips: LifePlugin = { id: 'clips', tools: () => [], media: event => event.kind === 'clip' ? [{ kind: 'video', load: async () => ({ data: movie, mimeType: 'video/mp4' }) }] : [] };
+  const thought: ThoughtContext = { generation: store.settings().generation, sources: new Set(), triggers: new Set(), lifeOnly: false };
+  const tools = createTools(cfg, store, { execute: async () => ({}) }, () => thought, undefined, new PluginHost([clips]));
+  try {
+    const clip = store.receive({ key: 'clip', kind: 'clip', at: Date.now(), text: '', payload: {} }, true)!;
+    const view = () => tools.current().find(tool => tool.name === 'view_event_media')!.execute('view', { id: clip.id });
+    tools.perceiveWith({ api: 'anthropic-messages', input: ['text', 'image'] } as never);
+    const shown = (await view()).content as any[];
+    const count = Math.min(cfg.limits.maxImages, 6);
+    assert.equal(shown[0].text, `Video 0 from event ${clip.id}, 0:00 to 0:20 of 0:20, to its end; shown as ${count} stills, one every ${Math.round(20 / count)}s, without motion or sound, as the model you are thinking with takes no video`);
+    assert.equal(shown.length, 1 + count * 2);
+    assert.match(shown[1].text, new RegExp(`^Still at 0:0\\d of video 0 from event ${clip.id}$`));
+    assert.equal(shown[2].type, 'image'); assert.equal(shown[2].mimeType, 'image/jpeg');
+    assert.ok(thought.sources.has(clip.id));
+    const folded = foldImages([{ role: 'toolResult', toolCallId: 'view', toolName: 'view_event_media', isError: false, timestamp: 0, content: shown } as never], stillViewer).messages[0] as { content: { text: string }[] };
+    assert.equal(folded.content[2]!.text, '[Folded when the thought ended; view it again with view_event_media]');
+    tools.perceiveWith({ api: 'google-generative-ai', input: ['text', 'image', 'video'] } as never);
+    const watched = (await view()).content as any[];
+    assert.equal(watched[0].text, `Video 0 from event ${clip.id}`); assert.equal(watched[1].type, 'media'); assert.equal(watched[1].seconds, 20);
+  } finally { store.close(); }
 });
