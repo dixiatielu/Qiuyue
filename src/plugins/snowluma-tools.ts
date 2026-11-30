@@ -1,3 +1,4 @@
+import { fromCQString } from '@snowluma/sdk';
 import type { AdapterConfig, Config } from '../config.js';
 import type { LifePlugin, OnlineActivity, PluginMedia, PluginTool } from '../plugins.js';
 import { nativeToolName, type SocialAdapter } from '../platform.js';
@@ -78,6 +79,17 @@ function unchangedProfileAction(name: string, args: Record<string, unknown>, pre
       && String(args.face_type ?? '') === String(previous.face_type ?? '');
   }
   return false;
+}
+
+const quotingSends = new Set(['send_group_msg', 'send_private_msg', 'send_msg']);
+/** The message ID a send quotes, read as SnowLuma reads a message: segments, one segment, or a string of CQ codes unless escaped. */
+function quotedMessageId(args: Record<string, unknown>): string | undefined {
+  const { message } = args;
+  const segments: unknown[] = Array.isArray(message) ? message
+    : typeof message === 'string' ? args.auto_escape === true ? [] : fromCQString(message).toSegments()
+    : message && typeof message === 'object' ? [message] : [];
+  const reply = segments.find((segment): segment is { data?: Record<string, unknown> } => Boolean(segment && typeof segment === 'object' && (segment as { type?: unknown }).type === 'reply'));
+  return reply ? String(reply.data?.id ?? '') : undefined;
 }
 
 /** SnowLuma uploads an image's bytes as they come, and QQ rejects AVIF (highway error 921), so ask Qzone's CDN for JPEG. */
@@ -208,6 +220,11 @@ export function snowlumaToolsPlugin(config: Config, account: AdapterConfig, adap
         const sent = runtime.resolveMedia(args, name) as Record<string, unknown>;
         return runtime.action(name, args, dispatch => dispatch(name, sent), signal);
       }
+      /** A message received in the chat the send goes to, or one of her own sends in this account, as the chat record resolves a quote. */
+      const knownMessage = (messageId: string, args: Record<string, unknown>): boolean => {
+        const chat = snowlumaChat(args, account.accountId);
+        return Boolean(chat && runtime.store.messageById(chat, messageId)) || runtime.store.sentMessage(messageId, { platform: 'qq', accountId: account.accountId });
+      };
       const native = new Map(snowlumaCatalog.map(action => [action.name, nativeTool(action)]));
       const toolFor = (action: SnowLumaActionDefinition) => native.get(action.name)!;
       function nativeTool(action: SnowLumaActionDefinition): PluginTool {
@@ -225,6 +242,11 @@ export function snowlumaToolsPlugin(config: Config, account: AdapterConfig, adap
             const args = jpegImages(parameters, action) as Record<string, unknown>;
             runtime.check(signal);
             if (!allowed(action)) throw new Error('The operator has not enabled this SnowLuma interface.');
+            // QQ sends a quote of a message it cannot find as a quote of nothing, so a quoted ID must be one the record holds (ADR-0010).
+            const quoted = quotingSends.has(action.name) ? quotedMessageId(args) : undefined;
+            if (quoted !== undefined && !knownMessage(quoted, args)) {
+              throw new Error(`Message ${quoted} is neither a message in this chat nor one you sent, so nothing was sent. Quote the message_id of a message an observation or chat record shows, or send without the quote.`);
+            }
             if (unchangedProfileAction(action.name, args, runtime.store.lastSuccessfulAction(nativeToolName(account.id, action.name))?.args)) {
               return {
                 content: [{ type: 'text', text: JSON.stringify({ unchanged: true, note: 'Already set to this value; no change needed.' }) }],

@@ -11,7 +11,7 @@ import { fauxAssistantMessage as answer, fauxToolCall as call, getCurrentSystemP
 import { allowedSnowLumaAction, findSnowLumaAction, getSnowLumaCatalog } from '../src/adapters/snowluma/catalog.js';
 import { sanitizeToolSchema } from '../src/schema.js';
 import { loadConfig } from '../src/config.js';
-import { event, fixture } from './helpers.js';
+import { event, fixture, qqEvent } from './helpers.js';
 
 test('generated native tools expose canonical native names and schemas directly', async () => {
   const f = fixture();
@@ -198,6 +198,34 @@ test('native sends preserve rich messages, optional fields, private targets and 
     assert.deepEqual(f.sent[0], { kind: 'send_group_msg', args: { group_id: 999, message, auto_escape: false, custom_field: { keep: true } } });
     assert.deepEqual(f.sent[1], { kind: 'send_private_msg', args: { user_id: 7, message: 'Private greeting' } });
     assert.equal(f.store.actions().length, 2);
+  } finally { f.store.close(); }
+});
+
+test('a quote must name a message received in that chat or one she sent; any other is refused before it is recorded or sent', async () => {
+  const f = fixture();
+  const quote = (id: string, text: string) => [{ type: 'reply', data: { id } }, { type: 'text', data: { text } }];
+  try {
+    f.store.receive(qqEvent({ key: 'quoted', kind: 'message', at: Date.now(), text: 'Quote me', groupId: 100, actorId: 7, payload: { message_id: 555, message: [{ type: 'text', data: { text: 'Quote me' } }] } }, f.store));
+    f.faux.setResponses([
+      answer(call('qq_main__send_group_msg', { group_id: 100, message: quote('-2030972094', 'Made up') as any })),
+      context => {
+        assert.match(JSON.stringify(context.messages.at(-1)), /Message -2030972094 is neither a message in this chat nor one you sent, so nothing was sent/);
+        return answer(call('qq_main__send_group_msg', { group_id: 200, message: quote('555', 'Wrong chat') as any }));
+      },
+      answer(call('qq_main__send_group_msg', { group_id: 100, message: '[CQ:reply,id=1110356343]Made up in CQ' })),
+      answer(call('qq_main__send_group_msg', { group_id: 100, message: quote('555', 'Right') as any })),
+    ]);
+    await f.brain.run(f.store.claim(10)!);
+    assert.deepEqual(f.sent.map(item => item.args.message), [quote('555', 'Right')]);
+    assert.equal(f.store.actions().length, 1);
+    // The receipt of her own send can be quoted, and an escaped string carries no quote at all.
+    event(f.store, 'Next');
+    f.faux.setResponses([answer([
+      call('qq_main__send_group_msg', { group_id: 100, message: quote('-42', 'Mine') as any }),
+      call('qq_main__send_group_msg', { group_id: 100, message: '[CQ:reply,id=1]literal', auto_escape: true }),
+    ])]);
+    await f.brain.run(f.store.claim(10)!);
+    assert.deepEqual(f.sent.slice(1).map(item => item.args.message), [quote('-42', 'Mine'), '[CQ:reply,id=1]literal']);
   } finally { f.store.close(); }
 });
 

@@ -32,7 +32,8 @@ test('steering enters the same Pi brain after current tools and changes next act
   const entered = deferred(); const release = deferred(); const sent: number[] = [];
   const f = fixture({ execute: async (_kind, args) => { sent.push(Number(args.group_id)); if (sent.length === 1) { entered.resolve(); await release.promise; } return { message_id: sent.length }; } });
   try {
-    const source = event(f.store, 'Talk about tea', 100);
+    // A quote names a message the chat holds (ADR-0010).
+    const source = f.store.receive(qqEvent({ key: 'tea', kind: 'message', at: Date.now(), text: 'Talk about tea', groupId: 100, actorId: 7, payload: { message_id: -12, message: [{ type: 'text', data: { text: 'Talk about tea' } }] } }, f.store))!;
     f.faux.setResponses([
       answer(call("qq_main__send_group_msg", { group_id: 100, message: [{ type: 'reply', data: { id: '-12' } }, { type: 'text', data: { text: 'I like tea too' } }] })),
       context => { assert.ok(JSON.stringify(context).includes('New message from another group')); return answer(call("qq_main__send_group_msg", { group_id: 200, message: 'Heard you' })); },
