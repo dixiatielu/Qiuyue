@@ -369,14 +369,18 @@ export async function probeModel(config: ModelConfig, options: ProbeOptions = {}
     });
     const flag = resolvedInfo.model.api === 'anthropic-messages' ? 'supportsStrictTools' : 'supportsStrictMode';
     const currentCompat = (resolvedInfo.model.compat ?? {}) as Record<string, unknown>;
-    const strictCurrentlyEnabled =
-      resolvedInfo.model.api === 'openai-responses'
-        ? currentCompat[flag] !== false
-        : currentCompat[flag] === true;
+    // Pi's Responses and Messages transports read an unset flag as off, as its completions transport does for a custom gateway.
+    const strictCurrentlyEnabled = currentCompat[flag] === true;
     try {
       const { reply, ms } = await callOnce(withCompat({ [flag]: true }), strictContext, { maxTokens: basicMaxTokens, reasoning: configuredReasoning });
       if (reply.stopReason !== 'error' && reply.stopReason !== 'aborted') {
         checks.strictTools = { status: 'pass', ms, detail: 'Accepts strict JSON schema tool declarations' };
+        // With the flag off, Pi leaves `strict` out of each tool, and the Responses API then treats every tool as strict:
+        // each optional field becomes required, so a model fills one it means to leave out with a placeholder.
+        if (resolvedInfo.model.api === 'openai-responses' && !strictCurrentlyEnabled) {
+          suggestedCompat[flag] = true;
+          notes.push(`Gateway accepts strict tool schemas; set model.compat.${flag}: true so tools are declared strict: false explicitly, since the Responses API makes every field of a tool declared without strict required.`);
+        }
       } else if (strictCurrentlyEnabled) {
         const retry = await callOnce(withCompat({ [flag]: false }), strictContext, { maxTokens: basicMaxTokens, reasoning: configuredReasoning });
         if (retry.reply.stopReason !== 'error' && retry.reply.stopReason !== 'aborted') {
@@ -396,7 +400,9 @@ export async function probeModel(config: ModelConfig, options: ProbeOptions = {}
           status: 'fail',
           ms,
           error: reply.errorMessage ?? `Stopped with ${reply.stopReason}`,
-          detail: `Strict tool schemas unsupported (safe: compat.${flag} is off by default for this API)`,
+          detail: resolvedInfo.model.api === 'openai-responses'
+            ? `Strict tool schemas unsupported; tools go without strict, which the Responses API reads as strict, so optional fields may come back filled`
+            : `Strict tool schemas unsupported (safe: compat.${flag} is off by default for this API)`,
         };
       }
     } catch (error) {

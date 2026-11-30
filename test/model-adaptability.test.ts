@@ -659,6 +659,44 @@ test('probeModel detects when a gateway supports mid-conversation tool additions
   }
 });
 
+test('probeModel has a Responses gateway that accepts strict schemas declare strict explicitly, since a tool without it is read as strict', async () => {
+  // The Responses API treats a function tool sent without `strict` as strict and makes every optional field required;
+  // gpt-6.2-sol then filled `remember`'s supersedes with "x", "none" or "" and every save failed (2026-11-30).
+  const declared: unknown[] = [];
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    for (const tool of body.tools ?? []) if (tool.name === 'probe_strict') declared.push(tool.strict);
+    const item = { type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'OK', annotations: [] }] };
+    const events = [
+      { type: 'response.created', response: { id: 'resp_1', status: 'in_progress', output: [] } },
+      { type: 'response.output_item.added', output_index: 0, item: { ...item, status: 'in_progress', content: [] } },
+      { type: 'response.output_text.delta', output_index: 0, content_index: 0, item_id: 'msg_1', delta: 'OK' },
+      { type: 'response.output_item.done', output_index: 0, item },
+      { type: 'response.completed', response: { id: 'resp_1', status: 'completed', output: [item], usage: { input_tokens: 20, output_tokens: 2, total_tokens: 22, input_tokens_details: { cached_tokens: 0 } } } },
+    ];
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''));
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const port = (server.address() as { port: number }).port;
+  const config: ModelConfig = { ...baseCustom, id: 'responses-gateway-model', api: 'openai-responses', reasoning: false, baseUrl: `http://127.0.0.1:${port}/v1` };
+  try {
+    const unset = await probeModel(config, { credential: () => 'probe-key', checkMidConvoTools: false });
+    assert.equal(unset.checks.strictTools.status, 'pass');
+    assert.equal(unset.suggestedCompat.supportsStrictMode, true);
+    assert.deepEqual(declared, [true], 'the probe declares the strict-preferring tool strict once the flag is on');
+
+    const enabled = await probeModel({ ...config, compat: { supportsStrictMode: true } }, { credential: () => 'probe-key', checkMidConvoTools: false });
+    assert.equal(enabled.checks.strictTools.status, 'pass');
+    assert.equal('supportsStrictMode' in enabled.suggestedCompat, false);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
 test('requiresThoughtSignatures: a Claude-to-Gemini-3 handoff flattens unsigned tool turns, and a fresh context still seeds her earlier sends', async () => {
   assert.equal(requiresThoughtSignatures({ api: 'google-generative-ai', id: 'gemini-3-flash-preview', reasoning: true }), true);
   assert.equal(requiresThoughtSignatures({ api: 'google-generative-ai', id: 'gemini-4-hydrogen', reasoning: true }), true);
