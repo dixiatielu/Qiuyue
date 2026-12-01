@@ -8,8 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, webuiSettings, type Config } from '../config.js';
 import { modelReadiness, modelUse } from '../model.js';
 import { probeModel } from '../probe.js';
-import { builtinEvalCases, evalModel } from '../eval.js';
+import { builtinEvalCases, builtinReviewEvalCases, evalModel } from '../eval.js';
 import { callControl } from '../control.js';
+import { canonicalLinkPair } from '../store/person-links.js';
 import { errorText } from '../domain.js';
 import { adapterCatalog, configuredPluginIds, pluginIds } from '../plugins/index.js';
 import { builtinCredentialFields } from '../plugins/metadata.js';
@@ -163,6 +164,20 @@ export class WebUi {
     this.on('GET', '/api/pricing', () => this.pricing.read());
     this.on('PUT', '/api/pricing', ({ body }) => this.pricing.save(body));
     this.on('GET', '/api/health', () => this.reader.health(this.current().config));
+    this.on('POST', '/api/backup', ({ body }) => {
+      const args = ['backup'];
+      if (body.out !== undefined && body.out !== null && String(body.out).trim() !== '') {
+        const out = String(body.out).trim();
+        if (out.length > 500 || /[\0\r\n]/.test(out)) throw new HttpError(400, 'Invalid backup destination path.');
+        args.push('--out', out);
+      }
+      if (body.keep !== undefined && body.keep !== null && body.keep !== '') {
+        const keep = Number(body.keep);
+        if (!Number.isSafeInteger(keep) || keep < 1 || keep > 1000) throw new HttpError(400, 'keep must be a positive integer (1–1000).');
+        args.push('--keep', String(keep));
+      }
+      return this.control(args);
+    });
     this.on('POST', '/api/models/resolve', ({ body }) => {
       const config = this.files.check(body.raw);
       return { main: modelUse(config, 'main'), review: modelUse(config, 'review'), readiness: modelReadiness(config, this.files.credentials().get) };
@@ -289,6 +304,14 @@ export class WebUi {
         scopeChars: config?.development.scopeChars,
       });
     });
+    this.on('POST', '/api/people/link', ({ body }) => {
+      const [a, b] = canonicalLinkPair(String(body.refA ?? ''), String(body.refB ?? ''));
+      return this.control(['person', 'link', a, b]);
+    });
+    this.on('POST', '/api/people/unlink', ({ body }) => {
+      const [a, b] = canonicalLinkPair(String(body.refA ?? ''), String(body.refB ?? ''));
+      return this.control(['person', 'unlink', a, b]);
+    });
     this.on('GET', '/api/people/:ref', ({ params }) => {
       const ref = decoded(params[0]!);
       if (!ref) throw new HttpError(400, 'Invalid person reference.');
@@ -334,9 +357,14 @@ export class WebUi {
         checkMidConvoTools: body.checkMidConvoTools !== false,
       });
     });
-    this.on('GET', '/api/eval/cases', () => ({
-      cases: builtinEvalCases.map(item => ({ id: item.id, category: item.category, description: item.description })),
-    }));
+    this.on('GET', '/api/eval/cases', ({ url }) => {
+      const role = url.searchParams.get('role') === 'review' ? 'review' : 'main';
+      const source = role === 'review' ? builtinReviewEvalCases : builtinEvalCases;
+      return {
+        role,
+        cases: source.map(item => ({ id: item.id, category: item.category, description: item.description, role })),
+      };
+    });
     this.on('GET', '/api/eval/history', () => ({ entries: this.evalHistory.list() }));
     this.on('DELETE', '/api/eval/history/:id', ({ params }) => {
       const id = decoded(params[0]!);

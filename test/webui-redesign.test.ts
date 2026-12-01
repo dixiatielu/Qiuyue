@@ -7,6 +7,8 @@ import type { AddressInfo } from 'node:net';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { loadConfig } from '../src/config.js';
+import { handleControl, serveControl } from '../src/control.js';
+import { builtinReviewEvalCases } from '../src/eval.js';
 import { Store } from '../src/store.js';
 import { WebUi } from '../src/webui/server.js';
 
@@ -364,10 +366,18 @@ test('eval workbench persists sanitized run history, replay drafts export qiuyue
   assert.equal((await call('/api/replay-drafts/coffee-pref-1', { method: 'DELETE' })).status, 200);
   assert.equal((await call('/api/replay-drafts')).body.drafts.length, 0);
 
-  // 3. Eval cases + persisted eval run history (never leaks credentials)
-  const cases = await call('/api/eval/cases');
-  assert.equal(cases.status, 200);
-  assert.ok(cases.body.cases.some((c: any) => c.id === 'silence_technical_chatter'));
+  // 3. Eval cases (main + review) + persisted eval run history (never leaks credentials)
+  const mainCases = await call('/api/eval/cases');
+  assert.equal(mainCases.status, 200);
+  assert.equal(mainCases.body.role, 'main');
+  assert.ok(mainCases.body.cases.some((c: any) => c.id === 'silence_technical_chatter'));
+
+  const reviewCases = await call('/api/eval/cases?role=review');
+  assert.equal(reviewCases.status, 200);
+  assert.equal(reviewCases.body.role, 'review');
+  assert.equal(reviewCases.body.cases.length, builtinReviewEvalCases.length);
+  assert.equal(reviewCases.body.cases[0].id, builtinReviewEvalCases[0]!.id);
+  assert.ok(!reviewCases.body.cases.some((c: any) => c.id === 'silence_technical_chatter'));
 
   const mockModelServer = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
@@ -424,4 +434,67 @@ test('eval workbench persists sanitized run history, replay drafts export qiuyue
 
   // Verify config still valid and untouched
   assert.ok(loadConfig(join(dir, 'config.json')));
+}));
+
+test('hot backup and cross-platform person links flow exclusively through daemon control and tolerate legacy DBs', () => withWebUi(async ({ call, dir, dbPath }) => {
+  const seeded = seedRichDatabase(dbPath);
+  const configPath = join(dir, 'config.json');
+  const cfg = loadConfig(configPath);
+
+  // Offline: backup and person link/unlink must be refused with 409 (ADR-0020)
+  assert.equal((await call('/api/backup', { method: 'POST', body: {} })).status, 409);
+  assert.equal((await call('/api/backup', { method: 'POST', body: { keep: 0 } })).status, 400);
+  assert.equal((await call('/api/people/link', { method: 'POST', body: { refA: seeded.linRef, refB: 'telegram:user:777' } })).status, 409);
+  assert.equal((await call('/api/people/link', { method: 'POST', body: { refA: 'bad-ref', refB: 'telegram:user:777' } })).status, 400);
+  assert.equal((await call('/api/backup', { method: 'POST', body: {}, headers: { Authorization: '' } })).status, 401);
+  assert.equal((await call('/api/people/link', { method: 'POST', body: { refA: seeded.linRef, refB: 'telegram:user:777' }, headers: { Origin: 'http://evil.example' } })).status, 403);
+
+  // Legacy SQLite v2 database without person_links table stays readable without error
+  const legacyStore = new Store(dbPath, true);
+  legacyStore.db.exec('DROP TABLE person_links');
+  legacyStore.close();
+  const legacyPeople = await call('/api/people');
+  assert.equal(legacyPeople.status, 200);
+  assert.equal(legacyPeople.body.people.find((p: any) => p.personRef === seeded.linRef).linkedCount, 0);
+  const legacyDetail = await call(`/api/people/${encodeURIComponent(seeded.linRef)}`);
+  assert.equal(legacyDetail.status, 200);
+  assert.deepEqual(legacyDetail.body.linkedAccounts, []);
+
+  // Re-open Store (re-creates additive person_links table) and serve live control socket
+  const store = new Store(dbPath, true);
+  const controlServer = await serveControl(cfg.socket, req => handleControl(store, req, undefined, undefined, { config: cfg, configPath }));
+  try {
+    // 1. Cross-platform person link & unlink
+    const linked = await call('/api/people/link', { method: 'POST', body: { refA: seeded.linRef, refB: 'telegram:user:777' } });
+    assert.equal(linked.status, 200);
+    assert.equal(linked.body.created, true);
+
+    const people = await call('/api/people');
+    const lin = people.body.people.find((p: any) => p.personRef === seeded.linRef);
+    assert.equal(lin.linkedCount, 1);
+    assert.deepEqual(lin.linkedRefs, ['telegram:user:777']);
+
+    const detail = await call(`/api/people/${encodeURIComponent(seeded.linRef)}`);
+    assert.equal(detail.status, 200);
+    assert.equal(detail.body.linkedAccounts.length, 1);
+    assert.equal(detail.body.linkedAccounts[0].personRef, 'telegram:user:777');
+    assert.equal(detail.body.linkedAccounts[0].direct, true);
+
+    const unlinked = await call('/api/people/unlink', { method: 'POST', body: { refA: seeded.linRef, refB: 'telegram:user:777' } });
+    assert.equal(unlinked.status, 200);
+    assert.equal(unlinked.body.removed, true);
+    assert.equal((await call(`/api/people/${encodeURIComponent(seeded.linRef)}`)).body.linkedAccounts.length, 0);
+
+    // 2. Online hot backup via daemon control socket (excludes credentials.json!)
+    const backupOut = join(dir, 'custom-backups');
+    const backed = await call('/api/backup', { method: 'POST', body: { out: backupOut, keep: 3 } });
+    assert.equal(backed.status, 200);
+    assert.equal(backed.body.manifest.database.method, 'vacuum-into');
+    assert.ok(existsSync(join(backed.body.backupDir, 'life.sqlite')));
+    assert.equal(existsSync(join(backed.body.backupDir, 'credentials.json')), false, 'credentialsFile must never be copied into backup');
+  } finally {
+    controlServer.closeClients();
+    await new Promise<void>(resolve => controlServer.close(() => resolve()));
+    store.close();
+  }
 }));

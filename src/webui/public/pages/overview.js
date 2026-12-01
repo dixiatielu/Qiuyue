@@ -1,4 +1,4 @@
-import { ago, api, Badge, Card, ContextNote, duration, failed, html, Modal, number, PageHeader, StatTile, Tabs, t, time, toast, useAsync, useState } from '../lib.js';
+import { ago, api, Badge, Card, ContextNote, duration, EmptyState, failed, html, Loading, Modal, number, PageHeader, StatTile, Tabs, t, time, toast, useAsync, useState } from '../lib.js';
 import { Icon } from '../icons.js';
 import { ActivityFeed } from '../activity-feed.js';
 import { ReplayCaptureModal } from '../replay-capture.js';
@@ -57,14 +57,17 @@ function Logs() {
   <//>`;
 }
 
-function StoredRecentEvents() {
+function StoredRecentEvents({ onExpand }) {
   const state = useAsync(() => api('/api/events/recent?limit=12'));
   const [seed, setSeed] = useState(null);
+  if (!state.data && state.loading) return html`<${Loading} state=${state} />`;
   const items = state.data?.items ?? [];
-  if (!items.length) return null;
-  return html`<${Card} title=${t('Recent recorded events', '近期已保存事件')} subtitle=${t('Read directly from life.sqlite so you can inspect recent context and save replay cases even offline.', '直接只读自 life.sqlite，离线时也可回顾并收藏为回放用例。')}
-    actions=${html`<a class="button ghost tiny" href="#/workbench/replay">${t('Replay drafts ↗', '回放样本集 ↗')}</a>`}>
-    <div class="compact-list">
+  return html`<${Card} title=${html`<span class="feed-heading"><${Icon} name="pulse" />${items.length ? t('Recent recorded events', '近期已保存事件') : t('Recent moments', '最近发生')}</span>`}
+    subtitle=${items.length ? t('Read directly from life.sqlite so you can inspect recent context and save replay cases even offline.', '直接只读自 life.sqlite，离线时也可回顾并收藏为回放用例。') : undefined}
+    actions=${items.length
+      ? html`<a class="button ghost tiny" href="#/workbench/replay">${t('Replay drafts ↗', '回放样本集 ↗')}</a>`
+      : onExpand ? html`<button class="feed-all" onClick=${onExpand}>${t('View all', '查看全部')} <span>↗</span></button>` : null}>
+    ${items.length ? html`<div class="compact-list">
       ${items.slice(0, 6).map(ev => html`<div key=${ev.id} class="compact-list-item">
         <div class="row between wrap">
           <span class="row wrap small">
@@ -79,7 +82,9 @@ function StoredRecentEvents() {
         </div>
         <p class="small muted clamp" style="margin:5px 0 0">${ev.text}</p>
       </div>`)}
-    </div>
+    </div>` : html`<${EmptyState} compact icon=${html`<${Icon} name="moon" />`}
+      title=${t('Waiting for a new moment', '等待新的故事发生')}
+      description=${t('Conversations, observations, and everyday moments will appear here once the daemon starts receiving events.', '常驻进程启动并收到消息后，对话、观察与日常片段都会自动呈现在这里。')} />`}
     ${seed ? html`<${ReplayCaptureModal} seed=${seed} onClose=${() => setSeed(null)} />` : null}
   <//>`;
 }
@@ -155,7 +160,7 @@ export function Overview({ overview, live, refresh }) {
       <div class="grid2 overview-grid">
         ${tab === 'now' ? (live.items.length
           ? html`<${ActivityFeed} compact items=${live.items} connected=${live.connected} onExpand=${() => setTab('timeline')} />`
-          : html`<${StoredRecentEvents} />`) : null}
+          : html`<${StoredRecentEvents} onExpand=${() => setTab('timeline')} />`) : null}
         <${Card} title=${t('Current activity & schedule', '当前活动与后续计划')} subtitle=${t('Self-directed wakes, commitments, and ongoing pursuits.', '自主安排的唤醒、对外承诺与持续在做的事。')}>
           <p class=${display.activity || status.activity ? '' : 'muted small'}>${display.activity || status.activity || t('No active focus set.', '目前没有设定特定当前活动。')}</p>
           ${status.wakes?.length ? html`<table class="table small"><tbody>${status.wakes.map(wake => html`<tr key=${wake.id}><td class="nowrap mono">${time(wake.dueAt, false)}</td><td><${Badge} kind=${wake.kind === 'commitment' ? 'info' : ''}>${wake.kind === 'commitment' ? t('commitment', '承诺') : t('life', '生活')}<//>${wake.rest ? html` <${Badge} kind="warn">${t('rest', '休息')}<//>` : null}</td><td>${wake.title}</td></tr>`)}</tbody></table>` : html`<p class="muted small">${t('No scheduled wakes.', '没有安排中的唤醒计划。')}</p>`}

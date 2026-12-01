@@ -74,6 +74,8 @@ export interface PersonSummary {
   scopeCharsUsed: number;
   scopeCharsLimit: number;
   topImpressions: string[];
+  linkedCount: number;
+  linkedRefs: string[];
 }
 
 export interface AnalyticsUsageGroup extends UsageGroup {
@@ -252,6 +254,41 @@ function splitPersonImpressions(entries: Memory[], personChars: number): { inVie
 
 function fileSize(path: string): number {
   try { return existsSync(path) ? statSync(path).size : 0; } catch { return 0; }
+}
+
+interface PersonLinkEdge { personA: string; personB: string; createdAt: number }
+
+/** Read person_links safely; legacy SQLite v2 databases without the table return empty arrays. */
+function readPersonLinkGraph(db: DatabaseSync): { edges: PersonLinkEdge[]; adj: Map<string, Set<string>> } {
+  const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_links'").get();
+  const adj = new Map<string, Set<string>>();
+  if (!hasTable) return { edges: [], adj };
+  const edges: PersonLinkEdge[] = db.prepare('SELECT person_a, person_b, created_at FROM person_links ORDER BY person_a, person_b')
+    .all()
+    .map(row => ({ personA: String(row.person_a), personB: String(row.person_b), createdAt: Number(row.created_at) }));
+  for (const { personA, personB } of edges) {
+    let aSet = adj.get(personA);
+    if (!aSet) { aSet = new Set(); adj.set(personA, aSet); }
+    aSet.add(personB);
+    let bSet = adj.get(personB);
+    if (!bSet) { bSet = new Set(); adj.set(personB, bSet); }
+    bSet.add(personA);
+  }
+  return { edges, adj };
+}
+
+function linkedPeersOf(adj: Map<string, Set<string>>, start: string): string[] {
+  if (!adj.has(start)) return [];
+  const visited = new Set<string>([start]);
+  const queue = [start];
+  while (queue.length) {
+    const cur = queue.shift()!;
+    for (const next of adj.get(cur) ?? []) {
+      if (!visited.has(next)) { visited.add(next); queue.push(next); }
+    }
+  }
+  visited.delete(start);
+  return [...visited].sort();
 }
 
 function emptyUsageReport(now: number, window: AnalyticsWindow, pricing?: PricingConfig): ModelUsageReport {
@@ -556,11 +593,13 @@ export class LifeReader {
         interactions.set(ref, { count: Number(row.n), lastAt: Number(row.last_at), firstAt: Number(row.first_at) });
       }
 
+      const { adj } = readPersonLinkGraph(db);
       const allRefs = new Set<string>([
         ...impressionsByPerson.keys(),
         ...historicalImpressions.keys(),
         ...relatedMemories.keys(),
         ...interactions.keys(),
+        ...adj.keys(),
       ]);
 
       const people: PersonSummary[] = [];
@@ -571,13 +610,14 @@ export class LifeReader {
         const name = readLatestActorName(db, personRef) ?? personRef.split(':').at(-1) ?? personRef;
         const platform = personRef.split(':')[0] ?? 'unknown';
         const activity = interactions.get(personRef);
+        const linkedRefs = linkedPeersOf(adj, personRef);
         const topImpressions = [...activeList]
           .sort((a, b) => b.importance - a.importance || b.createdAt - a.createdAt)
           .slice(0, 3)
           .map(entry => entry.title);
 
         if (needle) {
-          const hay = `${name}\n${personRef}\n${activeList.map(e => `${e.title} ${e.content}`).join('\n')}`.toLowerCase();
+          const hay = `${name}\n${personRef}\n${linkedRefs.join('\n')}\n${activeList.map(e => `${e.title} ${e.content}`).join('\n')}`.toLowerCase();
           if (!hay.includes(needle)) continue;
         }
 
@@ -596,6 +636,8 @@ export class LifeReader {
           scopeCharsUsed,
           scopeCharsLimit: scopeChars,
           topImpressions,
+          linkedCount: linkedRefs.length,
+          linkedRefs,
         });
       }
 
@@ -672,8 +714,19 @@ export class LifeReader {
         return { id: String(row.id), kind: String(row.kind), at: Number(row.at), text: String(row.text).slice(0, 400), ...(conversation ? { conversation } : {}), ...(conversationName ? { conversationName } : {}) };
       });
 
+      const { edges, adj } = readPersonLinkGraph(db);
+      const linkedPeers = linkedPeersOf(adj, personRef);
+      const directSet = adj.get(personRef) ?? new Set<string>();
+      const linkedAccounts = linkedPeers.map(ref => ({
+        personRef: ref,
+        name: readLatestActorName(db, ref) ?? ref.split(':').at(-1) ?? ref,
+        platform: ref.split(':')[0] ?? 'unknown',
+        direct: directSet.has(ref),
+      }));
+      const directLinks = edges.filter(edge => edge.personA === personRef || edge.personB === personRef);
+
       const interactionTotal = Number(agg?.n ?? 0);
-      if (!activeImpressions.length && !historicalImpressions.length && !relatedMemories.length && !interactionTotal) return undefined;
+      if (!activeImpressions.length && !historicalImpressions.length && !relatedMemories.length && !interactionTotal && !linkedPeers.length) return undefined;
 
       const name = readLatestActorName(db, personRef) ?? personRef.split(':').at(-1) ?? personRef;
       return {
@@ -688,6 +741,8 @@ export class LifeReader {
         impressionIndex,
         historicalImpressions: historicalImpressions.map(mem => ({ ...mem, sourceCount: mem.sources.length })),
         relatedMemories,
+        linkedAccounts,
+        directLinks,
         interactions: {
           total: interactionTotal,
           firstAt: agg?.first_at ? Number(agg.first_at) : null,

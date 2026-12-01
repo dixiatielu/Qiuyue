@@ -335,7 +335,7 @@ export function ModelsPage() {
   const reviewTargets = assignments ? [{ label: t('Review', '复盘'), model: assignments.review.thinking, source: assignments.review.thinkingSource }] : [];
   const summaryTargets = assignments ? ['main', 'review'].map(owner => ({ label: owner === 'main' ? t('Primary context', '主思考上下文') : t('Review context', '复盘上下文'), model: { ...assignments[owner].compaction, thinkingLevel: assignments[owner].compactionThinkingLevel }, source: assignments[owner].compactionSource })) : [];
   return html`
-    <${PageHeader} title=${t('Models & credentials', '模型与凭据')} eyebrow="MODELS & CONNECTIONS" description=${t('Configure thinking, review, compaction, embedding, drawing endpoints, and encrypted-at-rest credentials.', '配置主思考、记忆复盘、上下文压缩、Embedding、绘画模型与本地凭据。')}>
+    <${PageHeader} title=${t('Models & credentials', '模型与凭据')} eyebrow="MODELS & CONNECTIONS" description=${t('Configure thinking, review, compaction, embedding, drawing endpoints, and local private credentials.', '配置主思考、记忆复盘、上下文压缩、Embedding、绘画模型与本地凭据。')}>
       <a class="button ghost" href="#/analytics">${t('Cost & cache ↗', '用量与缓存 ↗')}</a>
       <a class="button ghost" href="#/workbench/eval">${t('Behavioral eval ↗', '行为评测 ↗')}</a>
     <//>

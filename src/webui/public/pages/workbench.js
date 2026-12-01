@@ -1,5 +1,5 @@
 import {
-  ago, api, Badge, Card, duration, EmptyState, failed, formatBytes, fullDate, html, Loading, number, PageHeader, percent, StatTile, Tabs, t, time, toast, useAsync, useEffect, useState,
+  ago, api, Badge, Card, duration, EmptyState, failed, formatBytes, fullDate, html, Loading, Modal, number, PageHeader, percent, StatTile, Tabs, t, time, toast, useAsync, useEffect, useState,
 } from '../lib.js';
 import { Icon } from '../icons.js';
 import { MemoryDetailModal, memoryKindLabel } from '../memory-modals.js';
@@ -15,23 +15,26 @@ const categoryTone = cat => ({
 })[cat] ?? '';
 
 function EvalWorkbench() {
-  const casesState = useAsync(() => api('/api/eval/cases'));
-  const historyState = useAsync(() => api('/api/eval/history'));
   const [role, setRole] = useState('main');
-  const [selectedCases, setSelectedCases] = useState(null);
+  const casesState = useAsync(() => api(`/api/eval/cases?role=${encodeURIComponent(role)}`), [role]);
+  const historyState = useAsync(() => api('/api/eval/history'));
+  const [selectedCases, setSelectedCases] = useState([]);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [running, setRunning] = useState(false);
   const [activeId, setActiveId] = useState(null);
   const [compareId, setCompareId] = useState(null);
 
-  const allCases = casesState.data?.cases ?? [];
+  const casesLoadedForRole = casesState.data?.role === role;
+  const allCases = casesLoadedForRole ? (casesState.data?.cases ?? []) : [];
   const entries = historyState.data?.entries ?? [];
 
   useEffect(() => {
-    if (allCases.length && selectedCases === null) {
-      setSelectedCases(allCases.map(c => c.id));
+    if (casesState.data?.role === role) {
+      setSelectedCases((casesState.data.cases ?? []).map(c => c.id));
+    } else {
+      setSelectedCases([]);
     }
-  }, [allCases, selectedCases]);
+  }, [casesState.data, role]);
 
   useEffect(() => {
     if (!entries.length) { setActiveId(null); setCompareId(null); return; }
@@ -50,7 +53,8 @@ function EvalWorkbench() {
   };
 
   const runEval = async () => {
-    const picked = selectedCases ?? [];
+    const validIds = new Set(allCases.map(c => c.id));
+    const picked = (selectedCases ?? []).filter(id => validIds.has(id));
     if (!picked.length) { failed(new Error(t('Select at least one eval case.', '请至少选择一个评测用例。'))); return; }
     setRunning(true);
     try {
@@ -95,10 +99,10 @@ function EvalWorkbench() {
           <button type="button" class=${role === 'main' ? 'active' : ''} onClick=${() => setRole('main')}>${t('Main (main)', '主思考（main）')}</button>
           <button type="button" class=${role === 'review' ? 'active' : ''} onClick=${() => setRole('review')}>${t('Review (review)', '记忆复盘（review）')}</button>
         </div>
-        <button class="primary" disabled=${running || !allCases.length} onClick=${runEval}>
-          ${running ? t('Running suite…', '评测执行中…') : t(`Run ${selectedCases?.length ?? 0} cases`, `运行 ${selectedCases?.length ?? 0} 个用例`)}
+        <button class="primary" disabled=${running || !casesLoadedForRole || !selectedCases.length} onClick=${runEval}>
+          ${running ? t('Running suite…', '评测执行中…') : t(`Run ${selectedCases.length} cases`, `运行 ${selectedCases.length} 个用例`)}
         </button>`}>
-      ${!casesState.data ? html`<${Loading} state=${casesState} />` : html`
+      ${!casesLoadedForRole ? html`<${Loading} state=${casesState} />` : html`
         <div class="row between wrap">
           <div class="row wrap">
             <span class="muted small">${t(`${selectedCases?.length ?? 0} of ${allCases.length} built-in cases selected`, `已选 ${selectedCases?.length ?? 0} / ${allCases.length} 个内置用例`)}</span>
@@ -299,9 +303,46 @@ function ReplayWorkbench() {
   </div>`;
 }
 
-function HealthDiagnostics() {
+function HotBackupModal({ onClose, onDone }) {
+  const [out, setOut] = useState('');
+  const [keep, setKeep] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const run = async () => {
+    setBusy(true);
+    try {
+      const body = {};
+      if (out.trim()) body.out = out.trim();
+      if (keep.trim()) body.keep = Number(keep.trim());
+      const result = await api('/api/backup', { method: 'POST', body });
+      toast(t('Hot backup created successfully.', '在线热备份已创建。'), 'ok');
+      onDone(result);
+    } catch (error) { failed(error); }
+    finally { setBusy(false); }
+  };
+
+  return html`<${Modal} title=${t('Create online hot backup', '创建在线热备份')} onClose=${() => { if (!busy) onClose(); }}
+    footer=${html`<button class="ghost" disabled=${busy} onClick=${onClose}>${t('Cancel', '取消')}</button><button class="primary" disabled=${busy} onClick=${run}>${busy ? t('Backing up…', '备份中…') : t('Create backup now', '立即创建热备份')}</button>`}>
+    <p class="note ok">${t('Runs SQLite VACUUM INTO through the running daemon without stopping thoughts, and copies config.json, persona, prompt, and drawings.', '通过常驻进程执行 SQLite VACUUM INTO（无需停机），并一并备份 config.json、人格、提示词与作品库图片。')}</p>
+    <p class="note warn">${t('Security boundary: credentialsFile and secret files are strictly excluded from every backup archive.', '安全边界：凭据文件（credentialsFile）与密钥会被严格排除，不会进入任何备份目录。')}</p>
+    <div class="fields" style="margin-top:0">
+      <div class="field wide">
+        <div class="field-label"><label>${t('Destination directory (optional)', '备份目录（可选）')}</label></div>
+        <input class="mono" value=${out} placeholder=${t('Default: backups/ beside life.sqlite', '默认：life.sqlite 同级 backups/ 目录')} onInput=${event => setOut(event.currentTarget.value)} spellcheck="false" />
+      </div>
+      <div class="field wide">
+        <div class="field-label"><label>${t('Rotate & keep latest N backups (optional)', '自动轮转保留份数（可选）')}</label></div>
+        <input type="number" min="1" max="1000" class="num" value=${keep} placeholder=${t('Leave blank to keep all', '留空表示全部保留')} onInput=${event => setKeep(event.currentTarget.value)} />
+      </div>
+    </div>
+  <//>`;
+}
+
+function HealthDiagnostics({ daemonRunning }) {
   const state = useAsync(() => api('/api/health'));
   const [inspectMemoryId, setInspectMemoryId] = useState(null);
+  const [backupOpen, setBackupOpen] = useState(false);
+  const [lastBackup, setLastBackup] = useState(null);
   const data = state.data;
 
   if (!data) return html`<${Loading} state=${state} />`;
@@ -324,8 +365,23 @@ function HealthDiagnostics() {
         <strong>${bannerTitle}</strong>
         <div class="small muted">${t('Read-only inspection of life.sqlite at', '对 life.sqlite 的只读检查时间：')} ${fullDate(data.checkedAt)} · ${t(`${data.memorySummary.activeTotal} active / ${data.memorySummary.historicalTotal} historical memories`, `${data.memorySummary.activeTotal} 条生效 / ${data.memorySummary.historicalTotal} 条历史记忆`)}</div>
       </div>
-      <button class="ghost tiny" disabled=${state.loading} onClick=${state.reload}>${t('Re-check', '重新检查')}</button>
+      <div class="row wrap">
+        <button class="primary tiny" disabled=${!daemonRunning} title=${daemonRunning ? '' : t('Start the daemon to run an online hot backup', '请先启动常驻进程以执行在线热备份')} onClick=${() => setBackupOpen(true)}>${t('Hot backup…', '在线热备份…')}</button>
+        <button class="ghost tiny" disabled=${state.loading} onClick=${state.reload}>${t('Re-check', '重新检查')}</button>
+      </div>
     </div>
+
+    ${lastBackup ? html`<${Card} title=${t('Latest hot backup manifest', '最近一次热备份清单')}
+      subtitle=${html`<span class="mono">${lastBackup.backupDir}</span>`}
+      actions=${html`<${Badge} kind="ok">VACUUM INTO<//><button class="ghost tiny" onClick=${() => setLastBackup(null)}>${t('Dismiss', '收起')}</button>`}>
+      <div class="mem-facts-grid">
+        <div><span>${t('Database snapshot', '数据库快照')}</span><strong>${lastBackup.manifest?.database?.file} · ${formatBytes(lastBackup.manifest?.database?.bytes)}</strong></div>
+        <div><span>${t('Gallery drawings', '作品库备份')}</span><strong>${t(`${lastBackup.manifest?.drawings?.count ?? 0} files`, `${lastBackup.manifest?.drawings?.count ?? 0} 个文件`)} · ${formatBytes(lastBackup.manifest?.drawings?.bytes ?? 0)}</strong></div>
+        <div><span>${t('Operator files included', '包含配置文件')}</span><span class="mono small">${(lastBackup.manifest?.files ?? []).join(', ') || '—'}</span></div>
+        <div><span>${t('Strictly excluded', '严格排除项')}</span><span class="mono small">${(lastBackup.manifest?.excluded ?? []).join(', ') || 'credentialsFile'}</span></div>
+      </div>
+      ${lastBackup.pruned?.length ? html`<p class="muted small" style="margin:10px 0 0">${t(`Rotated & pruned ${lastBackup.pruned.length} older backup(s).`, `已按保留策略清理 ${lastBackup.pruned.length} 份旧备份。`)}</p>` : null}
+    <//>` : null}
 
     <div class="stats">
       <${StatTile} label=${t('Database footprint', '数据库体积')} value=${formatBytes(data.db.totalBytes)}
@@ -421,10 +477,11 @@ function HealthDiagnostics() {
     </div>
 
     ${inspectMemoryId ? html`<${MemoryDetailModal} id=${inspectMemoryId} onClose=${() => setInspectMemoryId(null)} onSelectMemory=${setInspectMemoryId} />` : null}
+    ${backupOpen ? html`<${HotBackupModal} onClose=${() => setBackupOpen(false)} onDone=${res => { setBackupOpen(false); setLastBackup(res); }} />` : null}
   </div>`;
 }
 
-export function WorkbenchPage({ subtab }) {
+export function WorkbenchPage({ overview, subtab }) {
   const [tab, setTab] = useState(subtab || 'health');
   useEffect(() => { if (subtab && ['health', 'eval', 'replay'].includes(subtab)) setTab(subtab); }, [subtab]);
 
@@ -436,7 +493,7 @@ export function WorkbenchPage({ subtab }) {
       ['eval', t('Behavioral eval & history', '行为评测与对比')],
       ['replay', t('Replay drafts & export', '回放样本与导出')],
     ]} />
-    ${tab === 'health' ? html`<${HealthDiagnostics} />` : null}
+    ${tab === 'health' ? html`<${HealthDiagnostics} daemonRunning=${Boolean(overview?.daemon?.running)} />` : null}
     ${tab === 'eval' ? html`<${EvalWorkbench} />` : null}
     ${tab === 'replay' ? html`<${ReplayWorkbench} />` : null}
   `;

@@ -1,5 +1,5 @@
 import {
-  ago, api, Badge, Card, editorialDate, EmptyState, fullDate, html, Loading, number, PageHeader, StatTile, Tabs, t, time, useAsync, useEffect, useMemo, useState,
+  ago, api, Badge, Card, editorialDate, EmptyState, failed, fullDate, html, Loading, number, PageHeader, StatTile, Tabs, t, time, toast, useAsync, useEffect, useMemo, useState,
 } from '../lib.js';
 import { Icon } from '../icons.js';
 import { Markdown } from '../markdown.js';
@@ -127,9 +127,11 @@ function DiaryTimeline({ onInspect, onAction, version }) {
   </div>`;
 }
 
-function PeopleDirectory({ onInspect, onAction, onCaptureReplay, version }) {
+function PeopleDirectory({ onInspect, onAction, onCaptureReplay, onChanged, daemonRunning, version }) {
   const [query, setQuery] = useState('');
   const [selectedRef, setSelectedRef] = useState(null);
+  const [linkTarget, setLinkTarget] = useState('');
+  const [linkBusy, setLinkBusy] = useState(false);
   const directory = useAsync(() => api(`/api/people${query.trim() ? `?query=${encodeURIComponent(query.trim())}` : ''}`), [query, version]);
   const people = directory.data?.people ?? [];
 
@@ -145,6 +147,31 @@ function PeopleDirectory({ onInspect, onAction, onCaptureReplay, version }) {
     [selectedRef, version],
   );
   const profile = detail.data;
+
+  const linkPerson = async event => {
+    event.preventDefault();
+    if (!selectedRef || !linkTarget.trim()) return;
+    setLinkBusy(true);
+    try {
+      await api('/api/people/link', { method: 'POST', body: { refA: selectedRef, refB: linkTarget.trim() } });
+      setLinkTarget('');
+      toast(t('Linked cross-platform identities.', '已关联跨平台人物身份。'), 'ok');
+      onChanged?.();
+    } catch (error) { failed(error); }
+    finally { setLinkBusy(false); }
+  };
+
+  const unlinkPerson = async peerRef => {
+    if (!selectedRef) return;
+    if (!confirm(t(`Unlink ${selectedRef} and ${peerRef}?`, `解除 ${selectedRef} 与 ${peerRef} 的身份关联？`))) return;
+    setLinkBusy(true);
+    try {
+      await api('/api/people/unlink', { method: 'POST', body: { refA: selectedRef, refB: peerRef } });
+      toast(t('Identity link removed.', '已解除身份关联。'), 'ok');
+      onChanged?.();
+    } catch (error) { failed(error); }
+    finally { setLinkBusy(false); }
+  };
 
   return html`<div class="people-split">
     <aside class="people-list-panel card">
@@ -178,6 +205,7 @@ function PeopleDirectory({ onInspect, onAction, onCaptureReplay, version }) {
                 <span class="person-row-sub muted small">
                   ${person.impressionCount ? t(`${person.impressionCount} impressions`, `${person.impressionCount} 条印象`) : t('No impressions yet', '尚无印象')}
                   ${person.foldedCount ? html` · <span class="warn-text">${t(`${person.foldedCount} folded`, `${person.foldedCount} 折叠`)}</span>` : null}
+                  ${person.linkedCount ? html` · <span>${t(`${person.linkedCount} linked`, `${person.linkedCount} 跨平台关联`)}</span>` : null}
                   ${person.interactionCount ? ` · ${t(`${person.interactionCount} msgs`, `${person.interactionCount} 条互动`)}` : ''}
                 </span>
                 ${person.scopeCharsUsed > 0 ? html`<span class="mini-bar"><span class=${capRatio >= 0.9 ? 'bad' : capRatio >= 0.75 ? 'warn' : ''} style=${`width:${Math.round(capRatio * 100)}%`}></span></span>` : null}
@@ -226,6 +254,31 @@ function PeopleDirectory({ onInspect, onAction, onCaptureReplay, version }) {
               <div class="meter"><span class=${profile.scopeCharsUsed / (profile.scopeCharsLimit || 1) >= 0.9 ? 'bad' : profile.scopeCharsUsed / (profile.scopeCharsLimit || 1) >= 0.75 ? 'warn' : ''} style=${`width:${Math.min(100, Math.round((profile.scopeCharsUsed / (profile.scopeCharsLimit || 1)) * 100))}%`}></span></div>
             </div>
           </div>
+        <//>
+
+        <${Card} title=${t('Cross-platform identity links', '跨平台身份关联')}
+          subtitle=${t('Verified accounts belonging to the same person share impressions across platforms (ADR-0001, ADR-0003).', '已确认属于同一人的跨平台账号会在思考时共享印象与记忆（ADR-0001 / ADR-0003）。')}>
+          ${profile.linkedAccounts?.length ? html`<div class="compact-list" style="margin-bottom:12px">
+            ${profile.linkedAccounts.map(peer => html`<div key=${peer.personRef} class="compact-list-item row between wrap">
+              <span class="row wrap">
+                <${Badge} kind="info">${peer.platform}<//>
+                <button type="button" class="link" onClick=${() => setSelectedRef(peer.personRef)}><strong>${peer.name}</strong></button>
+                <code class="mono small muted">${peer.personRef}</code>
+                ${!peer.direct ? html`<${Badge}>${t('transitive', '传递关联')}<//>` : null}
+              </span>
+              ${peer.direct ? html`<button type="button" class="ghost tiny danger" disabled=${!daemonRunning || linkBusy} onClick=${() => unlinkPerson(peer.personRef)}>${t('Unlink', '解除关联')}</button>` : null}
+            </div>`)}
+          </div>` : html`<p class="muted small" style="margin-bottom:12px">${t('No linked accounts on other platforms yet.', '暂未关联其他平台的账号。')}</p>`}
+          <form class="row wrap" onSubmit=${linkPerson}>
+            <input class="mono" style="flex:1;min-width:220px" list="people-link-candidates" value=${linkTarget}
+              disabled=${!daemonRunning || linkBusy}
+              placeholder=${daemonRunning ? t('Link canonical ref, e.g. telegram:user:12345', '输入规范人物标识，例如 telegram:user:12345') : t('Start the daemon to manage identity links', '请先启动常驻进程以管理身份关联')}
+              onInput=${event => setLinkTarget(event.currentTarget.value)} spellcheck="false" />
+            <datalist id="people-link-candidates">
+              ${people.filter(p => p.personRef !== selectedRef && !(profile.linkedAccounts ?? []).some(a => a.personRef === p.personRef)).map(p => html`<option key=${p.personRef} value=${p.personRef}>${p.name}</option>`)}
+            </datalist>
+            <button type="submit" disabled=${!daemonRunning || linkBusy || !linkTarget.trim()}>${linkBusy ? t('Working…', '处理中…') : t('Link account', '关联账号')}</button>
+          </form>
         <//>
 
         <${Card} title=${t('Active impressions', '当前印象')} subtitle=${t('Supplied directly in thoughts up to personChars; lower-priority items fold into impressionIndex.', '按重要度优先完整带入思考（受 personChars 约束）；其余条目折叠进印象索引按需查阅。')}>
@@ -431,7 +484,7 @@ function AllMemoriesExplorer({ onInspect, onAction, version }) {
   </div>`;
 }
 
-export function MemoriesPage({ subtab }) {
+export function MemoriesPage({ overview, subtab }) {
   const [tab, setTab] = useState(subtab || 'diary');
   const [version, setVersion] = useState(0);
   const [inspectId, setInspectId] = useState(null);
@@ -453,7 +506,7 @@ export function MemoriesPage({ subtab }) {
       ['all', t('All memories', '全部记忆')],
     ]} />
     ${tab === 'diary' ? html`<${DiaryTimeline} onInspect=${setInspectId} onAction=${openAction} version=${version} />` : null}
-    ${tab === 'people' ? html`<${PeopleDirectory} onInspect=${setInspectId} onAction=${openAction} onCaptureReplay=${setReplaySeed} version=${version} />` : null}
+    ${tab === 'people' ? html`<${PeopleDirectory} onInspect=${setInspectId} onAction=${openAction} onCaptureReplay=${setReplaySeed} onChanged=${bump} daemonRunning=${Boolean(overview?.daemon?.running)} version=${version} />` : null}
     ${tab === 'all' ? html`<${AllMemoriesExplorer} onInspect=${setInspectId} onAction=${openAction} version=${version} />` : null}
 
     ${inspectId ? html`<${MemoryDetailModal} id=${inspectId} onClose=${() => setInspectId(null)} onSelectMemory=${setInspectId} onAction=${openAction} />` : null}

@@ -401,13 +401,13 @@ button.active-chip {
 
 .page-head {
   display: flex;
-  gap: 20px;
+  gap: 16px 20px;
   justify-content: space-between;
   align-items: flex-end;
   flex-wrap: wrap;
   padding-bottom: 4px;
 }
-.page-head-copy { min-width: 0; flex: 1; }
+.page-head-copy { flex: 1 1 280px; min-width: min(280px, 100%); }
 .page-head-actions { max-width: 100%; }
 .page-head-actions:empty { display: none; }
 .eyebrow {
@@ -444,7 +444,7 @@ button.active-chip {
   margin-bottom: 16px;
   flex-wrap: wrap;
 }
-.card-head-title { min-width: 0; flex: 1; }
+.card-head-title { flex: 1 1 220px; min-width: min(220px, 100%); }
 .card-head > .row { flex-wrap: wrap; }
 .card-head h2 { overflow-wrap: anywhere; }
 .card-subtitle { color: var(--muted); font-size: 12px; margin-top: 3px; line-height: 1.5; }
@@ -1701,7 +1701,12 @@ button.feed-more { background: none; border: 0; box-shadow: none; padding: 6px 0
   .breadcrumb .crumb-root, .breadcrumb .crumb-group, .breadcrumb .crumb-sep { display: none; }
   .content { padding: 20px 16px 36px; gap: 16px; }
   h1 { font-size: 24px; }
+  .page-head { flex-direction: column; align-items: stretch; gap: 14px; }
+  .page-head-copy { flex: none; min-width: 0; width: 100%; }
+  .page-head-actions { width: 100%; }
   .card { padding: 16px; }
+  .card-head { flex-direction: column; align-items: stretch; }
+  .card-head-title { flex: none; min-width: 0; width: 100%; }
   .editor-surface { padding: 0; }
   .fields { grid-template-columns: 1fr; }
   .field.wide { grid-column: auto; }
