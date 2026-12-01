@@ -1,6 +1,6 @@
 # 秋月·数字生命
 
-基于 Pi Agent 构建的数字生命，拥有持续的人格与记忆。平台适配器将完整原生接口暴露为工具；同一个 Agent 感知 QQ、Telegram 等环境，自主决定何时参与、行动或保持沉默。
+基于 Pi Agent 构建的数字生命，拥有持续的人格与记忆。统一的**应用（App）**契约将各平台原生接口与能力暴露为工具；同一个 Agent 感知 QQ、Telegram、Discord 等环境，自主决定何时参与、行动或保持沉默。
 
 [English](README.md) | 简体中文
 
@@ -12,12 +12,12 @@
 - **自主社交：** 将收到的消息视为环境感知，自己决定搭话、贴表情、发图或保持沉默；正在回复时若对方追发新消息，可即时打断重想。
 - **真实成长：** 在运营者给定的人设基础上，通过独立复盘从真实互动证据中习得群风气、表达习惯与人际印象，避免自我复读导致的幻觉强化。
 - **个人生活：** 拥有跨天推进的日常事项、空闲时的线上冲浪（社交动态、长短视频与图文社区、网页搜索、绘画作品库）以及自主安排的睡眠与休息。
-- **原生交互：** 通过平台适配器将完整原生 API 按权限暴露给同一个 Agent，配合系统表情看图、收藏表情语义联想、卡片分享等插件，以及无需重启即可重载的能力插件与用户插件，像真实用户一样使用平台功能。
-- **本地可控：** 社交发言与运行管理分离；提供实时 TUI 与独立于主进程的 WebUI，支持主思考/复盘/压缩模型分离配置与记忆溯源清理。
+- **统一原生应用：** 内置预装 QQ（SnowLuma，整合收藏表情、系统表情与空间分享）、Telegram、Discord、绘画、作品库与网页工具，并支持可热重载的外部应用（`npm run build:apps`），共享同一套契约、按实例隔离的凭据与接口权限。
+- **本地可控：** 社交发言与运行管理分离；提供实时 TUI 与独立于主进程的 WebUI，支持统一的应用与账号管理、主思考/复盘/压缩模型分离配置与记忆溯源清理。
 
 ## 快速开始
 
-以下以通过 SnowLuma 接入 QQ 为例。Telegram 和多账号配置见[平台适配器](docs/platform-adapters.md)；已有安装请先按[停机迁移说明](docs/platform-adapters.md#offline-upgrade)升级，再启动新版。
+以下以内置 `snowluma` 应用接入 QQ 为例。Telegram、预装 Discord、多账号或可选外部应用（`npm run build:apps`）见[应用与账号说明](docs/apps.md)；从旧版配置升级请先按[停机迁移说明](docs/apps.md#offline-migration)执行 `apps migrate`，再启动新版。
 
 ### 1. 准备环境
 
@@ -41,11 +41,11 @@ npm run dev -- models openai
 
 查看其他服务商的模型时，将 `openai` 替换为对应名称，然后编辑：
 
-- **`config.json`：** 设置 `adapters[0].url`，将 `adapters[0].accountId` 设为已登录 QQ 账号的十进制字符串，填写 `model.provider` / `model.id`，将 `personaFile` 改为 `persona.md`。`adapters[0].groups` 指定需要补查历史的群，可为空，不限制实时事件。中文界面可设置 `uiLanguage: "zh"`。
+- **`config.json`：** 设置 `apps.qq_main.settings.url`，将 `apps.qq_main.accountId` 设为已登录 QQ 账号的十进制字符串，填写 `model.provider` / `model.id`，将 `personaFile` 改为 `persona.md`。`apps.qq_main.settings.groups` 指定需要补查历史的群，可为空，不限制实时事件。（如使用 Telegram 或 Discord，可改为启用 `apps.telegram_main` 或 `apps.discord_main`。）中文界面可设置 `uiLanguage: "zh"`。
 - **`persona.md`：** 描述数字生命的身份、性格与初始偏好。
-- **`credentials.json`：** 在 `credentials` 中填写凭据值，保留 `version` 和 `changes`：模型用 `MODEL_API_KEY`，SnowLuma 按需填写 `SNOWLUMA_TOKEN`，网页搜索用 `DEEPSEEK_API_KEY`，管理网页登录可设置 `WEBUI_TOKEN`。外部环境变量优先于凭据文件，程序不读取 `.env`。
+- **`credentials.json`：** 在 `credentials` 中填写凭据值，保留 `version` 和 `changes`：模型用 `MODEL_API_KEY`，SnowLuma 按需填写 `SNOWLUMA_TOKEN`（启用 Telegram / Discord 时对应填写 `TELEGRAM_BOT_TOKEN` / `DISCORD_BOT_TOKEN`），网页搜索用 `DEEPSEEK_API_KEY`，管理网页登录可设置 `WEBUI_TOKEN`。外部环境变量优先于凭据文件，程序不读取 `.env`。
 
-> 示例配置开放了全部 SnowLuma 接口，且不限制模型调用与行动次数。启动前请按需调整 `adapters[0].tools` 和 `limits`。自主生活默认关闭。
+> 示例配置开放了全部 SnowLuma 接口，且不限制模型调用与行动次数。启动前请按需调整 `apps.qq_main.tools` 和 `limits`。自主生活默认关闭。
 
 独立模型、语义记忆、图像生成与自主生活等可选配置见[使用指南](docs/usage.zh.md)。
 
@@ -57,7 +57,9 @@ npm run build
 npm start -- run --config config.json
 ```
 
-校验会检查配置、模型和凭据，不会连接 QQ。另开终端，选择一种管理界面：
+如需构建可选外部应用（`bilibili`、`xiaohongshu`、`music`、`voice-tts`、`searxng`）至 `output/apps/<id>/`，执行 `npm run build:apps` 并将所需目录复制到 `apps/`。
+
+校验会离线检查配置、应用、模型和凭据，不会连接平台或执行外部代码。另开终端，选择一种管理界面：
 
 ```bash
 npm start -- tui --config config.json
@@ -67,31 +69,32 @@ npm start -- webui --config config.json
 
 管理网页默认位于 `http://127.0.0.1:8848`。使用 `WEBUI_TOKEN` 的值登录；未配置时，使用启动日志中打印的临时令牌。退出管理界面不会停止常驻进程。
 
-执行 `npm start -- help` 查看 `status`、`pause`、`resume` 和记忆管理等命令。修改核心配置后需重启常驻进程；日常操作见[使用指南](docs/usage.zh.md)。
+执行 `npm start -- help` 查看 `status`、`apps list`、`apps reload`、`pause`、`resume` 和记忆管理等命令。修改核心配置或需重启类聊天应用后需重启常驻进程；日常操作见[使用指南](docs/usage.zh.md)。
 
 ## 工作原理
 
 ```mermaid
 flowchart LR
-  QQ[QQ 聊天和事件] --> SL[SnowLuma]
-  TG[Telegram Bot API] --> AP[平台适配器]
-  SL --> AP
+  QQ["QQ (SnowLuma)"] --> AP["统一应用层 (Apps)"]
+  TG["Telegram Bot API"] --> AP
+  DC["Discord Gateway & REST"] --> AP
+  EXT["外部应用"] --> AP
   AP --> DB[(SQLite)]
-  DB --> RT[感知与调度]
-  RT --> PI[单一 Pi Agent]
+  DB --> RT["感知与调度"]
+  RT --> PI["单一 Pi Agent"]
   PI -->|记忆与持续状态| DB
-  PI --> Tools[行动与回执]
+  PI --> Tools["行动与回执"]
   Tools --> AP
-  CLI[本地管理] --> RT
+  CLI["本地管理"] --> RT
 ```
 
-TypeScript 服务在 Agent 思考期间持续接收事件。具名适配器按 `实例名__原生接口名` 暴露所有已开放接口，原生参数保持不变；可用范围由各账号的 `tools` 控制，接口目录可在运行时搜索和查阅。
+TypeScript 服务在 Agent 思考期间持续接收事件。内置与外部应用遵循同一套契约：多实例应用统一按 `<instanceId>__<operation>` 暴露已放行接口并保持原生参数不变，各实例的 `tools` 控制可用权限，接口目录可在运行时搜索和查阅。
 
 ## 文档
 
 - [使用指南](docs/usage.zh.md)：模型、凭据、可选能力、TUI、WebUI 与作品库。
-- [平台适配器](docs/platform-adapters.md)：QQ / Telegram 配置、权限、迁移与适配器 SDK。
-- [插件说明](docs/plugins.md) · [外部线上生活](docs/online-life.md)：扩展能力与 B 站、小红书接入。
+- [应用与账号](docs/apps.md)：内置 QQ / Telegram / Discord / 创作 / 网页应用、外部应用（`npm run build:apps`）、权限、SDK v3 与 `apps migrate`。
+- [外部线上生活](docs/online-life.md)：可选 B 站、小红书、音乐与歌词、开放联网搜索及语音合成接入。
 - [术语表](GLOSSARY.md) · [架构决策](docs/adr/)：领域概念与设计依据。
 - [贡献指南](CONTRIBUTING.md)：Issue、PR 与本地检查，欢迎使用中文或英文参与。
 

@@ -1,6 +1,6 @@
 # Qiuyue Digital Life
 
-A digital life with a persistent identity and memory, built with Pi Agent. Platform adapters expose complete native APIs as tools; one Agent observes QQ or Telegram and decides when to participate, act, or stay silent.
+A digital life with a persistent identity and memory, built with Pi Agent. Unified **Apps** expose native platform APIs and capabilities as tools; one Agent observes QQ, Telegram, or Discord and decides when to participate, act, or stay silent.
 
 English | [简体中文](README.zh.md)
 
@@ -12,12 +12,12 @@ A locally hosted digital life with a persistent persona and memory:
 - **Autonomous socializing:** Treats incoming messages as environmental perceptions, deciding on its own when to chime in, react, send images, or stay silent—and preempts unfinished thoughts when new replies arrive.
 - **Grounded growth:** Builds on the operator's core persona through independent reviews, learning group norms, expression habits, and impressions from real interaction evidence without self-reinforcing loops.
 - **Personal life:** Carries pursuits across days, spends quiet stretches browsing online feeds, communities, and the web or curating its own drawing gallery, and schedules its own sleep and rest.
-- **Native interaction:** Exposes complete permitted native APIs to the same Agent through platform adapters, paired with plugins for system faces, semantic sticker recall, and card sharing, plus capability and user plugins that reload without a restart, to use platform features like a real user.
-- **Local control:** Separates social requests from runtime management, with a live TUI and standalone WebUI for status, separate thinking/review/compaction models, and provenance-aware memory editing.
+- **Unified native apps:** Ships pre-installed apps for QQ (via SnowLuma, with consolidated stickers, system faces, and Qzone sharing), Telegram, Discord, drawing, gallery, and web tools alongside hot-reloadable external apps (`npm run build:apps`)—all sharing one contract, per-instance credentials, and operation permissions.
+- **Local control:** Separates social requests from runtime management, with a live TUI and standalone WebUI for status, unified Apps & accounts management, separate thinking/review/compaction models, and provenance-aware memory editing.
 
 ## Quick start
 
-The steps below use QQ through SnowLuma. For Telegram or multiple accounts, see [Platform adapters](docs/platform-adapters.md). Existing installations should follow the [offline upgrade instructions](docs/platform-adapters.md#offline-upgrade) before starting the new version.
+The steps below use QQ through the built-in `snowluma` app. For Telegram, pre-installed Discord, multiple accounts, or optional external apps (`npm run build:apps`), see [Apps](docs/apps.md). Existing installations upgrading from legacy configs should follow the [offline migration instructions](docs/apps.md#offline-migration) (`apps migrate`) before starting the new version.
 
 ### 1. Prepare the environment
 
@@ -41,11 +41,11 @@ npm run dev -- models openai
 
 Replace `openai` with your provider when listing models, then edit:
 
-- **`config.json`:** Set `adapters[0].url`, the logged-in QQ account as a decimal string in `adapters[0].accountId`, and `model.provider` / `model.id`. Set `personaFile` to `persona.md`. `adapters[0].groups` selects groups for history recovery; it can be empty and does not restrict live events.
+- **`config.json`:** Set `apps.qq_main.settings.url`, the logged-in QQ account as a decimal string in `apps.qq_main.accountId`, and `model.provider` / `model.id`. Set `personaFile` to `persona.md`. `apps.qq_main.settings.groups` selects groups for history recovery; it can be empty and does not restrict live events. (Enable `apps.telegram_main` or `apps.discord_main` instead if using Telegram or Discord.)
 - **`persona.md`:** Describe the identity, personality, and initial preferences you want the digital life to have.
-- **`credentials.json`:** Fill in the values under `credentials`, keeping `version` and `changes`: `MODEL_API_KEY`, `SNOWLUMA_TOKEN` if required, `DEEPSEEK_API_KEY` for web search, and optionally `WEBUI_TOKEN` for management-page login. External environment variables take precedence; `.env` files are not read.
+- **`credentials.json`:** Fill in the values under `credentials`, keeping `version` and `changes`: `MODEL_API_KEY`, `SNOWLUMA_TOKEN` (or `TELEGRAM_BOT_TOKEN` / `DISCORD_BOT_TOKEN` for Telegram / Discord), `DEEPSEEK_API_KEY` for web search, and optionally `WEBUI_TOKEN` for management-page login. External environment variables take precedence; `.env` files are not read.
 
-> The example allows all SnowLuma APIs and sets no limits on model calls or actions. Adjust `adapters[0].tools` and `limits` before starting. Autonomous life is off by default.
+> The example allows all SnowLuma APIs and sets no limits on model calls or actions. Adjust `apps.qq_main.tools` and `limits` before starting. Autonomous life is off by default.
 
 Optional models, semantic recall, image generation, and autonomous life are covered in the [usage guide](docs/usage.md).
 
@@ -57,7 +57,9 @@ npm run build
 npm start -- run --config config.json
 ```
 
-Validation checks configuration, models, and credentials without connecting to QQ. In a separate terminal, open either management interface:
+To build optional external apps (`bilibili`, `xiaohongshu`, `music`, `voice-tts`, `searxng`) into `output/apps/<id>/`, run `npm run build:apps` and copy the desired folders into `apps/`.
+
+Validation checks configuration, apps, models, and credentials offline without connecting to platforms or executing external code. In a separate terminal, open either management interface:
 
 ```bash
 npm start -- tui --config config.json
@@ -67,31 +69,32 @@ npm start -- webui --config config.json
 
 The management page defaults to `http://127.0.0.1:8848`. Log in with the `WEBUI_TOKEN` value, or the temporary token printed at startup if none is configured. Exiting either interface leaves the daemon running.
 
-Use `npm start -- help` for CLI commands such as `status`, `pause`, `resume`, and memory management. Core configuration changes require a daemon restart; see the [usage guide](docs/usage.md) for daily operation.
+Use `npm start -- help` for CLI commands such as `status`, `apps list`, `apps reload`, `pause`, `resume`, and memory management. Core configuration and restart-required chat apps require a daemon restart; see the [usage guide](docs/usage.md) for daily operation.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-  QQ[QQ chats and events] --> SL[SnowLuma]
-  TG[Telegram Bot API] --> AP[Platform adapters]
-  SL --> AP
+  QQ["QQ (SnowLuma)"] --> AP["Unified Apps"]
+  TG["Telegram Bot API"] --> AP
+  DC["Discord Gateway & REST"] --> AP
+  EXT["External Apps"] --> AP
   AP --> DB[(SQLite)]
-  DB --> RT[Perception and scheduling]
-  RT --> PI[Single Pi Agent]
+  DB --> RT["Perception and scheduling"]
+  RT --> PI["Single Pi Agent"]
   PI -->|Memory and continuing state| DB
-  PI --> Tools[Actions and receipts]
+  PI --> Tools["Actions and receipts"]
   Tools --> AP
-  CLI[Local management] --> RT
+  CLI["Local management"] --> RT
 ```
 
-The TypeScript service keeps receiving events while the Agent thinks. Named adapters expose all permitted APIs as `instance__operation` tools with native parameters unchanged; each account's `tools` controls availability, and the catalog stays searchable and readable at runtime.
+The TypeScript service keeps receiving events while the Agent thinks. Built-in and external apps share one contract: multi-instance apps expose permitted operations as `<instanceId>__<operation>` with native parameters unchanged, each instance's `tools` controls permissions, and catalogs remain searchable and readable at runtime.
 
 ## Documentation
 
 - [Usage guide](docs/usage.md) — models, credentials, optional capabilities, TUI, WebUI, and gallery.
-- [Platform adapters](docs/platform-adapters.md) — QQ / Telegram setup, permissions, migration, and adapter SDK.
-- [Plugins](docs/plugins.md) · [Online life](docs/online-life.md) — extensions and Bilibili / Xiaohongshu setup.
+- [Apps](docs/apps.md) — built-in QQ / Telegram / Discord / creative / web apps, external apps (`npm run build:apps`), permissions, SDK v3, and `apps migrate`.
+- [Online life](docs/online-life.md) — optional Bilibili, Xiaohongshu, Music, SearXNG, and Voice TTS setup.
 - [Glossary](GLOSSARY.md) · [Architecture decisions](docs/adr/) — domain model and design rationale.
 - [Contributing](CONTRIBUTING.md) — issues, pull requests, and local checks. Chinese and English are welcome.
 
