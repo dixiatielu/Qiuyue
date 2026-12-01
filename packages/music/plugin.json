@@ -1,0 +1,83 @@
+{
+  "id": "music",
+  "apiVersion": 2,
+  "version": "0.1.0",
+  "name": "音乐与歌词",
+  "description": "搜索歌曲与歌手、阅读歌词、维护本地听歌与收藏记录，并通过 ctx.media 为支持音频的模型提供 30 秒试听片段；基于零鉴权的 iTunes Search 与 LRCLIB 公开接口，可选对接自托管 NetEaseCloudMusicApi，并支持向 QQ 聊天分享歌曲链接。",
+  "defaultEnabled": false,
+  "defaults": {
+    "country": "CN",
+    "customApiBaseUrl": "",
+    "apiKeyEnv": "MUSIC_API_TOKEN",
+    "maxResults": 8,
+    "timeoutMs": 20000,
+    "requestGapMs": 1000,
+    "requestsPerDay": 200,
+    "cooldownMs": 900000
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "country": {
+        "type": "string",
+        "pattern": "^[A-Z]{2}$",
+        "title": "iTunes 曲库地区",
+        "description": "两位大写国家或地区代码（如 CN、JP、US）。"
+      },
+      "customApiBaseUrl": {
+        "type": "string",
+        "title": "可选自托管音乐接口地址",
+        "description": "留空时仅使用公开的 iTunes Search 与 LRCLIB 接口；可填写自托管 NetEaseCloudMusicApi HTTP 地址（支持本机服务，不跟随重定向）。"
+      },
+      "apiKeyEnv": {
+        "type": "string",
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+        "credential": true,
+        "title": "自定义服务凭据名称（可选）",
+        "description": "仅在配置了 customApiBaseUrl 且服务启用 Bearer 鉴权时使用。"
+      },
+      "maxResults": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20,
+        "title": "单次搜索最多返回条数"
+      },
+      "timeoutMs": {
+        "type": "integer",
+        "minimum": 1000,
+        "maximum": 120000,
+        "title": "请求超时（毫秒）"
+      },
+      "requestGapMs": {
+        "type": "integer",
+        "minimum": 200,
+        "maximum": 60000,
+        "title": "请求间隔（毫秒）"
+      },
+      "requestsPerDay": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 5000,
+        "title": "每日请求上限（UTC）"
+      },
+      "cooldownMs": {
+        "type": "integer",
+        "minimum": 60000,
+        "maximum": 86400000,
+        "title": "限流后的冷却时间（毫秒）"
+      }
+    },
+    "required": [
+      "country",
+      "customApiBaseUrl",
+      "apiKeyEnv",
+      "maxResults",
+      "timeoutMs",
+      "requestGapMs",
+      "requestsPerDay",
+      "cooldownMs"
+    ],
+    "additionalProperties": false
+  },
+  "contextVersion": "1"
+}

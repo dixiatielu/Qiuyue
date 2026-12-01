@@ -1,9 +1,9 @@
 {
   "id": "xiaohongshu",
   "apiVersion": 2,
-  "version": "0.5.0",
+  "version": "0.6.0",
   "name": "小红书",
-  "description": "通过已登录的 xiaohongshu-mcp 搜索、图文一起阅读、亲自观看视频笔记（长视频分段看），执行账号原生点赞／取消点赞和收藏／取消收藏，并把笔记的分享链接单独发到 QQ 聊天。",
+  "description": "通过已登录的 xiaohongshu-mcp 搜索、图文一起阅读、支持解析 xhslink.com 短链、亲自观看视频笔记（长视频分段看），执行账号原生点赞／取消点赞和收藏／取消收藏，并把笔记的分享链接单独发到 QQ 聊天。",
   "defaultEnabled": false,
   "defaults": {
     "timeoutMs": 60000,
