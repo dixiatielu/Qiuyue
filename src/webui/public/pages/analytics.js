@@ -280,7 +280,8 @@ export function AnalyticsPage() {
   const pricing = useAsync(() => api('/api/pricing'));
 
   const data = usage.data;
-  const observedModels = [...new Set((data?.groups ?? []).map(g => `${g.provider}/${g.model}`))];
+  const modelGroups = data?.modelGroups ?? data?.groups ?? [];
+  const observedModels = [...new Set(modelGroups.map(g => `${g.provider}/${g.model}`))];
   const totalPurposeTokens = Math.max(1, ...(data?.byPurpose ?? []).map(p => p.totalTokens));
 
   return html`
@@ -364,7 +365,7 @@ export function AnalyticsPage() {
 
       <${Card} title=${t('Breakdown by model & purpose', '按模型与用途汇总')}
         actions=${html`<button class="ghost tiny" onClick=${() => setTab('pricing')}>${t('Edit pricing rates', '编辑单价')}</button>`}>
-        ${data.groups.length ? html`<div class="table-wrap" style="margin-top:0"><table class="table small">
+        ${modelGroups.length ? html`<div class="table-wrap" style="margin-top:0"><table class="table small">
           <thead><tr>
             <th>${t('Purpose / model', '用途 / 模型')}</th>
             <th>${t('Attempts', '调用')}</th>
@@ -374,7 +375,7 @@ export function AnalyticsPage() {
             <th>${t('Cache hit', '缓存命中')}</th>
             <th>${t('Est. cost', '估算费用')}</th>
           </tr></thead>
-          <tbody>${data.groups.map(row => html`<tr>
+          <tbody>${modelGroups.map(row => html`<tr>
             <td><strong>${purposeName(row.purpose === 'compaction' ? 'compaction' : row.owner === 'review' ? 'review' : 'thought')}</strong><div class="mono muted">${row.provider}/${row.model}</div></td>
             <td class="mono">${number(row.calls)}<div class="muted">${row.errors ? `${row.errors} err` : `${row.success} ok`}</div></td>
             <td class="mono">${row.measuredCalls ? number(row.input) : '—'}</td>

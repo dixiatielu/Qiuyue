@@ -159,7 +159,8 @@ export interface ModelUsageReport {
     cacheHitRate: number | null;
     estimatedCost: number | null;
   };
-  groups: AnalyticsUsageGroup[];
+  groups: UsageGroup[];
+  modelGroups: AnalyticsUsageGroup[];
   byPurpose: PurposeBreakdown[];
   series: UsageSeriesPoint[];
   topRequests: TopUsageRequest[];
@@ -306,6 +307,7 @@ function emptyUsageReport(now: number, window: AnalyticsWindow, pricing?: Pricin
       input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: null, totalTokens: 0, cacheHitRate: null, estimatedCost: null,
     },
     groups: [],
+    modelGroups: [],
     byPurpose: (['thought', 'review', 'compaction'] as const).map(purpose => ({
       purpose, calls: 0, measuredCalls: 0, errors: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0,
       reasoning: null, totalTokens: 0, cacheHitRate: null, estimatedCost: null,
@@ -970,10 +972,13 @@ export class LifeReader {
         });
       }
 
-      const groupList = [...groups.values()].map(g => ({
+      const modelGroups = [...groups.values()].map(g => ({
         ...g,
         cacheHitRate: cacheRate(g.input, g.cacheRead, g.cacheWrite),
       })).sort((a, b) => (b.estimatedCost ?? -1) - (a.estimatedCost ?? -1) || (b.input + b.cacheRead + b.cacheWrite + b.output) - (a.input + a.cacheRead + a.cacheWrite + a.output));
+
+      // Keep `groups` strictly backwards-compatible with UsageGroup (no extra fields).
+      const groupList: UsageGroup[] = modelGroups.map(({ cacheHitRate: _c, estimatedCost: _e, ...base }) => base);
 
       const byPurpose = [...purposeMap.values()].map(p => ({
         ...p,
@@ -1035,6 +1040,7 @@ export class LifeReader {
         cost: coveredCalls > 0 ? { total: roundedTotalCost!, currency: pricing?.currency ?? 'USD', coveredCalls, unpricedCalls } : null,
         totals,
         groups: groupList,
+        modelGroups,
         byPurpose,
         series,
         topRequests,
