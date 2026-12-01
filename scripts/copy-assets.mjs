@@ -6,11 +6,6 @@ for (const dir of ['prompts', 'webui/public']) {
   cpSync(new URL(`../src/${dir}/`, import.meta.url), new URL(`../dist/${dir}/`, import.meta.url), { recursive: true });
 }
 
-const legacyTelegramLicense = new URL('../src/adapters/telegram/LICENSE', import.meta.url);
-if (existsSync(legacyTelegramLicense)) {
-  cpSync(legacyTelegramLicense, new URL('../dist/adapters/telegram/LICENSE', import.meta.url));
-}
-
 function copyAppStaticAssets(srcDir, distDir) {
   if (!existsSync(srcDir)) return;
   for (const entry of readdirSync(srcDir, { withFileTypes: true })) {

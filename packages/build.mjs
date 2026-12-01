@@ -131,9 +131,6 @@ export async function buildApp(id, directory) {
   return packageApp(id, directory);
 }
 
-/** @deprecated Alias retained temporarily for legacy packaged-plugins.ts compile compatibility during cutover. */
-export const packagePlugin = packageApp;
-
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const requested = process.argv.slice(2);
   const ids = requested.length
