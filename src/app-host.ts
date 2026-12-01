@@ -683,6 +683,9 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
     if (account && event.source?.platform === account.platform && event.source.accountId === account.accountId) return true;
     return event.kind.startsWith(`app:${instanceId}:`);
   };
+  // Account-bound and multi-instance apps only inspect their own events so multiple instances never cross-talk.
+  // Singleton non-account apps (e.g. gallery serving drawing/legacy drawing events) inspect events directly.
+  const acceptsEvent = (event: EnvironmentEvent): boolean => (account || traits.multiInstance ? ownsEvent(event) : true);
 
   // Qualify bare activity tool references for multiInstance apps.
   const activities: OnlineActivity[] = rawActivities.map(act => ({
@@ -1087,7 +1090,7 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
         }
       }),
     images: event => {
-      if (!ownsEvent(event)) return [];
+      if (!acceptsEvent(event)) return [];
       return imageProviders.flatMap(provider => {
         try {
           const items = provider(structuredClone(event));
@@ -1115,7 +1118,7 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
       });
     },
     media: event => {
-      if (!ownsEvent(event)) return [];
+      if (!acceptsEvent(event)) return [];
       return mediaProviders.flatMap(provider => {
         try {
           const items = provider(structuredClone(event));

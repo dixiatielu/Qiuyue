@@ -18,6 +18,11 @@ import type { SemanticSource } from '../src/embedding.js';
 import { Store, eventRef } from '../src/store.js';
 import { ToolRuntime, resolveEventImage, type ThoughtContext } from '../src/tool-runtime.js';
 import {
+  BUILTIN_APP_IDS,
+  createBuiltinAppRegistrations,
+  createStaticBuiltinRegistrations,
+} from '../src/apps/index.js';
+import {
   DRAWING_MANIFEST,
   ImageClient,
   createDrawingApp,
@@ -1379,5 +1384,118 @@ test('web-search calls mock search endpoint with credential from ctx.credential 
     t.mock.restoreAll();
     syncBuiltinESMExports();
     await new Promise<void>(resolveClose => server.close(() => resolveClose()));
+  }
+});
+
+test('createStaticBuiltinRegistrations registers all 7 built-in apps offline with valid catalogs', () => {
+  const registry = new AppRegistry({ builtins: createStaticBuiltinRegistrations() });
+  assert.deepEqual(registry.diagnostics(), []);
+  assert.deepEqual(
+    registry.list().map(entry => entry.id),
+    [...BUILTIN_APP_IDS],
+  );
+  assert.ok((registry.get('telegram')?.catalog?.actions.length ?? 0) > 100);
+  assert.ok((registry.get('discord')?.catalog?.actions.length ?? 0) >= 40);
+  for (const id of BUILTIN_APP_IDS) {
+    assert.equal(registry.get(id)?.origin, 'builtin');
+    assert.equal(registry.get(id)?.manifest.apiVersion, 3);
+  }
+});
+
+test('AppHost.images serves app:drawing:drawing and legacy drawing events through gallery when drawing is disabled', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-apps-index-gallery-'));
+  const store = new Store(':memory:');
+  try {
+    const drawingsDir = join(dir, 'drawings');
+    const library = new DrawingLibrary(store.db, drawingsDir);
+    library.initialize();
+    const png = await sharp({
+      create: { width: 8, height: 8, channels: 4, background: { r: 220, g: 120, b: 60, alpha: 1 } },
+    }).png().toBuffer();
+    const idNew = 'drawing:11111111-1111-4111-8111-111111111111';
+    const idLegacy = 'drawing:22222222-2222-4222-8222-222222222222';
+    await library.save(idNew, png, 'png', { prompt: 'new', model: 'm', createdAt: 1000, sources: [] });
+    await library.save(idLegacy, png, 'png', { prompt: 'legacy', model: 'm', createdAt: 2000, sources: [] });
+
+    const newEvent = store.receive({
+      key: 'draw:new',
+      kind: 'app:drawing:drawing',
+      at: 1000,
+      text: 'Drawing completed',
+      payload: { drawingId: idNew, prompt: 'new' },
+    })!;
+    const legacyEvent = store.receive({
+      key: 'draw:legacy',
+      kind: 'drawing',
+      at: 2000,
+      text: 'Legacy drawing completed',
+      payload: { drawingId: idLegacy, prompt: 'legacy' },
+    })!;
+
+    const host = new AppHost();
+    const painter: Painter = { model: 'test-model', paint: async () => png };
+    const registry = new AppRegistry({
+      builtins: createBuiltinAppRegistrations({
+        store,
+        host,
+        defaultGalleryDir: drawingsDir,
+        image: { painter },
+      }),
+    });
+
+    let cfg: AppsRuntimeConfig = {
+      appsDirectory: join(dir, 'apps'),
+      appsDataDirectory: join(dir, 'apps-data'),
+      appReloadTimeoutMs: 5000,
+      apps: {
+        drawing: { enabled: true, settings: { dir: drawingsDir } },
+        gallery: { enabled: true },
+        'web-reader': false,
+        'web-search': false,
+      },
+    };
+    const manager = new AppManager({
+      config: structuredClone(cfg),
+      registry,
+      host,
+      store,
+      readConfig: () => structuredClone(cfg),
+    });
+
+    try {
+      await manager.start();
+
+      // While drawing is enabled, drawing supplies the single image for both new and legacy drawing events (no gallery duplicate).
+      const enabledNew = host.images(newEvent);
+      assert.equal(enabledNew.length, 1);
+      assert.match(enabledNew[0]!.label, /generated image/);
+      assert.ok((await enabledNew[0]!.load())?.data.length);
+
+      const enabledLegacy = host.images(legacyEvent);
+      assert.equal(enabledLegacy.length, 1);
+      assert.match(enabledLegacy[0]!.label, /generated image/);
+      assert.ok((await enabledLegacy[0]!.load())?.data.length);
+
+      // Disable drawing via hot reload -> gallery immediately takes over both app:drawing:drawing and legacy drawing events.
+      cfg = structuredClone(cfg);
+      cfg.apps.drawing = { enabled: false, settings: { dir: drawingsDir } };
+      const reloadRes = await manager.reload('drawing');
+      assert.equal(reloadRes.status, 'done');
+
+      const fallbackNew = host.images(newEvent);
+      assert.equal(fallbackNew.length, 1);
+      assert.equal(fallbackNew[0]!.label, `Your saved image ${idNew}`);
+      assert.ok((await fallbackNew[0]!.load())?.data.length);
+
+      const fallbackLegacy = host.images(legacyEvent);
+      assert.equal(fallbackLegacy.length, 1);
+      assert.equal(fallbackLegacy[0]!.label, `Your saved image ${idLegacy}`);
+      assert.ok((await fallbackLegacy[0]!.load())?.data.length);
+    } finally {
+      await manager.stop();
+    }
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
