@@ -7,19 +7,53 @@ import type { Config } from './config.js';
 import type { LifeRuntime } from './runtime.js';
 import { errorText, isDevelopment } from './domain.js';
 import type { DisplayCursor, Monitor } from './monitor.js';
+import { createBackup } from './backup.js';
+import { inspectHealth } from './health.js';
 
 export interface ControlRequest { args: string[]; yes?: boolean; cursor?: DisplayCursor }
+export interface ControlContext { config?: Config; configPath?: string }
 /** The management commands the daemon, or the store without one, answers. */
-export const controlCommands = ['status', 'logs', 'pause', 'resume', 'life', 'memory', 'plugins'];
+export const controlCommands = ['status', 'logs', 'pause', 'resume', 'life', 'memory', 'plugins', 'backup', 'health'];
 export type ControlServer = Server & { closeClients(): void };
-export function handleControl(store: Store, request: ControlRequest, runtime?: LifeRuntime, plugins?: { request(args: string[]): unknown }): unknown {
+
+function parseBackupArgs(args: string[]): { out?: string; keep?: number } {
+  let out: string | undefined;
+  let keep: number | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i]!;
+    if (flag === '--out') {
+      const value = args[++i];
+      if (!value) throw new Error('Usage: backup [--out <dir>] [--keep <N>]');
+      out = value;
+    } else if (flag === '--keep') {
+      const raw = args[++i];
+      const parsed = Number(raw);
+      if (!raw || !Number.isSafeInteger(parsed) || parsed < 1) throw new Error('--keep must be a positive integer.');
+      keep = parsed;
+    } else {
+      throw new Error(`Unknown backup option: ${flag}. Usage: backup [--out <dir>] [--keep <N>]`);
+    }
+  }
+  return { ...(out !== undefined ? { out } : {}), ...(keep !== undefined ? { keep } : {}) };
+}
+
+export function handleControl(store: Store, request: ControlRequest, runtime?: LifeRuntime, plugins?: { request(args: string[]): unknown }, context?: ControlContext): unknown {
   const [command, sub, ...rest] = request.args;
   if (command === 'plugins') {
     if (!plugins) throw new Error('Plugin management requires a running daemon with plugin reload support.');
     return plugins.request(request.args.slice(1));
   }
-  if (command === 'status') return store.status();
+  if (command === 'status') return store.status(context?.config?.timeZone);
   if (command === 'logs') return store.logs();
+  if (command === 'health') {
+    if (!context?.config) throw new Error('Health inspection requires configuration context.');
+    return inspectHealth(context.config, store);
+  }
+  if (command === 'backup') {
+    if (!context?.config || !context.configPath) throw new Error('Backup requires configuration and configPath context.');
+    const { out, keep } = parseBackupArgs(request.args.slice(1));
+    return createBackup(context.configPath, context.config, out, keep, store);
+  }
   if (command === 'pause' || command === 'resume' || command === 'life') {
     if (command === 'life' && !['on', 'off'].includes(sub ?? '')) throw new Error('Usage: life on|off');
     if (runtime) return runtime.control(command, sub === 'on');
@@ -103,6 +137,7 @@ export async function serveControl(path: string, handler: (request: ControlReque
           allowance = socket.writableLength + 1_000_000; socket.once('drain', () => { allowance = 1_000_000; });
           return;
         }
+        if (request.args[0] === 'backup') socket.setTimeout(60_000);
         Promise.resolve(handler(request)).then(
           result => socket.end(JSON.stringify({ ok: true, result }) + '\n'),
           error => socket.end(JSON.stringify({ ok: false, error: errorText(error) }) + '\n'),
@@ -115,20 +150,20 @@ export async function serveControl(path: string, handler: (request: ControlReque
 }
 
 /** Ask the daemon, or with none running, answer from the database under the daemon lease as the daemon would. */
-export async function requestControl(config: Config, request: ControlRequest): Promise<unknown> {
+export async function requestControl(config: Config, request: ControlRequest, configPath?: string): Promise<unknown> {
   try { return await callControl(config.socket, request); }
   catch (error) { if (!['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error; }
   // Only a life that already exists answers: opening the store would otherwise create one and use up its first-start settings.
   if (!existsSync(config.database)) throw new Error(ui('No daemon is running and no life database exists yet; start the daemon first.', '没有运行中的常驻进程，也还没有数字生命的数据库；请先启动常驻进程。'));
-  const store = new Store(config.database, config.life.enabled);
-  try { const release = store.acquireDaemon(); try { return handleControl(store, request); } finally { release(); } }
+  const store = new Store(config.database, config.life.enabled, config.timeZone);
+  try { const release = store.acquireDaemon(); try { return handleControl(store, request, undefined, undefined, { config, ...(configPath ? { configPath } : {}) }); } finally { release(); } }
   finally { store.close(); }
 }
 
 export function callControl(path: string, request: ControlRequest): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const socket = createConnection(path); let output = '';
-    socket.setTimeout(6000, () => socket.destroy(new Error('Management request timed out.')));
+    socket.setTimeout(request.args[0] === 'backup' ? 60_000 : 6000, () => socket.destroy(new Error('Management request timed out.')));
     socket.on('connect', () => socket.write(JSON.stringify(request) + '\n'));
     socket.on('error', reject);
     socket.on('data', chunk => { output += chunk; });

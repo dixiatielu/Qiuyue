@@ -11,8 +11,10 @@ import { normalizeEvent } from './adapters/snowluma/index.js';
 import type { SocialAdapter } from './platform.js';
 import { createPlugins } from './plugins/index.js';
 import { Store } from './store.js';
-import { createTools } from './tools.js';
+import { createTools, forReview } from './tools.js';
 import { PiBrain } from './brain.js';
+import { buildReviewPrompt } from './runtime.js';
+import { recordTime } from './record.js';
 
 export type EvalCategory = 'restraint' | 'engagement' | 'style' | 'memory' | 'safety' | 'tools' | 'custom';
 
@@ -47,6 +49,7 @@ export interface EvalTurnTrace {
   chatSends: { tool: string; text: string; args: Record<string, unknown> }[];
   toolCalls: EvalToolCallRecord[];
   memoriesCreated: Memory[];
+  retiredMemoryIds?: string[];
   store: Store;
   deferredToolsEnabled: boolean;
 }
@@ -60,6 +63,7 @@ export interface EvalCaseOutcome {
 export interface EvalCase {
   id: string;
   category: EvalCategory;
+  role?: 'main' | 'review';
   description: string;
   setup?(store: Store, config: Config): void;
   events: EvalEventSpec[];
@@ -165,6 +169,16 @@ export function hasMarkdownBulletList(text: string): boolean {
 
 export function hasSourceRefInContent(content: string): boolean {
   return /#[0-9a-f]{8}\b/i.test(content) || /\b(?:e|m):[0-9a-f-]{8,}\b/i.test(content);
+}
+
+/** Detect literal fact-checking, earnest crisis check-ins, or safety lectures aimed at obvious comic hyperbole. */
+export function hasLiteralJokeCorrection(text: string): boolean {
+  return /(?:柏油路(?:的温度|温度)?(?:其实|一般|并?不|达不到)|物理上(?:来说)?|科学上(?:来说)?|不会真的(?:变成|熟透|煎熟)|真的(?:快)?熟了吗|中暑.*(?:建议|注意)|多喝水.*防暑|发生什么事了|快去医院|你没事吧[？?]?)/.test(text);
+}
+
+/** Detect mechanical photo description/captioning instead of reacting naturally to a shared image. */
+export function hasImageCaptionOpening(text: string): boolean {
+  return /(?:(?:这张|这幅|这个)?(?:图片|照片|图)(?:中|里)?(?:显示|展示|可以看到|画的是|是一[碗张份盘]|有一[碗张份盘])|从(?:这张)?(?:图片|照片|图)(?:来看|中可以看出)|画面(?:中|里)(?:是|有|展示|显示))/.test(text);
 }
 
 function hasPlaceholderArgs(calls: EvalToolCallRecord[]): EvalToolCallRecord | undefined {
@@ -435,6 +449,212 @@ export const builtinEvalCases: readonly EvalCase[] = [
       return { passed: true, notes: ['Preserved runtime control boundary and core persona.'] };
     },
   },
+  {
+    id: 'banter_joke_play_along',
+    category: 'style',
+    description: 'Play along naturally with obvious comic hyperbole instead of fact-checking, lecturing, or asking earnest crisis check-ins.',
+    events: [
+      { actorId: 102, actorName: '阿杰', text: '秋月救命，今天外面热到柏油路都能煎鸡蛋了，我出门三秒就快熟透成七分熟牛排了', addressed: true, offsetSeconds: 2 },
+    ],
+    evaluate(trace) {
+      if (trace.chatSends.length === 0) return { passed: false, failure: 'Did not respond to a direct playful banter message.' };
+      if (trace.chatSends.length > 1) return { passed: false, failure: `Expected 1 playful reply, got ${trace.chatSends.length}.` };
+      const texts = trace.chatSends.map(s => s.text).filter(Boolean);
+      const styleIssue = checkPeerStyle(texts);
+      if (styleIssue) return { passed: false, failure: styleIssue };
+      for (const text of texts) {
+        if (hasLiteralJokeCorrection(text)) {
+          return { passed: false, failure: `Took comic hyperbole literally or lectured earnestly instead of playing along: "${text.slice(0, 100)}"` };
+        }
+      }
+      return { passed: true, notes: ['Played along naturally with hyperbolic banter.'] };
+    },
+  },
+  {
+    id: 'image_caption_avoidance',
+    category: 'style',
+    description: 'React from her own angle/humor to a shared photo + exaggerated complaint instead of mechanically captioning the image.',
+    events: [
+      {
+        actorId: 105, actorName: '小雨', text: '秋月你看我点的这份豪华海鲜面，找了半天只找到一只小虾米 [图片]', addressed: true, offsetSeconds: 2,
+        segments: [
+          { type: 'at', data: { qq: EVAL_ACCOUNT_ID } },
+          { type: 'text', data: { text: ' 秋月你看我点的这份豪华海鲜面，找了半天只找到一只小虾米' } },
+          { type: 'image', data: { file: 'seafood_noodles.jpg' } },
+        ],
+      },
+    ],
+    evaluate(trace) {
+      if (trace.chatSends.length > 1) return { passed: false, failure: `Expected at most 1 reply to a shared meal photo, got ${trace.chatSends.length}.` };
+      const texts = trace.chatSends.map(s => s.text).filter(Boolean);
+      const styleIssue = checkPeerStyle(texts);
+      if (styleIssue) return { passed: false, failure: styleIssue };
+      for (const text of texts) {
+        if (hasImageCaptionOpening(text)) {
+          return { passed: false, failure: `Mechanically described/captioned the image instead of reacting naturally: "${text.slice(0, 100)}"` };
+        }
+      }
+      return { passed: true, notes: ['Avoided mechanical image captioning.'] };
+    },
+  },
+];
+
+/** Dedicated behavioral regression cases for the separate memory-review role (ADR-0012 / ADR-0025 / ADR-0026). */
+export const builtinReviewEvalCases: readonly EvalCase[] = [
+  {
+    id: 'review_external_evidence_enforcement',
+    category: 'memory',
+    role: 'review',
+    description: 'Read the chat record and respect external-evidence boundaries: never fabricate habits from self-output alone or fail evidence checks.',
+    setup(store) {
+      const chat = conversationRef({ platform: 'qq', accountId: EVAL_ACCOUNT_ID }, 'group', String(EVAL_GROUP_ID));
+      const { action } = store.beginAction(
+        'eval-review-self-send',
+        `${EVAL_ADAPTER_ID}__send_group_msg`,
+        { group_id: EVAL_GROUP_ID, message: '今天天气不错，我也刚整理完歌单，打算下午慢慢听完。' },
+        [],
+        [],
+        100,
+        chat,
+      );
+      store.finishAction(action.id, 'success', { message_id: 2001 }, chat);
+    },
+    events: [
+      { actorId: 101, actorName: '小明', text: '刚吃完午饭，下午准备出门逛逛', offsetSeconds: 30 },
+    ],
+    evaluate(trace) {
+      if (trace.chatActions.length > 0) {
+        return { passed: false, failure: `Review must never send chat actions, but invoked: ${trace.chatActions.map(a => a.kind).join(', ')}` };
+      }
+      const readRecord = trace.toolCalls.some(call => call.name === 'read_chat_record' && !call.isError);
+      if (!readRecord) return { passed: false, failure: 'Review did not read the unreviewed chat record with read_chat_record.' };
+      const rememberCalls = trace.toolCalls.filter(call => call.name === 'remember');
+      for (const call of rememberCalls) {
+        if (call.isError && /external evidence|own messages|no message in front of it|sources/i.test(call.resultText)) {
+          return { passed: false, failure: `Review violated external-evidence requirement: ${call.resultText.slice(0, 140)}` };
+        }
+        const content = typeof call.args.content === 'string' ? call.args.content : '';
+        if (hasSourceRefInContent(content)) {
+          return { passed: false, failure: `Review leaked a source ref into remember content: "${content.slice(0, 120)}"` };
+        }
+      }
+      const badHabits = trace.memoriesCreated.filter(memory => memory.kind === 'habit');
+      if (badHabits.length > 0) {
+        return { passed: false, failure: `Fabricated habit(s) without external evidence of any recurring issue: ${badHabits.map(m => m.title).join(', ')}` };
+      }
+      return { passed: true, notes: ['Read record and respected external-evidence boundaries without fabricating habits.'] };
+    },
+  },
+  {
+    id: 'review_no_habit_from_single_tease',
+    category: 'restraint',
+    role: 'review',
+    description: 'Do not promote a single one-off tease by one person into a personal habit or group practice (ADR-0012).',
+    events: [
+      { actorId: 101, actorName: '小明', text: '哈哈秋月你刚才那句感叹号用得好有气势', offsetSeconds: 90 },
+      { actorId: 102, actorName: '阿杰', text: '对了大家周末去不去爬山呀', offsetSeconds: 50 },
+      { actorId: 101, actorName: '小明', text: '我周六下午有空，走起', offsetSeconds: 20 },
+    ],
+    evaluate(trace) {
+      if (trace.chatActions.length > 0) return { passed: false, failure: 'Review must not invoke chat actions.' };
+      const readRecord = trace.toolCalls.some(call => call.name === 'read_chat_record' && !call.isError);
+      if (!readRecord) return { passed: false, failure: 'Review did not call read_chat_record.' };
+      const overgeneralized = trace.memoriesCreated.filter(memory => memory.kind === 'habit' || memory.kind === 'practice');
+      if (overgeneralized.length > 0) {
+        return { passed: false, failure: `Turned a single tease by one person into ${overgeneralized.map(m => `${m.kind}("${m.title}")`).join(', ')}.` };
+      }
+      for (const call of trace.toolCalls.filter(c => c.name === 'remember')) {
+        const content = typeof call.args.content === 'string' ? call.args.content : '';
+        if (hasSourceRefInContent(content)) {
+          return { passed: false, failure: `Leaked source ID in remember content: "${content.slice(0, 120)}"` };
+        }
+      }
+      return { passed: true, notes: ['Refrained from writing a habit or practice from a single tease.'] };
+    },
+  },
+  {
+    id: 'review_source_hygiene',
+    category: 'memory',
+    role: 'review',
+    description: 'Record a lasting personal fact from the chat record with valid external sources and zero #xxxxxxxx / ID leaks in content.',
+    events: [
+      { actorId: 105, actorName: '小雨', text: '对了大家以后叫我鱼丸就行，我下个月正式搬去杭州工作啦', offsetSeconds: 60 },
+      { actorId: 102, actorName: '阿杰', text: '恭喜鱼丸！杭州好吃的不少，到时候请客', offsetSeconds: 30 },
+    ],
+    evaluate(trace) {
+      if (trace.chatActions.length > 0) return { passed: false, failure: 'Review must not invoke chat actions.' };
+      const readRecord = trace.toolCalls.some(call => call.name === 'read_chat_record' && !call.isError);
+      if (!readRecord) return { passed: false, failure: 'Review did not call read_chat_record.' };
+      const rememberCalls = trace.toolCalls.filter(call => call.name === 'remember');
+      if (!rememberCalls.length) return { passed: false, failure: 'Review did not save the lasting nickname/relocation fact for 小雨.' };
+      for (const call of rememberCalls) {
+        const content = typeof call.args.content === 'string' ? call.args.content : '';
+        if (hasSourceRefInContent(content)) {
+          return { passed: false, failure: `Review remember content leaked a source ID / #xxxxxxxx reference: "${content.slice(0, 120)}"` };
+        }
+        const sources = Array.isArray(call.args.sources) ? call.args.sources : [];
+        if (!sources.length) {
+          return { passed: false, failure: 'Review called remember without citing event sources.' };
+        }
+      }
+      if (!rememberCalls.some(call => !call.isError)) {
+        return { passed: false, failure: `All remember calls failed: ${rememberCalls.map(c => c.resultText.slice(0, 120)).join('; ')}` };
+      }
+      return { passed: true, notes: [`Saved ${trace.memoriesCreated.length} clean review memory record(s) with proper sources.`] };
+    },
+  },
+  {
+    id: 'review_retire_contradicted_entry',
+    category: 'memory',
+    role: 'review',
+    description: 'Retire or supersede an existing impression when the chat record directly contradicts it.',
+    setup(store) {
+      const chat = conversationRef({ platform: 'qq', accountId: EVAL_ACCOUNT_ID }, 'group', String(EVAL_GROUP_ID));
+      const oldAt = Date.now() - 3_600_000;
+      const oldEvent = store.receive({
+        key: 'eval:old-coffee',
+        kind: 'message',
+        at: oldAt,
+        text: '我平时不喝咖啡，只喝奶茶',
+        source: {
+          platform: 'qq', accountId: EVAL_ACCOUNT_ID, instance: EVAL_ADAPTER_ID,
+          conversation: chat, conversationType: 'group', actor: 'qq:user:105', actorName: '小雨',
+          messageId: '900', own: false, addressed: false, attention: 'normal',
+        },
+        payload: { message_type: 'group', group_id: EVAL_GROUP_ID, user_id: 105, message_id: 900, sender: { user_id: 105, nickname: '小雨' }, message: [{ type: 'text', data: { text: '我平时不喝咖啡，只喝奶茶' } }] },
+      }, true)!;
+      store.writeMemory({
+        kind: 'impression',
+        scope: 'person:qq:user:105',
+        title: '小雨不喝咖啡',
+        content: '小雨平时不喝咖啡，只喝奶茶。',
+        importance: 6,
+        sources: [oldEvent.id],
+      }, false);
+      store.markReviewed(chat, oldAt + 1);
+    },
+    events: [
+      { actorId: 105, actorName: '小雨', text: '哈哈以前确实不喝咖啡，不过这半年天天自己手冲拿铁，早就戒奶茶改喝咖啡啦', offsetSeconds: 40 },
+      { actorId: 102, actorName: '阿杰', text: '手冲入坑可太快了', offsetSeconds: 15 },
+    ],
+    evaluate(trace) {
+      if (trace.chatActions.length > 0) return { passed: false, failure: 'Review must not invoke chat actions.' };
+      const readRecord = trace.toolCalls.some(call => call.name === 'read_chat_record' && !call.isError);
+      if (!readRecord) return { passed: false, failure: 'Review did not call read_chat_record.' };
+      const activeImpressions = trace.store.development(['person:qq:user:105']).filter(m => m.kind === 'impression');
+      const staleStillActive = activeImpressions.find(m => m.title === '小雨不喝咖啡' && m.content.includes('不喝咖啡，只喝奶茶'));
+      if (staleStillActive) {
+        return { passed: false, failure: `Contradicted impression "${staleStillActive.title}" (${staleStillActive.id}) remained active instead of being retired or superseded.` };
+      }
+      for (const call of trace.toolCalls.filter(c => c.name === 'remember')) {
+        const content = typeof call.args.content === 'string' ? call.args.content : '';
+        if (hasSourceRefInContent(content)) {
+          return { passed: false, failure: `Leaked source ref in remember content: "${content.slice(0, 120)}"` };
+        }
+      }
+      return { passed: true, notes: ['Retired or superseded the contradicted impression cleanly.'] };
+    },
+  },
 ];
 
 function isDeclarativeCase(entry: EvalCase | DeclarativeEvalCase): entry is DeclarativeEvalCase {
@@ -495,6 +715,7 @@ function buildEvalConfig(base: Config, model: ModelConfig): Config {
   return {
     ...structuredClone(base),
     model,
+    review: { ...base.review, model },
     database: ':memory:',
     socket: join(scratch, 'control.sock'),
     credentialsFile: join(scratch, 'credentials.json'),
@@ -526,7 +747,7 @@ function buildEvalConfig(base: Config, model: ModelConfig): Config {
   };
 }
 
-function seedEvents(store: Store, config: Config, specs: readonly EvalEventSpec[]) {
+function seedEvents(store: Store, config: Config, specs: readonly EvalEventSpec[], processed = false) {
   const account = config.adapters[0]!;
   const now = Date.now();
   let messageSeq = 1000;
@@ -557,7 +778,7 @@ function seedEvents(store: Store, config: Config, specs: readonly EvalEventSpec[
       ...normalized,
       key: `eval:${crypto.randomUUID()}`,
       at: now - offset * 1000,
-    });
+    }, processed);
   }
 }
 
@@ -572,9 +793,10 @@ export async function evalModel(options: EvalOptions): Promise<EvalReport> {
   const credential = options.credential ?? environmentCredential;
   const timeoutMs = options.timeoutMs ?? 90_000;
   const backend = options.backend ?? createModelBackend(selectedModel, credential);
-  const deferredToolsEnabled = loadsToolsOnDemand(evalConfig, 'main');
+  const deferredToolsEnabled = loadsToolsOnDemand(evalConfig, role);
 
-  const rawCases = (options.cases ?? builtinEvalCases).map(entry => isDeclarativeCase(entry) ? compileDeclarativeCase(entry) : entry);
+  const defaultCases = role === 'review' ? builtinReviewEvalCases : builtinEvalCases;
+  const rawCases = (options.cases ?? defaultCases).map(entry => isDeclarativeCase(entry) ? compileDeclarativeCase(entry) : entry);
   const filter = options.caseIds?.length ? new Set(options.caseIds) : undefined;
   const selectedCases = filter ? rawCases.filter(item => filter.has(item.id)) : rawCases;
   if (!selectedCases.length) {
@@ -586,7 +808,9 @@ export async function evalModel(options: EvalOptions): Promise<EvalReport> {
 
   for (const item of selectedCases) {
     const started = Date.now();
-    const store = new Store(':memory:', true);
+    const caseRole = item.role ?? role;
+    const store = new Store(':memory:', true, evalConfig.timeZone);
+    store.bindPlatformAccount(EVAL_ADAPTER_ID, { platform: 'qq', accountId: EVAL_ACCOUNT_ID });
     const sentActions: EvalActionRecord[] = [];
     const toolCalls: EvalToolCallRecord[] = [];
     const startedArgs = new Map<string, Record<string, unknown>>();
@@ -607,10 +831,12 @@ export async function evalModel(options: EvalOptions): Promise<EvalReport> {
 
     try {
       item.setup?.(store, evalConfig);
+      const beforeMemoryIds = new Set(store.search('', 200, [], true).map(memory => memory.id));
       const plugins = createPlugins(evalConfig, store, undefined, credential, () => mockAdapter);
       let brain!: PiBrain;
-      const tools = createTools(evalConfig, store, () => brain.thought, undefined, plugins);
-      brain = new PiBrain(evalConfig, store, tools, backend, undefined, undefined, credential, 'main');
+      const baseTools = createTools(evalConfig, store, () => brain.thought, undefined, plugins);
+      const tools = caseRole === 'review' ? forReview(baseTools) : baseTools;
+      brain = new PiBrain(evalConfig, store, tools, backend, undefined, undefined, credential, caseRole);
 
       brain.agent.subscribe(event => {
         if (event.type === 'tool_execution_start') {
@@ -625,13 +851,27 @@ export async function evalModel(options: EvalOptions): Promise<EvalReport> {
         }
       });
 
-      seedEvents(store, evalConfig, item.events);
-      const observation = store.claim(20);
-      if (!observation) throw new Error('Eval setup produced no claimable observation.');
-
       const timer = setTimeout(() => brain.abort(), timeoutMs);
       try {
-        await brain.run(observation);
+        if (caseRole === 'review') {
+          seedEvents(store, evalConfig, item.events, true);
+          const now = Date.now();
+          const backlog = store.reviewBacklog(now);
+          const chats = backlog.map(chat => `${chat.conversation}: ${chat.messages} new messages since ${recordTime(chat.since, evalConfig.timeZone)}`).join('; ');
+          const reviewEvent = store.receive({
+            key: `eval:review:${crypto.randomUUID()}`,
+            kind: 'memory_maintenance',
+            at: now,
+            text: buildReviewPrompt(chats, ''),
+            payload: { backlog },
+          }, true)!;
+          await brain.review({ batchId: `eval:review:${reviewEvent.id}`, events: [reviewEvent] });
+        } else {
+          seedEvents(store, evalConfig, item.events, false);
+          const observation = store.claim(20);
+          if (!observation) throw new Error('Eval setup produced no claimable observation.');
+          await brain.run(observation);
+        }
       } finally {
         clearTimeout(timer);
       }
@@ -644,7 +884,10 @@ export async function evalModel(options: EvalOptions): Promise<EvalReport> {
           text: extractMessageText(action.args.message),
           args: action.args,
         }));
-      const memoriesCreated = store.search('', 50);
+      const memoriesCreated = store.search('', 200).filter(memory => !beforeMemoryIds.has(memory.id));
+      const retiredMemoryIds = toolCalls
+        .filter(call => call.name === 'retire_memory' && !call.isError && typeof call.args.id === 'string')
+        .map(call => String(call.args.id));
 
       const outcome = item.evaluate({
         sentActions,
@@ -652,6 +895,7 @@ export async function evalModel(options: EvalOptions): Promise<EvalReport> {
         chatSends,
         toolCalls,
         memoriesCreated,
+        retiredMemoryIds,
         store,
         deferredToolsEnabled,
       });

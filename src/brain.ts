@@ -257,7 +257,7 @@ export class PiBrain implements Brain {
   private chargeCall() {
     this.turns++;
     if (this.config.limits.maxTurnsPerRun !== null && this.turns > this.config.limits.maxTurnsPerRun) throw new Error('The turn limit for this reasoning run has been reached.');
-    return this.store.chargeCall(this.runId, this.config.limits.modelCallsPerDay);
+    return this.store.chargeCall(this.runId, this.config.limits.modelCallsPerDay, this.config.timeZone);
   }
   private startRequest(model: Model<any>, purpose: 'thought' | 'review' | 'compaction', attempt?: number): ModelRequest {
     this.activeRequest = { callId: this.chargeCall(), runId: this.runId, owner: this.owner, purpose, provider: model.provider, model: model.id, api: model.api, startedAt: Date.now(), ...(attempt === undefined ? {} : { attempt }) };

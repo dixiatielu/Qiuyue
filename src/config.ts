@@ -6,6 +6,17 @@ import { atModelPath, independentModelUses, modelReadiness, validateModelConfig,
 import { checkSystemPrompt } from './prompts.js';
 import { builtinAdapterDrivers, isBuiltinAdapterDriver, snowlumaScopedPluginIds, type BuiltinAdapterDriver } from './adapters/metadata.js';
 import { builtinCredentialFields } from './plugins/metadata.js';
+import { DEFAULT_TIME_ZONE, isValidTimeZone } from './record-format.js';
+import { parseConversationRef, parsePersonRef, type ConversationType } from './identity.js';
+
+export type ConversationPolicyMode = 'normal' | 'addressed-only' | 'observe-only';
+export interface ConversationPolicy { mode: ConversationPolicyMode }
+export interface PoliciesConfig {
+  /** Per-conversation or pattern overrides: exact canonical conversation ref, 4-part wildcard ref (e.g. qq:900:group:*), conversation type (group|private|channel|thread), or *. */
+  conversations: Record<string, ConversationPolicy>;
+  /** Canonical person refs of noisy bots/actors whose events are persisted without waking thoughts. */
+  ignoredActors: string[];
+}
 
 export interface AdapterConfig {
   id: string; driver: BuiltinAdapterDriver; accountId: string; url?: string; tokenEnv: string;
@@ -16,6 +27,8 @@ export interface Config {
   adapters: AdapterConfig[];
   credentialsFile: string;
   uiLanguage: 'en' | 'zh';
+  /** IANA timezone used for chat records, life rhythm, and daily call budgets (default Asia/Shanghai). */
+  timeZone: string;
   database: string;
   socket: string;
   persona: string;
@@ -26,14 +39,16 @@ export interface Config {
   /** Optional per-plugin switches; drawing.enabled and web.enabled still govern their capabilities. */
   plugins: Record<string, boolean>;
   extensions: { directory: string; dataDirectory: string; settings: Record<string, Record<string, unknown>>; reloadTimeoutMs: number };
+  /** Operator-configured conversation participation policies and ignored bot actors (ADR-0030). */
+  policies: PoliciesConfig;
   model: ModelConfig;
   /** Omitted fields follow the main model and its context policy; model overrides are complete configurations. */
   review?: { model?: ModelConfig; limits?: { contextTokens?: number; outputReserveTokens?: number } };
   /** freeTime: a quiet stretch, drawn between quietMinMs and quietMaxMs each time, offers a life wake at least gapMs from any other, at most perDay a day (ADR-0015). */
   life: { enabled: boolean; allowFiction: boolean; minWakeMs: number; freeTime: { enabled: boolean; quietMinMs: number; quietMaxMs: number; gapMs: number; perDay: number } };
-  limits: { batchSize: number; debounceMs: number; maxDelayMs: number; ambientDelayMs: number; maxPreemptions: number; tickMs: number; modelCallsPerDay: number | null; actionsPerHour: number | null; runTimeoutMs: number | null; maxTurnsPerRun: number | null; maxImages: number; maxMedia: number; maxMediaBytes: number; maxMediaSeconds: number; contextTokens: number; outputReserveTokens: number; contextSafetyTokens: number };
+  limits: { batchSize: number; debounceMs: number; maxDelayMs: number; groupDebounceMs?: number; groupMaxDelayMs?: number; ambientDelayMs: number; maxPreemptions: number; tickMs: number; modelCallsPerDay: number | null; actionsPerHour: number | null; runTimeoutMs: number | null; maxTurnsPerRun: number | null; maxImages: number; maxMedia: number; maxMediaBytes: number; maxMediaSeconds: number; contextTokens: number; outputReserveTokens: number; contextSafetyTokens: number };
   compaction: { model?: ModelConfig; contextTokens?: number; keepRecentTokens: number; summaryMaxTokens: number; retries: number; idleRatio: number; idleAfterMs: number };
-  memory: { retentionDays: number; recallLimit: number; recentEvents: number; reflectionEveryEvents: number; experienceChars: number; revisitBatch: number };
+  memory: { retentionDays: number; recallLimit: number; recentEvents: number; reflectionEveryEvents: number; reflectionMaxHours: number; experienceChars: number; revisitBatch: number };
   development: { entryChars: number; scopeChars: number; personChars: number; people: number; recordLines: number };
   web: { enabled: boolean; searchUrl: string; searchKeyEnv: string; timeoutMs: number; maxBytes: number };
   /** Recall by meaning, through an OpenAI-compatible /embeddings endpoint. Every threshold depends on the model: threshold for what messages call to mind, searchThreshold for the few words of a deliberate search, which score lower, and stickerThreshold for saved stickers whose descriptions fit what was said. */
@@ -68,6 +83,7 @@ export function loadConfig(path: string): Config {
     adapters: readAdapters(raw.adapters),
     credentialsFile: credentialPaths(path, raw.credentialsFile).file,
     uiLanguage: raw.uiLanguage ?? 'en',
+    timeZone: raw.timeZone ?? DEFAULT_TIME_ZONE,
     database: resolve(base, raw.database ?? 'data/life.sqlite'),
     socket: resolve(base, raw.socket ?? 'data/control.sock'),
     persona,
@@ -79,18 +95,20 @@ export function loadConfig(path: string): Config {
       dataDirectory: resolve(base, raw.extensions?.dataDirectory ?? 'data/plugins'),
       settings: raw.extensions?.settings ?? {}, reloadTimeoutMs: raw.extensions?.reloadTimeoutMs ?? 120_000,
     },
+    policies: readPolicies(raw.policies),
     model: { provider: 'openai', id: '', apiKeyEnv: 'MODEL_API_KEY', ...raw.model },
     ...(review === undefined ? {} : { review: { ...(review.model === undefined ? {} : { model: readModel(review.model, 'review.model') }), ...(review.limits === undefined ? {} : { limits: review.limits }) } }),
     life: { enabled: false, allowFiction: false, minWakeMs: 60_000, ...raw.life, freeTime: { enabled: true, quietMinMs: 600_000, quietMaxMs: 1_200_000, gapMs: 3_600_000, perDay: 8, ...raw.life?.freeTime } },
     limits: { batchSize: 20, debounceMs: 1200, maxDelayMs: 4000, ambientDelayMs: 120_000, maxPreemptions: 2, tickMs: 500, modelCallsPerDay: null, actionsPerHour: null, runTimeoutMs: null, maxTurnsPerRun: null, maxImages: 4, maxMedia: 4, maxMediaBytes: 12_000_000, maxMediaSeconds: 300, contextTokens: 262144, outputReserveTokens: 32768, contextSafetyTokens: 2048, ...raw.limits },
     compaction: { keepRecentTokens: 12000, summaryMaxTokens: 2048, retries: 1, idleRatio: 0.85, idleAfterMs: 30_000, ...raw.compaction, ...(raw.compaction?.model === undefined ? {} : { model: readModel(raw.compaction.model, 'compaction.model') }) },
-    memory: { retentionDays: 90, recallLimit: 8, recentEvents: 30, reflectionEveryEvents: 100, experienceChars: 600, revisitBatch: 4, ...raw.memory },
+    memory: { retentionDays: 90, recallLimit: 8, recentEvents: 30, reflectionEveryEvents: 100, reflectionMaxHours: 24, experienceChars: 600, revisitBatch: 4, ...raw.memory },
     development: { entryChars: 200, scopeChars: 2000, personChars: 600, people: 8, recordLines: 200, ...raw.development },
     web: { enabled: true, searchUrl: 'https://api.deepseek.com/v1/tools/search', searchKeyEnv: 'DEEPSEEK_API_KEY', timeoutMs: 15_000, maxBytes: 2_000_000, ...raw.web },
     embedding: { enabled: false, baseUrl: '', model: '', apiKeyEnv: 'MODEL_API_KEY', threshold: 0.65, searchThreshold: 0.55, limit: 3, stickerThreshold: 0.65, stickerLimit: 3, timeoutMs: 15_000, selfNames: [], ...raw.embedding },
     drawing: { enabled: false, baseUrl: '', model: '', apiKeyEnv: 'MODEL_API_KEY', timeoutMs: 300_000, ...raw.drawing, dir: resolve(base, raw.drawing?.dir ?? 'data/drawings') },
   };
   if (!['en', 'zh'].includes(config.uiLanguage)) throw new Error('uiLanguage must be en or zh.');
+  if (!isValidTimeZone(config.timeZone)) throw new Error(`Invalid timeZone "${String(config.timeZone)}": use an IANA timezone name such as Asia/Shanghai.`);
   if (!config.persona.trim()) throw new Error('The persona content in personaFile must not be empty.');
   if (config.systemPrompt !== undefined) checkSystemPrompt(config.systemPrompt);
   if (raw.plugins !== undefined && (!raw.plugins || typeof raw.plugins !== 'object' || Array.isArray(raw.plugins))) throw new Error('plugins must be an object of plugin IDs and boolean switches.');
@@ -107,16 +125,19 @@ export function loadConfig(path: string): Config {
   for (const field of ['id', 'provider', 'apiKeyEnv'] as const) if (typeof config.model[field] !== 'string' || !config.model[field]) throw new Error(`model.${field} must not be empty.`);
   validateModelConfig(config.model);
   for (const name of [...builtinCredentialFields.map(([section, field]) => (config as Record<string, any>)[section]?.[field]), ...config.adapters.map(account => account.tokenEnv)]) if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error('Credential settings must be environment variable names.');
-  const { modelCallsPerDay, actionsPerHour, runTimeoutMs, maxTurnsPerRun, debounceMs, maxPreemptions, maxMedia, ...runLimits } = config.limits;
+  const { modelCallsPerDay, actionsPerHour, runTimeoutMs, maxTurnsPerRun, debounceMs, groupDebounceMs, groupMaxDelayMs, maxPreemptions, maxMedia, ...runLimits } = config.limits;
   for (const [key, value] of Object.entries({ modelCallsPerDay, actionsPerHour, runTimeoutMs, maxTurnsPerRun })) {
     if (value !== null && (!Number.isSafeInteger(value) || value <= 0)) throw new Error(`${key} must be a positive integer or null (unlimited).`);
   }
   if (!Number.isSafeInteger(debounceMs) || debounceMs < 0) throw new Error('debounceMs must be a non-negative integer; 0 starts thinking without waiting for quiet.');
+  if (groupDebounceMs !== undefined && (!Number.isSafeInteger(groupDebounceMs) || groupDebounceMs < 0)) throw new Error('groupDebounceMs must be a non-negative integer.');
+  if (groupMaxDelayMs !== undefined && (!Number.isSafeInteger(groupMaxDelayMs) || groupMaxDelayMs <= 0)) throw new Error('groupMaxDelayMs must be a positive integer.');
   if (!Number.isSafeInteger(maxPreemptions) || maxPreemptions < 0) throw new Error('maxPreemptions must be a non-negative integer; 0 turns preemption off.');
   if (!Number.isSafeInteger(maxMedia) || maxMedia < 0) throw new Error('maxMedia must be a non-negative integer; 0 leaves every voice message to be played on request.');
   const { enabled: _freeTime, ...freeTime } = config.life.freeTime;
-  const { revisitBatch, ...memory } = config.memory;
+  const { revisitBatch, reflectionMaxHours, ...memory } = config.memory;
   if (!Number.isSafeInteger(revisitBatch) || revisitBatch < 0) throw new Error('revisitBatch must be a non-negative integer; 0 stops going back over old memories.');
+  if (!Number.isSafeInteger(reflectionMaxHours) || reflectionMaxHours < 0) throw new Error('reflectionMaxHours must be a non-negative integer; 0 disables time-based review fallback.');
   for (const values of [runLimits, memory, config.development, { minWakeMs: config.life.minWakeMs }, freeTime, { timeoutMs: config.web.timeoutMs, maxBytes: config.web.maxBytes }]) {
     for (const [key, value] of Object.entries(values)) if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`${key} must be a positive integer.`);
   }
@@ -180,4 +201,87 @@ function readAdapters(value: unknown): AdapterConfig[] {
     if ([...(permissions.allow === '*' ? [] : permissions.allow), ...permissions.deny].some(name => typeof name !== 'string' || !name)) throw new Error('Adapter permission names must be non-empty strings.');
     return config;
   });
+}
+
+const policyModes = new Set<ConversationPolicyMode>(['normal', 'addressed-only', 'observe-only']);
+const policyTypes = new Set<ConversationType>(['private', 'group', 'channel', 'thread']);
+
+function isValidPolicyPattern(pattern: string): boolean {
+  if (pattern === '*' || policyTypes.has(pattern as ConversationType)) return true;
+  if (parseConversationRef(pattern)) return true;
+  const parts = pattern.split(':');
+  if (parts.length !== 4) return false;
+  const [platform, account, type, id] = parts as [string, string, string, string];
+  if (platform !== '*' && !/^[a-z][a-z0-9_-]*$/.test(platform)) return false;
+  if (!account || (account !== '*' && account.length > 256)) return false;
+  if (type !== '*' && !policyTypes.has(type as ConversationType)) return false;
+  if (!id || (id !== '*' && id.length > 256)) return false;
+  return true;
+}
+
+function readPolicies(raw: unknown): PoliciesConfig {
+  if (raw === undefined) return { conversations: {}, ignoredActors: [] };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('policies must be an object.');
+  const obj = raw as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!['conversations', 'ignoredActors'].includes(key)) throw new Error(`Unknown policies.${key}.`);
+  }
+  const conversations: Record<string, ConversationPolicy> = {};
+  if (obj.conversations !== undefined) {
+    if (!obj.conversations || typeof obj.conversations !== 'object' || Array.isArray(obj.conversations)) throw new Error('policies.conversations must be an object.');
+    for (const [pattern, entry] of Object.entries(obj.conversations as Record<string, unknown>)) {
+      if (!isValidPolicyPattern(pattern)) throw new Error(`Invalid policies.conversations key "${pattern}": use a canonical conversation ref, a 4-part wildcard pattern (e.g. qq:900:group:*), a conversation type (group|private|channel|thread), or *.`);
+      let mode: unknown;
+      if (typeof entry === 'string') mode = entry;
+      else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const entryKeys = Object.keys(entry);
+        if (entryKeys.some(k => k !== 'mode')) throw new Error(`Unknown field in policies.conversations["${pattern}"].`);
+        mode = (entry as Record<string, unknown>).mode;
+      } else throw new Error(`policies.conversations["${pattern}"] must be a mode string or { mode }.`);
+      if (typeof mode !== 'string' || !policyModes.has(mode as ConversationPolicyMode)) throw new Error(`policies.conversations["${pattern}"].mode must be normal, addressed-only, or observe-only.`);
+      conversations[pattern] = { mode: mode as ConversationPolicyMode };
+    }
+  }
+  const ignoredActors: string[] = [];
+  if (obj.ignoredActors !== undefined) {
+    if (!Array.isArray(obj.ignoredActors)) throw new Error('policies.ignoredActors must be an array of canonical person references.');
+    const seen = new Set<string>();
+    for (const actor of obj.ignoredActors) {
+      if (typeof actor !== 'string' || !parsePersonRef(actor)) throw new Error(`Invalid policies.ignoredActors entry "${String(actor)}": use a canonical person reference such as qq:user:12345.`);
+      if (!seen.has(actor)) { seen.add(actor); ignoredActors.push(actor); }
+    }
+  }
+  return { conversations, ignoredActors };
+}
+
+/** Resolve the effective operator policy mode for a canonical conversation reference (most specific rule wins). */
+export function conversationPolicyMode(policies: PoliciesConfig | undefined, conversation: string | undefined): ConversationPolicyMode {
+  if (!policies || !conversation) return 'normal';
+  const rules = policies.conversations;
+  if (!rules) return 'normal';
+  if (rules[conversation]) return rules[conversation]!.mode;
+  const parsed = parseConversationRef(conversation);
+  if (!parsed) return rules['*']?.mode ?? 'normal';
+  const refParts = [parsed.platform, encodeURIComponent(parsed.accountId), parsed.type, encodeURIComponent(parsed.id)];
+  let bestScore = -1;
+  let bestMode: ConversationPolicyMode | undefined;
+  for (const [pattern, policy] of Object.entries(rules)) {
+    const parts = pattern.split(':');
+    if (parts.length !== 4) continue;
+    let matches = true;
+    let score = 0;
+    for (let i = 0; i < 4; i++) {
+      if (parts[i] === '*') continue;
+      if (parts[i] !== refParts[i]) { matches = false; break; }
+      score++;
+    }
+    if (matches && score > bestScore) { bestScore = score; bestMode = policy.mode; }
+  }
+  if (bestMode) return bestMode;
+  if (rules[parsed.type]) return rules[parsed.type]!.mode;
+  return rules['*']?.mode ?? 'normal';
+}
+
+export function isIgnoredActor(policies: PoliciesConfig | undefined, actor: string | undefined): boolean {
+  return Boolean(actor && policies?.ignoredActors?.includes(actor));
 }

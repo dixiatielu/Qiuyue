@@ -1,6 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { developmentKinds, type Action, type EnvironmentEvent, type Memory, type MemoryKind } from '../domain.js';
+import { developmentKinds, type Action, type EnvironmentEvent, type Memory, type MemoryKind, type RestWatch } from '../domain.js';
+import { parseConversationRef, parsePersonRef } from '../identity.js';
+
+export const REVIEW_LOOKBACK_MS = 7 * 86_400_000;
+export const REVIEW_BACKLOG_CAP = 500;
+const MAX_WATCH_ITEMS = 10;
+const MAX_WATCH_KEYWORD_CHARS = 60;
 
 export const json = (value: unknown) => JSON.stringify(value);
 export const parse = <T>(value: unknown): T => JSON.parse(String(value)) as T;
@@ -54,6 +60,52 @@ const canonical = (value: unknown): unknown =>
       : value;
 export const actionFingerprint = (kind: string, args: Record<string, unknown>) => digest({ kind, args: canonical(args) });
 
+/** Validate and normalize optional conditional wake watch rules for a rest wake (ADR-0016). */
+export function normalizeRestWatch(watch: RestWatch | undefined): RestWatch | undefined {
+  if (watch === undefined) return undefined;
+  if (!watch || typeof watch !== 'object' || Array.isArray(watch)) throw new Error('watch must be an object with optional people, conversations, or keywords arrays.');
+  for (const key of Object.keys(watch)) {
+    if (!['people', 'conversations', 'keywords'].includes(key)) throw new Error(`Unknown watch field: ${key}.`);
+  }
+  const normalized: RestWatch = {};
+  if (watch.people !== undefined) {
+    if (!Array.isArray(watch.people) || watch.people.length > MAX_WATCH_ITEMS) throw new Error(`watch.people must be an array of at most ${MAX_WATCH_ITEMS} canonical person references.`);
+    const people: string[] = [];
+    for (const raw of watch.people) {
+      if (typeof raw !== 'string' || raw.length > 256 || !parsePersonRef(raw.trim())) throw new Error(`Invalid watch.people entry "${String(raw)}": use a canonical person reference such as qq:user:12345.`);
+      const trimmed = raw.trim();
+      if (!people.includes(trimmed)) people.push(trimmed);
+    }
+    if (people.length) normalized.people = people;
+  }
+  if (watch.conversations !== undefined) {
+    if (!Array.isArray(watch.conversations) || watch.conversations.length > MAX_WATCH_ITEMS) throw new Error(`watch.conversations must be an array of at most ${MAX_WATCH_ITEMS} canonical conversation references.`);
+    const conversations: string[] = [];
+    for (const raw of watch.conversations) {
+      if (typeof raw !== 'string' || raw.length > 512 || !parseConversationRef(raw.trim())) throw new Error(`Invalid watch.conversations entry "${String(raw)}": use a canonical conversation reference such as qq:900:group:100.`);
+      const trimmed = raw.trim();
+      if (!conversations.includes(trimmed)) conversations.push(trimmed);
+    }
+    if (conversations.length) normalized.conversations = conversations;
+  }
+  if (watch.keywords !== undefined) {
+    if (!Array.isArray(watch.keywords) || watch.keywords.length > MAX_WATCH_ITEMS) throw new Error(`watch.keywords must be an array of at most ${MAX_WATCH_ITEMS} non-empty keywords.`);
+    const keywords: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of watch.keywords) {
+      if (typeof raw !== 'string' || !raw.trim() || characters(raw.trim()) > MAX_WATCH_KEYWORD_CHARS) throw new Error(`Each watch.keywords entry must be a non-empty string of at most ${MAX_WATCH_KEYWORD_CHARS} characters.`);
+      const trimmed = raw.trim();
+      const lower = trimmed.toLowerCase();
+      if (!seen.has(lower)) { seen.add(lower); keywords.push(trimmed); }
+    }
+    if (keywords.length) normalized.keywords = keywords;
+  }
+  if (!normalized.people?.length && !normalized.conversations?.length && !normalized.keywords?.length) {
+    throw new Error('watch must specify at least one person, conversation, or keyword.');
+  }
+  return normalized;
+}
+
 /** What a revision reaches; see Store.revisionReach. */
 export interface RevisionReach { withdrawn: { id: string; kind: string; title: string }[]; cites: { id: string; kind: string; title: string }[] }
 /** What bounds the digital life's own writes: one entry of development, the entries of one kind in a scope, or about a person, together, and one experience. */
@@ -61,8 +113,8 @@ export interface DevelopmentLimits { entryChars: number; scopeChars: number; exp
 /** A memory to go back over, with the stretch of each chat its events come from. */
 export interface Revisit { memory: Memory; spans: { conversation: string; from: number; to: number; events: number }[] }
 export interface MemoryInput { kind: MemoryKind; title: string; content: string; importance: number; subjects?: string[]; sources: string[]; supersedes?: string; scope?: string; fictional?: boolean }
-/** Local receive times of claimable events: the earliest waking one, the latest of any kind, and the earliest ambient one. */
-export interface PendingTiming { first?: number; last?: number; ambient?: number }
+/** Local receive times of claimable events: earliest waking, latest of any kind, earliest ambient, and optional earliest urgent (non-unaddressed-group) waking event. */
+export interface PendingTiming { first?: number; last?: number; ambient?: number; urgentFirst?: number }
 export type StoreNotice =
   | { kind: 'environment'; event: EnvironmentEvent }
   | { kind: 'action'; action: Action }
@@ -91,7 +143,7 @@ export function initStoreSchema(db: DatabaseSync, lifeEnabled: boolean) {
     CREATE TABLE IF NOT EXISTS memory_revisits(memory_id TEXT PRIMARY KEY, at INTEGER NOT NULL);
     CREATE TRIGGER IF NOT EXISTS memory_revisits_delete AFTER DELETE ON memories BEGIN DELETE FROM memory_revisits WHERE memory_id=old.id; END;
     CREATE TABLE IF NOT EXISTS tombstones(source_key TEXT PRIMARY KEY);
-    CREATE TABLE IF NOT EXISTS wakes(id TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL, due_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', rest INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS wakes(id TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL, due_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', rest INTEGER NOT NULL DEFAULT 0, watch TEXT);
     CREATE TABLE IF NOT EXISTS pursuits(id TEXT PRIMARY KEY, title TEXT NOT NULL, progress TEXT NOT NULL, fictional INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active', started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS actions(id TEXT PRIMARY KEY, action_key TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL, kind TEXT NOT NULL, args TEXT NOT NULL, source_ids TEXT NOT NULL, status TEXT NOT NULL, result TEXT, created_at INTEGER NOT NULL, conversation TEXT);
     CREATE INDEX IF NOT EXISTS action_fingerprint ON actions(fingerprint,status);
@@ -103,6 +155,9 @@ export function initStoreSchema(db: DatabaseSync, lifeEnabled: boolean) {
     CREATE TABLE IF NOT EXISTS context_records(id TEXT PRIMARY KEY, at INTEGER NOT NULL, message TEXT NOT NULL, source_ids TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS working_context(id INTEGER PRIMARY KEY CHECK(id=1), identity TEXT NOT NULL, generation INTEGER NOT NULL, data TEXT NOT NULL, updated_at INTEGER NOT NULL);
   `);
+  // Additive column for conditional rest wake watch rules on existing v2 databases (ADR-0016).
+  const wakeCols = db.prepare("PRAGMA table_info('wakes')").all() as { name: string }[];
+  if (!wakeCols.some(col => col.name === 'watch')) db.exec('ALTER TABLE wakes ADD COLUMN watch TEXT');
   db.exec('CREATE INDEX IF NOT EXISTS event_conversation ON events(conversation_ref,at); CREATE INDEX IF NOT EXISTS event_actor ON events(actor_ref,at); CREATE INDEX IF NOT EXISTS action_conversation ON actions(conversation,created_at)');
   // sentMessage runs for every quoted message and lifeWakesSince once a minute while idle; without these each scanned its whole table.
   db.exec("CREATE INDEX IF NOT EXISTS action_message ON actions(json_extract(result,'$.message_id')) WHERE status='success'; CREATE INDEX IF NOT EXISTS event_wakes ON events(at) WHERE kind='wake'; CREATE INDEX IF NOT EXISTS trace_time ON trace(at)");

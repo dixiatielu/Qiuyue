@@ -1,0 +1,15 @@
+# Enforce operator conversation policies and ignored actors without breaking unified perception
+
+The operator sometimes runs the digital life in environments where certain groups should only be answered when directly addressed, where an announcement or archival group should be observed silently without sending outgoing messages, or where noisy third-party bots produce steady chatter that should not wake thinking. Encoding those operational boundaries in the persona file blurs operational controls with character identity ([ADR-0003](0003-separate-runtime-control-from-social-requests.md)), while dropping push events before persistence would create blind spots and break [ADR-0011](0011-perceive-all-snowluma-push-events.md).
+
+The operator therefore configures an optional `policies` section in `config.json`, separate from the core persona:
+
+- `policies.conversations`: maps a canonical conversation reference (such as `qq:900:group:100`), a four-part wildcard pattern (`qq:900:group:*`, `qq:*:group:*`), a conversation type (`group`, `private`, `channel`, `thread`), or `*` to a policy mode: `normal` (default), `addressed-only`, or `observe-only`. When multiple rules match, the most specific rule wins (exact conversation ref, then 4-part pattern by literal segment count, then conversation type, then `*`).
+- `policies.ignoredActors`: lists canonical person references (such as `qq:user:2854196310`) for noisy bots or automated accounts whose incoming non-own events should never wake or steer thinking.
+
+## Perception and Action Boundaries
+
+1. **Unified perception stays intact ([ADR-0011](0011-perceive-all-snowluma-push-events.md))**: All incoming push events in `observe-only` and `addressed-only` conversations, and from `ignoredActors`, are still received and persisted in SQLite `events` with their canonical sources. They remain readable in `read_chat_record` and `read_event`.
+2. **Wake suppression without inflating review counters**: Before dispatch, the runtime marks persisted events from `ignoredActors`, all incoming chat events in `observe-only` conversations, and unaddressed messages or notices in `addressed-only` conversations as `processed` without incrementing substantive review counters or waking thoughts. Addressed events in `addressed-only` conversations wake and steer thoughts normally. While the Agent is paused ([ADR-0003](0003-separate-runtime-control-from-social-requests.md)), events remain pending until resumption.
+3. **Outgoing action enforcement ([ADR-0010](0010-expose-native-snowluma-actions.md))**: Any non-read-only social action whose resolved `chatTarget` matches an `observe-only` conversation is refused before action recording or platform dispatch, returning a clear operator-policy error to the thought. Read-only queries and chat-record lookups remain permitted, and the core persona is untouched.
+4. **Unified identity preserved ([ADR-0001](0001-one-agent-across-group-environments.md))**: Policies govern only dispatch eligibility and outgoing social action permission per external setting; they do not partition memory, persona, or continuing state.

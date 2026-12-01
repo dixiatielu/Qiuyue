@@ -1,6 +1,6 @@
 import { Type } from 'typebox';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
-import type { Config } from './config.js';
+import { conversationPolicyMode, type Config } from './config.js';
 import { Store, entryTitle } from './store.js';
 import type { EnvironmentEvent } from './domain.js';
 import { actionSummary } from './runtime-context.js';
@@ -158,7 +158,7 @@ export function createTools(config: Config, store: Store, context: () => Thought
       replay: 'never', executionMode: 'sequential',
       execute: async (_callId, args: any, signal) => {
         ensureCurrent(store, context(), signal);
-        const record = new ChatRecord(store, args.conversation, await plugins.emojiNames(undefined, signal), undefined, action => plugins.actionCaption(action), plugins.recordFormatters());
+        const record = new ChatRecord(store, args.conversation, await plugins.emojiNames(undefined, signal), undefined, action => plugins.actionCaption(action), plugins.recordFormatters(), config.timeZone);
         const limit = args.limit ?? config.development.recordLines;
         if (args.query || args.person) return { content: [{ type: 'text', text: record.matches(limit, { query: args.query, person: args.person }) }], details: {} };
         if (args.from && (!/(Z|[+-]\d{2}:\d{2})$/.test(args.from) || !Number.isFinite(Date.parse(args.from)))) throw new Error('from must be an ISO time with a timezone.');
@@ -183,13 +183,24 @@ export function createTools(config: Config, store: Store, context: () => Thought
       store.setActivity(args.activity, [...context().sources]);
       return jsonResult(store.settings());
     }),
-    tool('schedule_activity', 'Schedule a life activity or an accepted social commitment.', Type.Object({ title: string('Activity and associated people or groups', 1000), kind: Type.Union([Type.Literal('life'), Type.Literal('commitment')]), at: string('ISO time with timezone, for example 2026-10-28T09:00:00+08:00', 100), rest: Type.Optional(Type.Boolean({ description: 'You rest until this activity, as when going to sleep or taking a nap: no free-time wake comes before it, and group chat reaches you only where someone mentions, replies to, or pokes you' })) }), args => {
+    tool('schedule_activity', 'Schedule a life activity or an accepted social commitment.', Type.Object({
+      title: string('Activity and associated people or groups', 1000),
+      kind: Type.Union([Type.Literal('life'), Type.Literal('commitment')]),
+      at: string('ISO time with timezone, for example 2026-10-28T09:00:00+08:00', 100),
+      rest: Type.Optional(Type.Boolean({ description: 'You rest until this activity, as when going to sleep or taking a nap: no free-time wake comes before it, and group chat reaches you only where someone mentions, replies to, or pokes you, or matches watch' })),
+      watch: Type.Optional(Type.Object({
+        people: Type.Optional(Type.Array(string('Canonical person reference (e.g. qq:user:12345)', 256), { maxItems: 10 })),
+        conversations: Type.Optional(Type.Array(string('Canonical conversation reference (e.g. qq:900:group:100)', 512), { maxItems: 10 })),
+        keywords: Type.Optional(Type.Array(string('Case-insensitive keyword or phrase to wake early for', 60), { maxItems: 10 })),
+      }, { description: 'Optional conditional wake rules while rest=true: wake early when an incoming non-own event matches any listed person, conversation, or keyword' })),
+    }), args => {
       const dueAt = Date.parse(args.at);
       if (!/(Z|[+-]\d{2}:\d{2})$/.test(args.at)) throw new Error('The time must include a timezone.');
-      if (context().reviewing && (args.kind !== 'commitment' || args.rest)) throw new Error('A review schedules only commitments it finds still owed; life plans and rest belong to your conversations.');
+      if (context().reviewing && (args.kind !== 'commitment' || args.rest || args.watch !== undefined)) throw new Error('A review schedules only commitments it finds still owed; life plans and rest belong to your conversations.');
       if (args.kind === 'life' && !store.settings().lifeEnabled) throw new Error('Life mode is disabled; life activities cannot be started.');
+      if (args.watch !== undefined && !args.rest) throw new Error('watch may only be set when rest is true.');
       if (dueAt < Date.now() + config.life.minWakeMs) throw new Error('The wake interval is too short; adjust the plan.');
-      return store.schedule(args.title, args.kind, dueAt, [...context().sources], args.rest);
+      return store.schedule(args.title, args.kind, dueAt, [...context().sources], args.rest, args.watch);
     }),
     tool('finish_activity', 'End a commitment or life plan: use status="done" when finished or "cancelled" when cancelled. "completed" is accepted as an alias of "done".', Type.Object({ id: string('Activity ID', 100), status: Type.Union([Type.Literal('done'), Type.Literal('cancelled'), Type.Literal('completed')]) }), args => { store.finishWake(args.id, args.status === 'completed' ? 'done' : args.status); return store.wakes(); }),
     runtime.tool('update_pursuit', "Start something you pursue over days, such as a song you are learning, a series you follow, or a hobby project, or record where one stands now. Without id it starts a pursuit; with id it replaces that pursuit's progress. Setbacks and stalls are progress too. Only call it when starting a pursuit or when its progress actually changes.", Type.Object({ id: Type.Optional(string('ID of the pursuit to update', 100)), title: string('What you are pursuing', 200), progress: string('Where it stands now', 1000), fictional: Type.Boolean({ description: 'It belongs to fictional daily life' }) }), args => {
@@ -209,11 +220,26 @@ export function createTools(config: Config, store: Store, context: () => Thought
   ];
   return view(() => true, 'main');
 
+  /** Block outgoing social actions targeting conversations configured as observe-only (ADR-0030). */
+  function enforcePolicy(item: AgentTool): AgentTool {
+    if (lookupTools.has(item.name) || plugins.reviewAllowed(item.name) || plugins.readOnlyNative(item.name)) return item;
+    return {
+      ...item,
+      execute: async (callId, args, signal, onUpdate) => {
+        const target = plugins.chatTarget(item.name, args);
+        if (target && conversationPolicyMode(config.policies, target) === 'observe-only') {
+          throw new Error(`Blocked by operator conversation policy: ${target} is configured as observe-only, so outgoing social actions there are not permitted.`);
+        }
+        return item.execute(callId, args, signal, onUpdate);
+      },
+    };
+  }
+
   /** One thinking process's hold on the tools: what it may use, and which of the deferred ones it has loaded. */
   function view(visible: (tool: AgentTool) => boolean, owner: ModelOwner): ToolSet {
     const enabled = loadsToolsOnDemand(config, owner);
     const loaded = new Set<string>();
-    const all = () => withPlugins(builtins, [finder]).filter(visible);
+    const all = () => withPlugins(builtins, [finder]).filter(visible).map(enforcePolicy);
     /** The instructions name each activity's tools, and a model calls a tool it has been told of by name without asking for it first, so those are never deferred. */
     const deferrable = (tools: AgentTool[]) => {
       if (!enabled) return new Set<string>();

@@ -3,7 +3,9 @@ import { mkdirSync, existsSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { validateSource, type ConversationType, type PlatformIdentity } from './identity.js';
-import { isHeartbeat, type Action, type EnvironmentEvent, type LifeSettings, type Memory, type MemoryKind, type Pursuit, type Wake } from './domain.js';
+import { isHeartbeat, type Action, type EnvironmentEvent, type LifeSettings, type Memory, type MemoryKind, type Pursuit, type RestWatch, type Wake } from './domain.js';
+import { conversationPolicyMode, isIgnoredActor, type PoliciesConfig } from './config.js';
+import { DEFAULT_TIME_ZONE } from './record-format.js';
 import { contextRecordId, persistableMessage, type ContextCheckpoint } from './context.js';
 import {
   actionFingerprint,
@@ -14,8 +16,11 @@ import {
   initStoreSchema,
   json,
   makeId,
+  normalizeRestWatch,
   parse,
   restHoldsSql,
+  REVIEW_BACKLOG_CAP,
+  REVIEW_LOOKBACK_MS,
   transportEventSql,
   type DevelopmentLimits,
   type MemoryInput,
@@ -48,7 +53,7 @@ export class Store {
   private readonly memories: MemoryStore;
   private readonly conversations: ConversationStore;
 
-  constructor(path: string, lifeEnabled = false) {
+  constructor(path: string, lifeEnabled = false, private timeZone = DEFAULT_TIME_ZONE) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     if (path !== ':memory:' && existsSync(`${path}.identities.lock`)) throw new Error('Identity migration is in progress.');
     this.db = new DatabaseSync(path);
@@ -201,9 +206,69 @@ export class Store {
   event(eventId: string): EnvironmentEvent | undefined { return readEvent(this.db, eventId); }
   /** A review's prompt is perceived by the review alone, which has it as its observation (ADR-0012). */
   recent(limit: number): EnvironmentEvent[] { return this.db.prepare(`SELECT * FROM events WHERE status='processed' AND NOT ${transportEventSql} AND kind!='memory_maintenance' ORDER BY at DESC LIMIT ?`).all(limit).reverse().map(readEventRow); }
-  claim(limit: number, allowLife = true, resting = false): { batchId: string; events: EnvironmentEvent[] } | undefined {
+  private watchMatchedIds(now = Date.now()): Set<string> {
+    const watchRows = this.db.prepare("SELECT watch FROM wakes WHERE rest=1 AND status='pending' AND due_at>? AND watch IS NOT NULL").all(now);
+    if (!watchRows.length) return new Set();
+    const people = new Set<string>();
+    const conversations = new Set<string>();
+    const keywords: string[] = [];
+    for (const row of watchRows) {
+      let watch: RestWatch;
+      try { watch = parse<RestWatch>(row.watch); } catch { continue; }
+      for (const person of watch.people ?? []) people.add(person);
+      for (const chat of watch.conversations ?? []) conversations.add(chat);
+      for (const keyword of watch.keywords ?? []) {
+        const lower = keyword.toLowerCase();
+        if (lower && !keywords.includes(lower)) keywords.push(lower);
+      }
+    }
+    if (!people.size && !conversations.size && !keywords.length) return new Set();
+    const candidates = this.db.prepare(`SELECT id, text, actor_ref, conversation_ref, ambient_flag, coalesce(json_extract(source,'$.own'),0) AS own FROM events WHERE status='pending' AND ${restHoldsSql}`).all();
+    const matched = new Set<string>();
+    for (const row of candidates) {
+      if (Number(row.own) === 1 || Number(row.ambient_flag) === 1) continue;
+      const actor = row.actor_ref ? String(row.actor_ref) : '';
+      const chat = row.conversation_ref ? String(row.conversation_ref) : '';
+      const text = String(row.text ?? '').toLowerCase();
+      if ((actor && people.has(actor)) || (chat && conversations.has(chat)) || (keywords.length && keywords.some(kw => text.includes(kw)))) {
+        matched.add(String(row.id));
+      }
+    }
+    return matched;
+  }
+  /** Persist-only suppression for operator policies (ignoredActors, observe-only, and unaddressed addressed-only chats; ADR-0011/0030). */
+  applyPolicies(policies?: PoliciesConfig): number {
+    if (!policies) return 0;
+    const hasConversations = Object.keys(policies.conversations ?? {}).length > 0;
+    const hasIgnored = (policies.ignoredActors?.length ?? 0) > 0;
+    if (!hasConversations && !hasIgnored) return 0;
+    const rows = this.db.prepare("SELECT id, kind, addressed, conversation_ref, actor_ref, coalesce(json_extract(source,'$.own'),0) AS own FROM events WHERE status='pending' AND source IS NOT NULL").all();
+    const suppressed: string[] = [];
+    for (const row of rows) {
+      const own = Number(row.own) === 1;
+      const actor = row.actor_ref ? String(row.actor_ref) : undefined;
+      const chat = row.conversation_ref ? String(row.conversation_ref) : undefined;
+      const kind = String(row.kind);
+      const addressed = Number(row.addressed) === 1;
+      if (!own && isIgnoredActor(policies, actor)) { suppressed.push(String(row.id)); continue; }
+      if (!chat) continue;
+      const mode = conversationPolicyMode(policies, chat);
+      if (mode === 'observe-only' && (kind === 'message' || kind.startsWith('notice:') || kind.startsWith('request:'))) {
+        suppressed.push(String(row.id));
+      } else if (mode === 'addressed-only' && (kind === 'message' || kind.startsWith('notice:')) && !addressed) {
+        suppressed.push(String(row.id));
+      }
+    }
+    if (suppressed.length) this.setAside(suppressed);
+    return suppressed.length;
+  }
+  claim(limit: number, allowLife = true, resting = false, now = Date.now()): { batchId: string; events: EnvironmentEvent[] } | undefined {
     return this.transaction(() => {
-      const claimed = this.db.prepare(`SELECT * FROM events WHERE ${claimableSql} AND kind!='rest_backlog' ORDER BY at,rowid LIMIT ?`).all(allowLife ? 1 : 0, resting ? 1 : 0, limit);
+      const matched = resting ? [...this.watchMatchedIds(now)] : [];
+      const where = matched.length
+        ? `status='pending' AND (?=1 OR coalesce(json_extract(payload,'$.wakeKind'),'')!='life') AND (?=0 OR NOT (${restHoldsSql}) OR id IN (${matched.map(() => '?').join(',')}))`
+        : claimableSql;
+      const claimed = this.db.prepare(`SELECT * FROM events WHERE ${where} AND kind!='rest_backlog' ORDER BY at,rowid LIMIT ?`).all(allowLife ? 1 : 0, resting ? 1 : 0, ...matched, limit);
       const backlogs = this.db.prepare("SELECT * FROM events WHERE status='pending' AND kind='rest_backlog' ORDER BY at,rowid").all();
       if (!claimed.length && !backlogs.length) return;
       const life = (row: Record<string, any>) => row.kind === 'wake' && parse<Record<string, unknown>>(row.payload).wakeKind === 'life';
@@ -220,8 +285,11 @@ export class Store {
   private batch(batchId: string): string[] { return this.db.prepare("SELECT id FROM events WHERE status='processing' AND batch_id=?").all(batchId).map(row => String(row.id)); }
   private markObserved(batchId: string) {
     const ids = this.batch(batchId);
+    const substantive = Number(this.db.prepare(`SELECT count(*) AS n FROM events WHERE status='processing' AND batch_id=? AND ambient_flag=0 AND NOT ${transportEventSql}`).get(batchId)!.n);
     const count = Number(this.db.prepare("UPDATE events SET status='processed',batch_id=NULL WHERE status='processing' AND batch_id=?").run(batchId).changes);
+    const previousSubstantive = this.substantiveProcessedCount();
     this.setSetting('processedTotal', this.processedCount() + count);
+    this.setSetting('substantiveProcessedTotal', previousSubstantive + substantive);
     this.notifyEvents(ids);
   }
   private notifyEvents(ids: string[]) { for (const id of ids) { const event = this.event(id); if (event) this.notify({ kind: 'environment', event }); } }
@@ -239,13 +307,23 @@ export class Store {
       this.notify({ kind: 'state' });
     });
   }
-  pendingTiming(allowLife = true, resting = false): PendingTiming {
-    const row = this.db.prepare(`SELECT min(CASE WHEN ambient_flag THEN NULL ELSE coalesce(received_at,0) END) AS first, max(coalesce(received_at,0)) AS last, min(CASE WHEN ambient_flag THEN coalesce(received_at,0) END) AS ambient FROM events WHERE ${claimableSql}`).get(allowLife ? 1 : 0, resting ? 1 : 0)!;
+  pendingTiming(allowLife = true, resting = false, now = Date.now()): PendingTiming {
+    const matched = resting ? [...this.watchMatchedIds(now)] : [];
+    const where = matched.length
+      ? `status='pending' AND (?=1 OR coalesce(json_extract(payload,'$.wakeKind'),'')!='life') AND (?=0 OR NOT (${restHoldsSql}) OR id IN (${matched.map(() => '?').join(',')}))`
+      : claimableSql;
+    const unaddressedGroup = "(kind='message' OR kind LIKE 'notice:%') AND coalesce(json_extract(source,'$.conversationType'),'') IN ('group','channel','thread') AND addressed=0";
+    const urgentExpr = matched.length
+      ? `CASE WHEN ambient_flag THEN NULL WHEN NOT (${unaddressedGroup}) OR id IN (${matched.map(() => '?').join(',')}) THEN coalesce(received_at,0) END`
+      : `CASE WHEN ambient_flag THEN NULL WHEN NOT (${unaddressedGroup}) THEN coalesce(received_at,0) END`;
+    const row = this.db.prepare(`SELECT min(CASE WHEN ambient_flag THEN NULL ELSE coalesce(received_at,0) END) AS first, max(coalesce(received_at,0)) AS last, min(CASE WHEN ambient_flag THEN coalesce(received_at,0) END) AS ambient, min(${urgentExpr}) AS urgentFirst FROM events WHERE ${where}`).get(...matched, allowLife ? 1 : 0, resting ? 1 : 0, ...matched)!;
     const time = (value: unknown) => value == null ? undefined : Number(value);
-    return { first: time(row.first), last: time(row.last), ambient: time(row.ambient) };
+    const urgentFirst = time(row.urgentFirst);
+    return { first: time(row.first), last: time(row.last), ambient: time(row.ambient), ...(urgentFirst === undefined ? {} : { urgentFirst }) };
   }
   pending() { return Number(this.db.prepare("SELECT count(*) AS n FROM events WHERE status='pending'").get()!.n); }
   processedCount() { return this.setting<number>('processedTotal'); }
+  substantiveProcessedCount() { return this.setting<number>('substantiveProcessedTotal', this.processedCount()); }
 
   retain(days: number, now = Date.now()): number {
     const before = now - days * 86_400_000;
@@ -263,17 +341,19 @@ export class Store {
     return Number(this.db.prepare("DELETE FROM events WHERE status='processed' AND at<? AND NOT EXISTS (SELECT 1 FROM sources WHERE source_id=events.id) AND id NOT IN (SELECT value FROM json_each(?))").run(before, json([...guarded])).changes);
   }
 
-  schedule(title: string, kind: Wake['kind'], dueAt: number, sources: string[] = [], rest = false): Wake {
+  schedule(title: string, kind: Wake['kind'], dueAt: number, sources: string[] = [], rest = false, watch?: RestWatch): Wake {
     if (!Number.isFinite(dueAt)) throw new Error('Invalid wake time.');
+    if (watch !== undefined && !rest) throw new Error('watch may only be set when rest is true.');
+    const normalizedWatch = normalizeRestWatch(watch);
     if (this.wakes().length >= 100) throw new Error('The 100 unfinished activity limit has been reached; organize existing commitments and plans first.');
     const wakeId = makeId('w');
     this.transaction(() => {
-      this.db.prepare('INSERT INTO wakes(id,title,kind,due_at,rest) VALUES (?,?,?,?,?)').run(wakeId, title, kind, dueAt, rest ? 1 : 0);
+      this.db.prepare('INSERT INTO wakes(id,title,kind,due_at,rest,watch) VALUES (?,?,?,?,?,?)').run(wakeId, title, kind, dueAt, rest ? 1 : 0, normalizedWatch ? json(normalizedWatch) : null);
       for (const source of sources) this.db.prepare('INSERT OR IGNORE INTO sources VALUES (?,?)').run(wakeId, source);
     });
-    return { id: wakeId, title, kind, dueAt, status: 'pending', ...(rest ? { rest } : {}) };
+    return { id: wakeId, title, kind, dueAt, status: 'pending', ...(rest ? { rest } : {}), ...(normalizedWatch ? { watch: normalizedWatch } : {}) };
   }
-  wakes(): Wake[] { return this.db.prepare("SELECT * FROM wakes WHERE status IN ('pending','queued') ORDER BY due_at").all().map(row => ({ id: String(row.id), title: String(row.title), kind: row.kind as Wake['kind'], dueAt: Number(row.due_at), status: row.status as Wake['status'], ...(row.rest ? { rest: true } : {}) })); }
+  wakes(): Wake[] { return this.db.prepare("SELECT * FROM wakes WHERE status IN ('pending','queued') ORDER BY due_at").all().map(row => ({ id: String(row.id), title: String(row.title), kind: row.kind as Wake['kind'], dueAt: Number(row.due_at), status: row.status as Wake['status'], ...(row.rest ? { rest: true } : {}), ...(row.watch ? { watch: parse<RestWatch>(row.watch) } : {}) })); }
   finishWake(wakeId: string, status: 'done' | 'cancelled') { if (!this.db.prepare('UPDATE wakes SET status=? WHERE id=?').run(status, wakeId).changes) throw new Error('Activity does not exist.'); }
   pastLifePlans(limit: number): Wake[] { return this.db.prepare("SELECT * FROM wakes WHERE kind='life' AND status IN ('done','cancelled') ORDER BY due_at DESC LIMIT ?").all(limit).map(row => ({ id: String(row.id), title: String(row.title), kind: 'life', dueAt: Number(row.due_at), status: row.status as Wake['status'] })); }
   private pursuitRow(row: Record<string, any>): Pursuit { return { id: row.id, title: row.title, progress: row.progress, fictional: Boolean(row.fictional), status: row.status, startedAt: row.started_at, updatedAt: row.updated_at }; }
@@ -313,7 +393,11 @@ export class Store {
     });
   }
   resting(now = Date.now()): boolean { return this.settings().lifeEnabled && this.db.prepare("SELECT 1 FROM wakes WHERE rest=1 AND status='pending' AND due_at>? LIMIT 1").get(now) !== undefined; }
-  restHeld(): EnvironmentEvent[] { return this.db.prepare(`SELECT * FROM events WHERE status='pending' AND ${restHoldsSql} ORDER BY at,rowid`).all().map(readEventRow); }
+  restHeld(now = Date.now()): EnvironmentEvent[] {
+    const matched = this.watchMatchedIds(now);
+    const held = this.db.prepare(`SELECT * FROM events WHERE status='pending' AND ${restHoldsSql} ORDER BY at,rowid`).all().map(readEventRow);
+    return matched.size ? held.filter(event => !matched.has(event.id)) : held;
+  }
   setAside(eventIds: string[]) {
     const write = () => {
       for (const eventId of eventIds) this.db.prepare("UPDATE events SET status='processed',batch_id=NULL WHERE id=? AND status='pending'").run(eventId);
@@ -328,7 +412,7 @@ export class Store {
   lifeWakesSince(since: number): { at: number; freeTime: boolean }[] {
     return this.db.prepare("SELECT at, json_extract(payload,'$.freeTime') AS free FROM events WHERE kind='wake' AND json_extract(payload,'$.wakeKind')='life' AND at>=? ORDER BY at").all(since).map(row => ({ at: Number(row.at), freeTime: Boolean(row.free) }));
   }
-  reviewMark(conversation: string, now = Date.now()): number { return Math.max(this.setting<Record<string, number>>('reviewMarks')[conversation] ?? 0, now - 86_400_000); }
+  reviewMark(conversation: string, now = Date.now()): number { return Math.max(this.setting<Record<string, number>>('reviewMarks')[conversation] ?? 0, now - REVIEW_LOOKBACK_MS); }
   markReviewed(conversation: string, through: number) {
     const marks = this.setting<Record<string, number>>('reviewMarks');
     if (through > (marks[conversation] ?? 0)) this.setSetting('reviewMarks', { ...marks, [conversation]: through });
@@ -364,7 +448,7 @@ export class Store {
 
   // Conversation, action ledger, and budget delegates
   latestGroupMessage(conversation: string) { return this.conversations.latestGroupMessage(conversation); }
-  reviewBacklog(now = Date.now()) { return this.conversations.reviewBacklog(now); }
+  reviewBacklog(now = Date.now(), ignoredActors?: readonly string[]) { return this.conversations.reviewBacklog(now, REVIEW_LOOKBACK_MS, REVIEW_BACKLOG_CAP, ignoredActors); }
   impressionsIn(chats: { conversation: string; since: number; until?: number }[], limit: number) { return this.conversations.impressionsIn(chats, limit); }
   conversationRecord(conversation: string, from: number, limit: number, until = Number.MAX_SAFE_INTEGER) { return this.conversations.conversationRecord(conversation, from, limit, until); }
   conversationMatches(conversation: string, limit: number, match: { query?: string; person?: string }) { return this.conversations.conversationMatches(conversation, limit, match); }
@@ -386,8 +470,8 @@ export class Store {
   beginAction(key: string, kind: string, args: Record<string, unknown>, sources: string[], triggers: string[] = [], hourlyLimit?: number | null, conversation?: string) { return this.conversations.beginAction(key, kind, args, sources, triggers, hourlyLimit, conversation); }
   finishAction(actionId: string, status: Action['status'], result: unknown, conversation?: string) { return this.conversations.finishAction(actionId, status, result, conversation); }
   hourlyActions(now = Date.now()) { return this.conversations.hourlyActions(now); }
-  dailyCalls(now = Date.now()) { return this.conversations.dailyCalls(now); }
-  chargeCall(runId: string, limit: number | null) { return this.conversations.chargeCall(runId, limit); }
+  dailyCalls(now = Date.now(), timeZone = this.timeZone) { return this.conversations.dailyCalls(now, timeZone); }
+  chargeCall(runId: string, limit: number | null, timeZone = this.timeZone) { return this.conversations.chargeCall(runId, limit, timeZone); }
 
-  status() { return { ...this.settings(), pendingEvents: this.pending(), modelCallsToday: this.dailyCalls(), actionsThisHour: this.hourlyActions(), memories: this.db.prepare('SELECT count(*) AS n FROM memories').get()!.n, wakes: this.wakes(), pursuits: this.pursuits(), actions: this.actions() }; }
+  status(timeZone = this.timeZone) { return { ...this.settings(), pendingEvents: this.pending(), modelCallsToday: this.dailyCalls(Date.now(), timeZone), actionsThisHour: this.hourlyActions(), memories: this.db.prepare('SELECT count(*) AS n FROM memories').get()!.n, wakes: this.wakes(), pursuits: this.pursuits(), actions: this.actions() }; }
 }

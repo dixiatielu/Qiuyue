@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadConfig } from '../src/config.js';
+import { conversationPolicyMode, isIgnoredActor, loadConfig } from '../src/config.js';
 
 test('plugin overrides are optional and validate names and independent boolean switches', () => {
   const dir = mkdtempSync(join(tmpdir(), 'qiuyue-plugin-config-'));
@@ -149,5 +149,64 @@ test('free time defaults on within life, merges partial settings, and rejects a 
     assert.throws(() => load({ ...base, life: { ...life, freeTime: { quietMinMs: 1_300_000 } } }), /quietMinMs cannot exceed quietMaxMs/);
     assert.throws(() => load({ ...base, life: { ...life, freeTime: { gapMs: 0 } } }), /gapMs must be a positive integer/);
     assert.throws(() => load({ ...base, life: { ...life, freeTime: { enabled: 'yes' } } }), /Switches must be boolean/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('timeZone, tiered group debounce, reflectionMaxHours, and conversation policies validate cleanly with backwards-compatible defaults', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-new-config-'));
+  try {
+    const base = JSON.parse(readFileSync(new URL('../config.example.json', import.meta.url), 'utf8'));
+    writeFileSync(join(dir, base.personaFile), 'Qiuyue');
+    const path = join(dir, 'config.json');
+    const load = (override: Record<string, unknown>) => { writeFileSync(path, JSON.stringify({ ...base, ...override })); return loadConfig(path); };
+
+    // Defaults preserve existing behavior when omitted.
+    const defaults = load({});
+    assert.equal(defaults.timeZone, 'Asia/Shanghai');
+    assert.equal(defaults.limits.groupDebounceMs, undefined);
+    assert.equal(defaults.limits.groupMaxDelayMs, undefined);
+    assert.equal(defaults.memory.reflectionMaxHours, 24);
+    assert.deepEqual(defaults.policies, { conversations: {}, ignoredActors: [] });
+
+    // Valid overrides.
+    const custom = load({
+      timeZone: 'America/New_York',
+      limits: { ...base.limits, groupDebounceMs: 8000, groupMaxDelayMs: 20000 },
+      memory: { ...base.memory, reflectionMaxHours: 12 },
+      policies: {
+        conversations: {
+          '*': 'normal',
+          group: 'addressed-only',
+          'qq:900:group:*': { mode: 'observe-only' },
+          'qq:900:group:100': 'normal',
+        },
+        ignoredActors: ['qq:user:2854196310', 'qq:user:2854196310', 'telegram:user:77'],
+      },
+    });
+    assert.equal(custom.timeZone, 'America/New_York');
+    assert.equal(custom.limits.groupDebounceMs, 8000);
+    assert.equal(custom.limits.groupMaxDelayMs, 20000);
+    assert.equal(custom.memory.reflectionMaxHours, 12);
+    assert.deepEqual(custom.policies.ignoredActors, ['qq:user:2854196310', 'telegram:user:77']);
+    assert.equal(isIgnoredActor(custom.policies, 'qq:user:2854196310'), true);
+    assert.equal(isIgnoredActor(custom.policies, 'qq:user:7'), false);
+    // Specificity: exact ref > 4-part wildcard > type > *.
+    assert.equal(conversationPolicyMode(custom.policies, 'qq:900:group:100'), 'normal');
+    assert.equal(conversationPolicyMode(custom.policies, 'qq:900:group:200'), 'observe-only');
+    assert.equal(conversationPolicyMode(custom.policies, 'telegram:1:group:-100'), 'addressed-only');
+    assert.equal(conversationPolicyMode(custom.policies, 'qq:900:private:7'), 'normal');
+
+    // Validation errors.
+    for (const tz of ['', ' Mars/Olympus', 'Mars/Olympus', 123]) assert.throws(() => load({ timeZone: tz }), /Invalid timeZone/);
+    assert.throws(() => load({ limits: { ...base.limits, groupDebounceMs: -1 } }), /groupDebounceMs/);
+    assert.throws(() => load({ limits: { ...base.limits, groupMaxDelayMs: 0 } }), /groupMaxDelayMs/);
+    assert.equal(load({ memory: { ...base.memory, reflectionMaxHours: 0 } }).memory.reflectionMaxHours, 0);
+    assert.throws(() => load({ memory: { ...base.memory, reflectionMaxHours: -2 } }), /reflectionMaxHours/);
+    assert.throws(() => load({ policies: [] }), /policies must be an object/);
+    assert.throws(() => load({ policies: { extra: true } }), /Unknown policies\.extra/);
+    assert.throws(() => load({ policies: { conversations: { 'bad:pattern': 'observe-only' } } }), /Invalid policies\.conversations key/);
+    assert.throws(() => load({ policies: { conversations: { group: 'silent' } } }), /mode must be normal, addressed-only, or observe-only/);
+    assert.throws(() => load({ policies: { conversations: { group: { mode: 'normal', extra: 1 } } } }), /Unknown field/);
+    assert.throws(() => load({ policies: { ignoredActors: ['12345'] } }), /Invalid policies\.ignoredActors/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

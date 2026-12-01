@@ -3,13 +3,19 @@ import { eventChat, type Action, type EnvironmentEvent } from './domain.js';
 import { eventRef, type Store } from './store.js';
 import { textTokens } from './context.js';
 import {
+  DEFAULT_TIME_ZONE,
   RECORD_LINE_LIMIT,
   clipRecordText,
+  dayStartMs,
   emojiLabel,
+  isValidTimeZone,
   recordClock,
   recordDay,
   recordDetails,
+  recordOffset,
+  recordParts,
   recordTime,
+  withRecordTimeZone,
   type ChatRecordContext,
   type ChatRecordFormatter,
   type ChatRecordPage,
@@ -18,9 +24,15 @@ import {
 import { builtinRecordFormatters } from './adapters/record.js';
 
 export {
+  DEFAULT_TIME_ZONE,
   clipRecordText,
+  dayStartMs,
   emojiLabel,
+  isValidTimeZone,
+  recordOffset,
+  recordParts,
   recordTime,
+  withRecordTimeZone,
   type ChatRecordContext,
   type ChatRecordFormatter,
   type ChatRecordPage,
@@ -45,9 +57,12 @@ class GenericChatRecordSession implements ChatRecordSession {
   legend(page: ChatRecordPage): string {
     if (!page.lines.length) return '';
     const people = [...this.people].map(([ref, name]) => `${name}=${ref}`).join(', ');
-    return `Conversation: ${this.ctx.conversation}. People: ${people || 'none'}; "me" is you. Times are +08:00. #xxxxxxxx refs can be cited as sources and opened with read_event or view_event_image.`;
+    const tz = this.ctx.timeZone ?? DEFAULT_TIME_ZONE;
+    const offset = recordOffset(page.last ?? Date.now(), tz);
+    return `Conversation: ${this.ctx.conversation}. People: ${people || 'none'}; "me" is you. Times are ${offset}. #xxxxxxxx refs can be cited as sources and opened with read_event or view_event_image.`;
   }
   render(events: EnvironmentEvent[], actions: Action[], today = ''): ChatRecordPage {
+    const tz = this.ctx.timeZone ?? DEFAULT_TIME_ZONE;
     for (const event of events) {
       if (event.source?.actor && !event.source.own) {
         const label = event.source.actorName || event.source.actor;
@@ -71,7 +86,7 @@ class GenericChatRecordSession implements ChatRecordSession {
       }),
     ].sort((a, b) => a.at - b.at);
     return {
-      lines: items.map(item => `${recordDay(item.at) === today ? '' : `${recordDay(item.at)} `}${recordClock(item.at)} ${item.text}`),
+      lines: items.map(item => `${recordDay(item.at, tz) === today ? '' : `${recordDay(item.at, tz)} `}${recordClock(item.at, tz)} ${item.text}`),
       last: items.at(-1)?.at,
     };
   }
@@ -80,6 +95,7 @@ class GenericChatRecordSession implements ChatRecordSession {
 /** Render one conversation faithfully and in order; what to learn from it is left to the reader. */
 export class ChatRecord {
   private readonly session: ChatRecordSession;
+  private readonly timeZone: string;
   /** faces names platform system faces by ID, so reactions read as what they show. */
   constructor(
     private store: Store,
@@ -88,46 +104,56 @@ export class ChatRecord {
     observed?: Observed,
     actionCaption?: (action: Action) => string | undefined,
     extraFormatters: readonly ChatRecordFormatter[] = [],
+    timeZone = DEFAULT_TIME_ZONE,
   ) {
+    this.timeZone = timeZone;
     const identity = requireConversationRef(conversation);
-    const context: ChatRecordContext = { store, conversation, identity, faces, observed, actionCaption };
+    const context: ChatRecordContext = { store, conversation, identity, faces, observed, actionCaption, timeZone };
     const formatters = extraFormatters.length ? [...extraFormatters, ...builtinRecordFormatters] : builtinRecordFormatters;
     const formatter = formatters.find(item => item.platform === identity.platform && (item.matches?.(identity) ?? true));
     this.session = formatter ? formatter.create(context) : new GenericChatRecordSession(context);
   }
 
+  private legendFor(page: ChatRecordPage, referenceAt: number): string {
+    const raw = withRecordTimeZone(this.timeZone, () => this.session.legend(page));
+    if (!raw || this.timeZone === DEFAULT_TIME_ZONE) return raw;
+    const offset = recordOffset(page.last ?? referenceAt, this.timeZone);
+    return raw.replace('Times are +08:00.', `Times are ${offset} (${this.timeZone}).`);
+  }
+
   /** Events an observation brings from this conversation, under a heading naming it; a date is given only when it is not today. */
   observe(events: EnvironmentEvent[]): string {
     const heading = this.session.heading();
-    return [heading, ...this.session.render(events, [], recordDay(Date.now())).lines].join('\n');
+    const lines = withRecordTimeZone(this.timeZone, () => this.session.render(events, [], recordDay(Date.now(), this.timeZone)).lines);
+    return [heading, ...lines].join('\n');
   }
 
   /** Read forward from a time; reports the time of the first item not included. */
   page(from: number, limit: number): { text: string; next?: number; through?: number } {
     const { events, actions, complete } = this.store.conversationRecord(this.conversation, from, limit);
-    const page = this.session.render(events, actions);
+    const page = withRecordTimeZone(this.timeZone, () => this.session.render(events, actions));
     const next = page.last === undefined ? undefined : page.last + 1;
-    const header = page.lines.length ? `${this.session.title()}, from ${recordTime(from)}:` : `${this.session.title()}: nothing from ${recordTime(from)} on.`;
-    const footer = complete ? 'This is the end of the record so far.' : `More follows: read_chat_record with from="${recordTime(next!)}".`;
-    return { text: [header, this.session.legend(page), ...page.lines, footer].filter(Boolean).join('\n'), next: complete ? undefined : next, through: next };
+    const header = page.lines.length ? `${this.session.title()}, from ${recordTime(from, this.timeZone)}:` : `${this.session.title()}: nothing from ${recordTime(from, this.timeZone)} on.`;
+    const footer = complete ? 'This is the end of the record so far.' : `More follows: read_chat_record with from="${recordTime(next!, this.timeZone)}".`;
+    return { text: [header, this.legendFor(page, from), ...page.lines, footer].filter(Boolean).join('\n'), next: complete ? undefined : next, through: next };
   }
 
   /** Everything from one time through another, as it happened. Beyond budget tokens, the earliest lines are left out and counted. */
   span(from: number, until: number, budget: number): { text: string; omitted: number } {
     const { events, actions } = this.store.conversationRecord(this.conversation, from, Number.MAX_SAFE_INTEGER, until);
-    const { lines } = this.session.render(events, actions);
+    const { lines } = withRecordTimeZone(this.timeZone, () => this.session.render(events, actions));
     let omitted = 0; let tokens = lines.reduce((sum, line) => sum + textTokens(line) + 1, 0);
     while (omitted < lines.length && tokens > budget) tokens -= textTokens(lines[omitted++]!) + 1;
     const kept = lines.slice(omitted);
-    return { text: [`${this.session.title()}, from ${recordTime(from)} through ${recordTime(until)}:`, this.session.legend({ lines: kept }), ...(kept.length ? kept : ['(nothing)'])].filter(Boolean).join('\n'), omitted };
+    return { text: [`${this.session.title()}, from ${recordTime(from, this.timeZone)} through ${recordTime(until, this.timeZone)}:`, this.legendFor({ lines: kept }, until), ...(kept.length ? kept : ['(nothing)'])].filter(Boolean).join('\n'), omitted };
   }
 
   /** The latest items containing a phrase or written by one person, in order. */
   matches(limit: number, match: { query?: string; person?: string }): string {
     const { events, actions } = this.store.conversationMatches(this.conversation, limit, match);
-    const page = this.session.render(events, actions);
+    const page = withRecordTimeZone(this.timeZone, () => this.session.render(events, actions));
     const what = [match.query && `containing "${match.query}"`, match.person && `from ${match.person}`].filter(Boolean).join(' and ');
-    return [`${this.session.title()}: latest items ${what}.`, this.session.legend(page), ...(page.lines.length ? page.lines : ['(none)'])].filter(Boolean).join('\n');
+    return [`${this.session.title()}: latest items ${what}.`, this.legendFor(page, Date.now()), ...(page.lines.length ? page.lines : ['(none)'])].filter(Boolean).join('\n');
   }
 }
 
@@ -144,17 +170,18 @@ export function observationText(
   faces: Record<string, string>,
   limit: number,
   extraFormatters: readonly ChatRecordFormatter[] = [],
+  timeZone = DEFAULT_TIME_ZONE,
 ): string {
   const groups = new Map<string, EnvironmentEvent[]>();
   for (const event of events) { const key = eventChat(event) ?? event.id; groups.set(key, [...groups.get(key) ?? [], event]); }
-  const today = recordDay(Date.now());
+  const today = recordDay(Date.now(), timeZone);
   return [...groups].map(([key, items]) => {
-    if (key !== items[0]!.id) return new ChatRecord(store, key, faces, { limit }, undefined, extraFormatters).observe(items);
+    if (key !== items[0]!.id) return new ChatRecord(store, key, faces, { limit }, undefined, extraFormatters, timeZone).observe(items);
     const event = items[0]!; const ref = eventRef(event.id);
     const pushed = typeof event.payload.post_type === 'string';
     // A push's text only repeats its kind. A review's prompt is its instructions, which must arrive whole.
     const text = pushed && event.kind.includes(event.text) ? '' : ` ${event.kind === 'memory_maintenance' ? event.text : clipRecordText(event.text, ref, limit)}`;
     const extra = event.kind === 'wake' || pushed ? recordDetails(event.payload, pushKeys) : '';
-    return `${recordDay(event.at) === today ? '' : `${recordDay(event.at)} `}${recordClock(event.at)} ${ref} [${event.kind}]${event.source?.actor ? ` ${event.source.actor}` : ''}${text}${extra}`;
+    return `${recordDay(event.at, timeZone) === today ? '' : `${recordDay(event.at, timeZone)} `}${recordClock(event.at, timeZone)} ${ref} [${event.kind}]${event.source?.actor ? ` ${event.source.actor}` : ''}${text}${extra}`;
   }).join('\n');
 }

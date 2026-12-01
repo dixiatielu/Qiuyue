@@ -771,3 +771,108 @@ test('extracted brain observation and compaction helpers preserve deterministic 
   assert.match(note, /No summary was written for 1 older messages/);
   assert.match(note, /budget/);
 });
+
+test('configurable timeZone flows through observations, runtime_data, chat records, dailyCalls, and first-wake calendar cues', async t => {
+  // 2026-10-01 09:00 America/New_York (EDT, -04:00) = 2026-10-01T13:00:00Z
+  const now = Date.parse('2026-10-01T13:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const { calendarCues } = await import('../src/brain-observation.js');
+  const { ChatRecord } = await import('../src/record.js');
+  const f = fixture();
+  try {
+    f.cfg.timeZone = 'America/New_York';
+    f.restart();
+    f.store.setSetting('lifeEnabled', true);
+    f.store.bindPlatformAccount('qq_main', { platform: 'qq', accountId: '900' });
+    // Upcoming commitment within 48h appears; one 72h away does not.
+    f.store.schedule('Send demo track to Xiaoyu', 'commitment', now + 24 * 3_600_000);
+    f.store.schedule('Far future concert', 'commitment', now + 72 * 3_600_000);
+    f.store.schedule('Morning life wake', 'life', now);
+    f.store.enqueueDue(now);
+
+    let obsText = '';
+    let runtimeTimeZone = '';
+    f.faux.setResponses([context => {
+      const obsMsg = context.messages.findLast(m => JSON.stringify(m).includes('New environment observations'));
+      obsText = JSON.stringify(obsMsg ?? '');
+      const rd = context.messages.find(m => m.role === 'user' && typeof m.content === 'string' && m.content.startsWith('<runtime_data>'));
+      if (rd && typeof rd.content === 'string') {
+        runtimeTimeZone = JSON.parse(rd.content.slice('<runtime_data>'.length, rd.content.lastIndexOf('</runtime_data>'))).timeZone;
+      }
+      return answer('Plan noted');
+    }]);
+    await f.brain.run(f.store.claim(10)!);
+
+    assert.equal(runtimeTimeZone, 'America/New_York');
+    assert.ok(obsText.includes('times -04:00'));
+    assert.ok(obsText.includes('Local time: 2026-10-01 Thursday 09:00 (America/New_York).'));
+    assert.ok(obsText.includes('Calendar context (for awareness only): 2026-10-01 (Thursday, Autumn; National Day (国庆节)).'));
+    assert.ok(obsText.includes('Send demo track to Xiaoyu'));
+    assert.ok(!obsText.includes('Far future concert'));
+
+    // Verify lunar markers (Spring Festival 2026-02-17, Mid-Autumn 2026-09-25) and Southern Hemisphere season.
+    assert.ok(calendarCues(Date.parse('2026-02-17T04:00:00Z'), 'Asia/Shanghai').markers.some(m => m.includes('Spring Festival')));
+    assert.ok(calendarCues(Date.parse('2026-09-25T04:00:00Z'), 'Asia/Shanghai').markers.some(m => m.includes('Mid-Autumn')));
+    assert.equal(calendarCues(Date.parse('2026-01-15T00:00:00Z'), 'Australia/Sydney').season, 'Summer');
+
+    // ChatRecord formats timestamps in the configured timezone.
+    event(f.store, 'Morning check-in');
+    const page = new ChatRecord(f.store, 'qq:900:group:100', {}, undefined, undefined, [], 'America/New_York').page(now - 60_000, 10).text;
+    assert.match(page, /from 2026-10-01T08:59:00\.000-04:00:/);
+    assert.match(page, /Times are -04:00 \(America\/New_York\)\./);
+
+    // dailyCalls respects timezone calendar day boundary (2026-10-01T03:59Z is still Sep 30 in NY, 04:00Z is Oct 1 in NY).
+    const nyMidnight = Date.parse('2026-10-01T04:00:00Z');
+    f.store.db.prepare('INSERT INTO calls VALUES (?,?,?)').run('call:ny-prev', nyMidnight - 1000, 'r1');
+    assert.equal(f.store.dailyCalls(now, 'America/New_York'), 1, 'only the Oct 1 NY call counts for Oct 1 NY');
+    assert.equal(f.store.dailyCalls(now, 'Asia/Shanghai'), 2, 'both calls fall on Oct 1 in Asia/Shanghai');
+  } finally { f.store.close(); }
+});
+
+test('observe-only conversation policy blocks outgoing social actions cleanly while allowing reads and normal groups', async () => {
+  const f = fixture();
+  try {
+    f.cfg.policies = { conversations: { 'qq:900:group:200': { mode: 'observe-only' } }, ignoredActors: [] };
+    f.restart();
+    f.store.bindPlatformAccount('qq_main', { platform: 'qq', accountId: '900' });
+    event(f.store, 'Please post in group 200', 100);
+    let errorResultText = '';
+    f.faux.setResponses([
+      answer(call('qq_main__send_group_msg', { group_id: 200, message: 'Should be blocked' })),
+      context => {
+        const last = context.messages.at(-1)!;
+        errorResultText = JSON.stringify(last);
+        return answer(call('qq_main__send_group_msg', { group_id: 100, message: 'Allowed in group 100' }));
+      },
+    ]);
+    await f.brain.run(f.store.claim(10)!);
+    assert.match(errorResultText, /Blocked by operator conversation policy.*qq:900:group:200.*observe-only/);
+    assert.equal(f.sent.length, 1);
+    assert.equal(f.sent[0]!.args.group_id, 100);
+    assert.equal(f.store.actions(10).filter(a => a.conversation === 'qq:900:group:200').length, 0);
+  } finally { f.store.close(); }
+});
+
+test('schedule_activity supports watch on rest wakes and rejects watch without rest or during review', async () => {
+  const f = fixture();
+  try {
+    f.store.setSetting('lifeEnabled', true);
+    event(f.store, 'Going to nap');
+    const due = new Date(Date.now() + 7_200_000).toISOString();
+    let badResult = '';
+    f.faux.setResponses([
+      answer(call('schedule_activity', { title: 'No rest watch', kind: 'life', at: due, watch: { keywords: ['concert'] } })),
+      context => {
+        badResult = JSON.stringify(context.messages.at(-1));
+        return answer(call('schedule_activity', { title: 'Nap', kind: 'life', at: due, rest: true, watch: { people: ['qq:user:7'], keywords: ['concert'] } }));
+      },
+      answer('Resting'),
+    ]);
+    await f.brain.run(f.store.claim(10)!);
+    assert.match(badResult, /watch may only be set when rest is true/);
+    const wakes = f.store.wakes();
+    assert.equal(wakes.length, 1);
+    assert.equal(wakes[0]!.rest, true);
+    assert.deepEqual(wakes[0]!.watch, { people: ['qq:user:7'], keywords: ['concert'] });
+  } finally { f.store.close(); }
+});

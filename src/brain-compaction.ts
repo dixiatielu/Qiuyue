@@ -63,10 +63,10 @@ export function summaryBody(message: AgentMessage): string | undefined {
 }
 
 /** Without a summary, older messages leave under a note; their originals stay archived and their events recallable. */
-export function setAsideSummary(removed: AgentMessage[], ids: string[], limit: number, reason: string): string {
+export function setAsideSummary(removed: AgentMessage[], ids: string[], limit: number, reason: string, timeZone?: string): string {
   const index = removed.findIndex(message => summaryBody(message) !== undefined);
   const times = removed.map(message => message.timestamp);
-  const span = times.length ? ` from ${recordTime(Math.min(...times))} to ${recordTime(Math.max(...times))}` : '';
+  const span = times.length ? ` from ${recordTime(Math.min(...times), timeZone)} to ${recordTime(Math.max(...times), timeZone)}` : '';
   const note = `[No summary was written for ${removed.length} older messages${span} (${reason}). Use recall, read_event, or read_chat_record for that period, or read_context for the originals${index >= 0 ? `; the earlier summary carried forward above is ${ids[index]} in full` : ''}.]`;
   const previous = index >= 0 ? fitLines(summaryBody(removed[index]!)!, limit - textTokens(note) - 1) : '';
   return previous ? `${previous}\n${note}` : note;
@@ -280,7 +280,7 @@ export class ContextCompactor {
       truncated = text !== written;
       failure = result ? '' : text ? 'The continuity summary did not reduce the context or still exceeds the budget.' : `The continuity summary was not generated completely: ${response.errorMessage ?? response.stopReason}`;
     }
-    if (!result && !transient) { result = replacement(setAsideSummary(removed, ids, outputLimit, failure)); truncated = false; }
+    if (!result && !transient) { result = replacement(setAsideSummary(removed, ids, outputLimit, failure, this.host.config.timeZone)); truncated = false; }
     if (!result) throw new Error(failure);
     ensureCurrent(store, thought, signal);
     const record = { runId, owner, provider: model.provider, model: model.id, beforeTokens: result.before, afterTokens: result.after, removedMessages: removed.length, includedRecentContext, ...(truncated ? { truncated } : {}), ...(failure ? { setAside: failure } : {}), firstKeptRecordId: kept[0] ? contextRecordId(kept[0]) : undefined, summaryRecordId: contextRecordId(result.summary) };

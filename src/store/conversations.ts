@@ -11,7 +11,8 @@ import {
   readLatestSender,
   recordFilter,
 } from './queries.js';
-import { actionFingerprint, json, makeId, parse, type StoreNotice } from './schema.js';
+import { actionFingerprint, json, makeId, parse, REVIEW_BACKLOG_CAP, REVIEW_LOOKBACK_MS, type StoreNotice } from './schema.js';
+import { dayStartMs, DEFAULT_TIME_ZONE } from '../record-format.js';
 
 export interface StoreConversationHost {
   readonly db: DatabaseSync;
@@ -30,11 +31,21 @@ export class ConversationStore {
     return row?.message_id == null ? undefined : Number(row.message_id);
   }
 
-  /** Conversations with messages from others that review has not read yet. */
-  reviewBacklog(now = Date.now()): { conversation: string; messages: number; since: number }[] {
-    return this.db.prepare(`WITH marks AS (SELECT key AS conversation, value AS at FROM json_each((SELECT value FROM settings WHERE key='reviewMarks')))
-      SELECT c.conversation, count(*) AS messages, min(c.at) AS since FROM (SELECT conversation_ref AS conversation, at FROM events WHERE kind='message' AND conversation_ref IS NOT NULL AND json_extract(source,'$.own')=0) c
-      LEFT JOIN marks m USING(conversation) WHERE c.at>=max(coalesce(m.at,0),?) GROUP BY c.conversation ORDER BY messages DESC`).all(now - 86_400_000)
+  /** Conversations with messages from others that review has not read yet, bounded by lookback window and per-conversation cap. */
+  reviewBacklog(now = Date.now(), lookbackMs = REVIEW_LOOKBACK_MS, perConversationCap = REVIEW_BACKLOG_CAP, ignoredActors: readonly string[] = []): { conversation: string; messages: number; since: number }[] {
+    const ignoreClause = ignoredActors.length ? ` AND (actor_ref IS NULL OR actor_ref NOT IN (${ignoredActors.map(() => '?').join(',')}))` : '';
+    return this.db.prepare(`WITH marks AS (SELECT key AS conversation, value AS at FROM json_each((SELECT value FROM settings WHERE key='reviewMarks'))),
+      unread AS (
+        SELECT e.conversation_ref AS conversation, e.at AS at,
+          ROW_NUMBER() OVER (PARTITION BY e.conversation_ref ORDER BY e.at DESC, e.rowid DESC) AS rn
+        FROM events e
+        LEFT JOIN marks m ON m.conversation = e.conversation_ref
+        WHERE e.kind='message' AND e.conversation_ref IS NOT NULL AND json_extract(e.source,'$.own')=0 AND coalesce(json_extract(e.source,'$.attention'),'')!='transport'${ignoreClause}
+          AND e.at >= max(coalesce(m.at, 0), ?)
+      )
+      SELECT conversation, count(*) AS messages, min(at) AS since
+      FROM unread WHERE rn <= ?
+      GROUP BY conversation ORDER BY messages DESC`).all(...ignoredActors, now - lookbackMs, perConversationCap)
       .map(row => ({ conversation: String(row.conversation), messages: Number(row.messages), since: Number(row.since) }));
   }
 
@@ -172,10 +183,10 @@ export class ConversationStore {
   }
 
   hourlyActions(now = Date.now()) { return Number(this.db.prepare('SELECT count(*) AS n FROM actions WHERE created_at>?').get(now - 3_600_000)!.n); }
-  dailyCalls(now = Date.now()) { return Number(this.db.prepare("SELECT count(*) AS n FROM calls WHERE at>=?").get(Math.floor((now + 8 * 3_600_000) / 86_400_000) * 86_400_000 - 8 * 3_600_000)!.n); }
-  chargeCall(runId: string, limit: number | null) {
+  dailyCalls(now = Date.now(), timeZone = DEFAULT_TIME_ZONE) { return Number(this.db.prepare('SELECT count(*) AS n FROM calls WHERE at>=?').get(dayStartMs(now, timeZone))!.n); }
+  chargeCall(runId: string, limit: number | null, timeZone = DEFAULT_TIME_ZONE) {
     return this.host.transaction(() => {
-      if (limit !== null && this.dailyCalls() >= limit) throw new Error('The daily model call budget has been exhausted.');
+      if (limit !== null && this.dailyCalls(Date.now(), timeZone) >= limit) throw new Error('The daily model call budget has been exhausted.');
       const callId = makeId('call');
       this.db.prepare('INSERT INTO calls VALUES (?,?,?)').run(callId, Date.now(), runId);
       return callId;
