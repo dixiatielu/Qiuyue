@@ -10,8 +10,43 @@ import { ui } from '../ui-language.js';
 import { DrawingLibrary, drawingIdPattern, resolveDrawingMedia, type DrawingReference, type DrawingSource } from './gallery-store.js';
 
 export const MAX_REFERENCE_IMAGES = 5;
+export const ASPECT_RATIO_SIZES = {
+  '1:1': '1024x1024',
+  '16:9': '1536x1024',
+  '9:16': '1024x1536',
+  '4:3': '1536x1024',
+  '3:4': '1024x1536',
+} as const;
+export type AspectRatio = keyof typeof ASPECT_RATIO_SIZES;
+const SIZE_PATTERN = /^(?:auto|([1-9]\d{2,3})x([1-9]\d{2,3}))$/;
+
+/** Map optional `aspect_ratio` / explicit `size` into a validated OpenAI-compatible `size` parameter; returns `{}` when both are omitted. */
+export function resolvePaintSize(options?: { size?: string; aspectRatio?: AspectRatio }): { size?: string; aspectRatio?: AspectRatio } {
+  const aspectRatio = options?.aspectRatio;
+  if (aspectRatio !== undefined && !Object.hasOwn(ASPECT_RATIO_SIZES, aspectRatio)) {
+    throw new Error(`aspect_ratio must be one of ${Object.keys(ASPECT_RATIO_SIZES).join(', ')}.`);
+  }
+  const rawSize = options?.size?.trim();
+  if (rawSize !== undefined && rawSize !== '') {
+    const match = SIZE_PATTERN.exec(rawSize);
+    if (!match) throw new Error('size must be "auto" or "<width>x<height>" (e.g. 1024x1024, 1536x1024, 1024x1536).');
+    if (rawSize !== 'auto') {
+      const width = Number(match[1]);
+      const height = Number(match[2]);
+      if (width < 256 || width > 4096 || height < 256 || height > 4096) {
+        throw new Error('size dimensions must each be between 256 and 4096 pixels.');
+      }
+    }
+    return { size: rawSize, ...(aspectRatio ? { aspectRatio } : {}) };
+  }
+  if (aspectRatio) {
+    return { size: ASPECT_RATIO_SIZES[aspectRatio], aspectRatio };
+  }
+  return {};
+}
+
 export interface ReferenceImageData { data: Buffer; mimeType: string; filename?: string }
-export interface PaintOptions { images?: ReferenceImageData[]; transparentBackground?: boolean }
+export interface PaintOptions { images?: ReferenceImageData[]; transparentBackground?: boolean; size?: string }
 export interface PreparedReference {
   reference: DrawingReference;
   load(signal?: AbortSignal): Promise<{ data: Buffer; mimeType: string }> | { data: Buffer; mimeType: string };
@@ -35,6 +70,7 @@ export class ImageClient implements Painter {
       form.append('model', this.config.model);
       form.append('prompt', prompt);
       form.append('n', '1');
+      if (options?.size) form.append('size', options.size);
       if (options?.transparentBackground) form.append('background', 'transparent');
       // OpenAI's /images/edits takes `image` for one file and `image[]` for multiple files.
       const field = images.length === 1 ? 'image' : 'image[]';
@@ -52,7 +88,13 @@ export class ImageClient implements Painter {
       response = await this.request(`${base}/images/generations`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
-        body: JSON.stringify({ model: this.config.model, prompt, n: 1, ...(options?.transparentBackground ? { background: 'transparent' } : {}) }),
+        body: JSON.stringify({
+          model: this.config.model,
+          prompt,
+          n: 1,
+          ...(options?.size ? { size: options.size } : {}),
+          ...(options?.transparentBackground ? { background: 'transparent' } : {}),
+        }),
         signal: timeout,
       });
     }
@@ -93,7 +135,7 @@ function formatReference(ref: DrawingReference, index: number): string {
   const target = ref.drawingId ? ref.drawingId : ref.url !== undefined ? `${ref.url} from ${eventRef(ref.eventId!)}` : `image ${ref.index} from ${eventRef(ref.eventId!)}`;
   return `Image ${index + 1}: ${target}`;
 }
-type UnderWay = Record<string, { prompt: string; startedAt: number; model: string; sources: string[]; context: DrawingSource[]; references?: DrawingReference[]; transparentBackground?: boolean }>;
+type UnderWay = Record<string, { prompt: string; startedAt: number; model: string; sources: string[]; context: DrawingSource[]; references?: DrawingReference[]; transparentBackground?: boolean; size?: string; aspectRatio?: AspectRatio }>;
 
 /**
  * Generated images (ADR-0018): each is generated apart from the thought that started it, since generation takes half a minute or more,
@@ -105,10 +147,11 @@ export class Drawings {
   private stopping = false;
   private library: DrawingLibrary;
   constructor(private store: Store, private painter: Painter, dir: string) { this.library = new DrawingLibrary(store.db, dir); }
-  start(prompt: string, sources: string[], options?: { references?: PreparedReference[]; transparentBackground?: boolean }) {
+  start(prompt: string, sources: string[], options?: { references?: PreparedReference[]; transparentBackground?: boolean; size?: string; aspectRatio?: AspectRatio }) {
     if (this.stopping) throw new Error('The program is shutting down; image generation is unavailable.');
     const prepared = options?.references ?? [];
     if (prepared.length > MAX_REFERENCE_IMAGES) throw new Error(`At most ${MAX_REFERENCE_IMAGES} reference images may be included.`);
+    const { size, aspectRatio } = resolvePaintSize({ size: options?.size, aspectRatio: options?.aspectRatio });
     const transparentBackground = options?.transparentBackground === true ? true : undefined;
     const references = prepared.length ? prepared.map(item => item.reference) : undefined;
     const uniqueSources = [...new Set(sources)];
@@ -117,14 +160,24 @@ export class Drawings {
     // Kept until it finishes, so a drawing a restart cut short is reported rather than awaited forever.
     this.store.setSetting('drawingsUnderWay', {
       ...this.store.setting<UnderWay>('drawingsUnderWay', {}),
-      [id]: { prompt, startedAt, model: this.painter.model, sources: uniqueSources, context, ...(references ? { references } : {}), ...(transparentBackground ? { transparentBackground } : {}) },
+      [id]: {
+        prompt, startedAt, model: this.painter.model, sources: uniqueSources, context,
+        ...(references ? { references } : {}), ...(transparentBackground ? { transparentBackground } : {}),
+        ...(size ? { size } : {}), ...(aspectRatio ? { aspectRatio } : {}),
+      },
     });
     const controller = new AbortController(); this.running.set(id, controller);
-    const work = this.paint(id, prompt, startedAt, uniqueSources, context, prepared, transparentBackground, controller.signal).finally(() => { this.running.delete(id); this.work.delete(work); });
+    const work = this.paint(id, prompt, startedAt, uniqueSources, context, prepared, transparentBackground, size, aspectRatio, controller.signal).finally(() => { this.running.delete(id); this.work.delete(work); });
     this.work.add(work);
-    return { drawingId: id, status: 'drawing', ...(references ? { referenceCount: references.length } : {}), ...(transparentBackground ? { transparentBackground } : {}) };
+    return {
+      drawingId: id, status: 'drawing',
+      ...(references ? { referenceCount: references.length } : {}),
+      ...(transparentBackground ? { transparentBackground } : {}),
+      ...(size ? { size } : {}),
+      ...(aspectRatio ? { aspectRatio } : {}),
+    };
   }
-  private async paint(id: string, prompt: string, startedAt: number, sources: string[], context: DrawingSource[], prepared: PreparedReference[], transparentBackground: boolean | undefined, signal: AbortSignal) {
+  private async paint(id: string, prompt: string, startedAt: number, sources: string[], context: DrawingSource[], prepared: PreparedReference[], transparentBackground: boolean | undefined, size: string | undefined, aspectRatio: AspectRatio | undefined, signal: AbortSignal) {
     const references = prepared.length ? prepared.map(item => item.reference) : undefined;
     let failure: string | undefined;
     try {
@@ -140,8 +193,8 @@ export class Drawings {
           throw new Error(`Could not load reference image ${index + 1}: ${errorText(error)}`);
         }
       }
-      const paintOptions: PaintOptions | undefined = images.length || transparentBackground
-        ? { ...(images.length ? { images } : {}), ...(transparentBackground ? { transparentBackground } : {}) }
+      const paintOptions: PaintOptions | undefined = images.length || transparentBackground || size
+        ? { ...(images.length ? { images } : {}), ...(transparentBackground ? { transparentBackground } : {}), ...(size ? { size } : {}) }
         : undefined;
       const data = await this.painter.paint(prompt, signal, paintOptions);
       const type = imageType(data);
@@ -149,6 +202,7 @@ export class Drawings {
       await this.library.save(id, data, extensions[type]!, {
         prompt, model: this.painter.model, createdAt: Date.now(), sources: context,
         ...(references ? { references } : {}), ...(transparentBackground ? { transparentBackground } : {}),
+        ...(size ? { size } : {}), ...(aspectRatio ? { aspectRatio } : {}),
       });
     } catch (error) {
       // Cut short by shutdown, it stays under way and is reported at the next start.
@@ -158,10 +212,10 @@ export class Drawings {
     this.store.transaction(() => {
       const { [id]: _done, ...rest } = this.store.setting<UnderWay>('drawingsUnderWay', {});
       this.store.setSetting('drawingsUnderWay', rest);
-      this.finish(id, prompt, startedAt, sources, failure, references, transparentBackground);
+      this.finish(id, prompt, startedAt, sources, failure, references, transparentBackground, size, aspectRatio);
     });
   }
-  private finish(id: string, prompt: string, startedAt: number, sources: string[], failure?: string, references?: DrawingReference[], transparentBackground?: boolean) {
+  private finish(id: string, prompt: string, startedAt: number, sources: string[], failure?: string, references?: DrawingReference[], transparentBackground?: boolean, size?: string, aspectRatio?: AspectRatio) {
     const refLine = references?.length ? `\nReferenced images: ${references.map(formatReference).join('; ')}` : '';
     const text = failure === undefined
       ? `Your generated image ${id} is ready; it follows as an image. Its description was: ${prompt}${refLine}\nTo send or use it, put ${id} where an image file goes: the file of an image segment in send_group_msg or send_private_msg, an entry of images in send_qzone_msg, or the file of add_custom_face.`
@@ -171,6 +225,7 @@ export class Drawings {
       payload: {
         origin: 'self', drawingId: id, prompt, model: this.library.get(id)?.model, startedAt, sources,
         ...(references?.length ? { references } : {}), ...(transparentBackground ? { transparentBackground } : {}),
+        ...(size ? { size } : {}), ...(aspectRatio ? { aspectRatio } : {}),
         ...(failure !== undefined ? { error: failure } : {}),
       },
     });
@@ -183,10 +238,12 @@ export class Drawings {
       prompt: item.prompt, model: item.model, createdAt: item.startedAt, sources: item.context,
       ...(item.references?.length ? { references: item.references } : {}),
       ...(item.transparentBackground ? { transparentBackground: true } : {}),
+      ...(item.size ? { size: item.size } : {}),
+      ...(item.aspectRatio ? { aspectRatio: item.aspectRatio } : {}),
     });
     this.store.transaction(() => {
-      for (const [id, { prompt, startedAt, sources, references, transparentBackground }] of Object.entries(underWay)) {
-        this.finish(id, prompt, startedAt, sources, this.library.image(id) ? undefined : 'The program restarted while the image was being generated.', references, transparentBackground);
+      for (const [id, { prompt, startedAt, sources, references, transparentBackground, size, aspectRatio }] of Object.entries(underWay)) {
+        this.finish(id, prompt, startedAt, sources, this.library.image(id) ? undefined : 'The program restarted while the image was being generated.', references, transparentBackground, size, aspectRatio);
       }
       this.store.setSetting('drawingsUnderWay', {});
     });
@@ -253,18 +310,24 @@ export function drawingPlugin(drawings: Drawings, enabled: () => boolean = () =>
     id: 'drawing', enabled,
     tools: runtime => [runtime.jsonTool(
       'imagen',
-      "Generate a new image from a text description, or edit or create a new image using reference images (photorealistic photos, illustrations, stickers, diagrams, etc.): something you want to create, or what someone asked for if you want to. Generation takes half a minute or more, so this returns at once and the finished image comes to you later as a drawing observation with its picture; carry on meanwhile. Omit images to generate from scratch; pass images (up to 5, in order as Image 1, Image 2, ...) to edit an image, transfer its style, combine references, or generate a new image inspired by them. Each reference can be one of your saved gallery images (drawingId) or an image from any event you can view (event with index or exact url, as in view_event_image). View an image with view_event_image or view_drawing before referencing it if you have not seen it yet. The image generator sees only your prompt and the images you pass here—not your conversation—so describe subject, composition, style, lighting, colors, and any text in full; when referencing or editing images, name each image's role (Image 1, Image 2, ...) and state clearly what to keep and what to change. Set transparent_background true only when transparency is needed (such as stickers or cutouts). Once you have seen the finished picture, send or use it by putting its returned drawing ID where an image file goes.",
+      "Generate a new image from a text description, or edit or create a new image using reference images (photorealistic photos, illustrations, stickers, diagrams, etc.): something you want to create, or what someone asked for if you want to. Generation takes half a minute or more, so this returns at once and the finished image comes to you later as a drawing observation with its picture; carry on meanwhile. Omit images to generate from scratch; pass images (up to 5, in order as Image 1, Image 2, ...) to edit an image, transfer its style, combine references, or generate a new image inspired by them. Each reference can be one of your saved gallery images (drawingId—use search_drawings with reference:true or character-sheet tag to reuse consistent character/style anchors) or an image from any event you can view (event with index or exact url, as in view_event_image). View an image with view_event_image or view_drawing before referencing it if you have not seen it yet. The image generator sees only your prompt and the images you pass here—not your conversation—so describe subject, composition, style, lighting, colors, and any text in full; when referencing or editing images, name each image's role (Image 1, Image 2, ...) and state clearly what to keep and what to change. Optionally pass aspect_ratio (1:1, 16:9, 9:16, 4:3, 3:4) or an explicit size (such as 1024x1024, 1536x1024, 1024x1536) when framing matters, and set transparent_background true only when transparency is needed (such as stickers or cutouts). Once you have seen the finished picture, send or use it by putting its returned drawing ID where an image file goes.",
       Type.Object({
         prompt: Type.String({ description: 'A complete description of the image to generate, or clear editing/reference instructions naming Image 1, Image 2, ... and stating what to keep and what to change', minLength: 1, maxLength: 4000 }),
         images: Type.Optional(Type.Array(referenceImage, { maxItems: MAX_REFERENCE_IMAGES, description: 'Optional reference images (up to 5, ordered as Image 1, Image 2, ...) for editing, style transfer, composition, or generating a new image from references. Omit for text-to-image. Each item specifies either drawingId or event with exactly one of index or url.' })),
+        aspect_ratio: Type.Optional(Type.Union(['1:1', '16:9', '9:16', '4:3', '3:4'].map(ratio => Type.Literal(ratio)), { description: 'Optional framing aspect ratio mapped to standard OpenAI sizes (1:1 -> 1024x1024, 16:9 / 4:3 -> 1536x1024, 9:16 / 3:4 -> 1024x1536). Omit for the endpoint default.' })),
+        size: Type.Optional(Type.String({ pattern: '^(auto|[1-9][0-9]{2,3}x[1-9][0-9]{2,3})$', description: 'Optional explicit output size such as 1024x1024, 1536x1024, 1024x1536, or auto (overrides aspect_ratio when both are provided). Omit for the endpoint default.' })),
         transparent_background: Type.Optional(Type.Boolean({ description: 'Set true only when a transparent background is needed (such as stickers, cutouts, or icons); omit or set false otherwise. For edits, existing transparency is preserved unless requested otherwise.' })),
       }),
       args => {
+        // Validate size/aspect_ratio before mutating thought sources.
+        const resolvedSize = resolvePaintSize({ size: args.size, aspectRatio: args.aspect_ratio });
         const { prepared, eventIds } = resolveReferences(drawings, runtime, args.images);
         for (const eventId of eventIds) runtime.context().sources.add(eventId);
         return drawings.start(args.prompt, [...runtime.context().triggers, ...eventIds], {
           ...(prepared.length ? { references: prepared } : {}),
           ...(args.transparent_background ? { transparentBackground: true } : {}),
+          ...(resolvedSize.size ? { size: resolvedSize.size } : {}),
+          ...(resolvedSize.aspectRatio ? { aspectRatio: resolvedSize.aspectRatio } : {}),
         });
       },
     )],

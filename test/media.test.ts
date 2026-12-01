@@ -11,6 +11,7 @@ import { foldImages, messageTokens, portableMessages } from '../src/context.js';
 import { GEMINI_INTERACTIONS, interactionRequest } from '../src/gemini-interactions.js';
 import { describeMedia, mediaModality, mediaPlaceholder, mediaTokens, outboundMessages, type MediaContent } from '../src/media.js';
 import { mediaCarriage, resolveModel, validateModelConfig, withMedia, type ModelConfig } from '../src/model.js';
+import { supportedMediaApis } from '../src/model-config.js';
 import type { LifePlugin } from '../src/plugins.js';
 
 const BYTES = Buffer.from('qiuyue-media-fixture-bytes-that-must-never-reach-a-display').toString('base64');
@@ -109,6 +110,16 @@ test('what a model takes is declared in its input, and only where a transport ca
   assert.deepEqual(resolveModel({ provider: listed.provider, id: listed.id, apiKeyEnv: 'GEMINI_API_KEY' }).input, listed.input);
   const other = builtinModels().getModels('openai').find(candidate => candidate.input.includes('image'))!;
   assert.throws(() => resolveModel({ provider: other.provider, id: other.id, apiKeyEnv: 'OPENAI_API_KEY', input: ['text', 'image', 'audio'] }), /can be sent only through/);
+  // Per-(API, modality) check: Pi 1.4.0 does not serialize Anthropic document blocks or OpenAI input_audio/input_file,
+  // so declaring pdf/audio on those APIs is rejected rather than silently dropped on the wire.
+  assert.deepEqual(supportedMediaApis('audio'), ['google-generative-ai', 'google-vertex', GEMINI_INTERACTIONS]);
+  assert.deepEqual(supportedMediaApis('pdf'), ['google-generative-ai', 'google-vertex', GEMINI_INTERACTIONS]);
+  assert.throws(() => resolveModel(custom({ api: 'anthropic-messages', baseUrl: 'https://api.anthropic.com', input: ['text', 'image', 'pdf'] })), /model\.input pdf can be sent only through/);
+  assert.throws(() => resolveModel(custom({ api: 'openai-responses', baseUrl: 'https://api.openai.com/v1', input: ['text', 'image', 'audio'] })), /model\.input audio can be sent only through/);
+  assert.throws(() => resolveModel(custom({ api: 'openai-completions', baseUrl: 'https://api.openai.com/v1', input: ['text', 'image', 'pdf'] })), /model\.input pdf can be sent only through/);
+  assert.equal(mediaCarriage({ api: 'anthropic-messages', input: ['text', 'image', 'pdf'] as never }, 'pdf'), undefined);
+  assert.equal(mediaCarriage({ api: 'openai-completions', input: ['text', 'image', 'audio'] as never }, 'audio'), undefined);
+  assert.equal(mediaCarriage({ api: 'openai-responses', input: ['text', 'image', 'audio'] as never }, 'audio'), undefined);
 });
 
 test('a model call without media is passed on untouched', () => {

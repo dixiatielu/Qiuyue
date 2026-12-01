@@ -1,4 +1,6 @@
+import { fromCQString } from '@snowluma/sdk';
 import type { Action, EnvironmentEvent } from '../../domain.js';
+import { formatQqJsonCardSummary, parseQqJsonCard } from './display.js';
 import { qqFileKind, qqFileName } from './files.js';
 import { parsePersonRef, personRef, requireConversationRef } from '../../identity.js';
 import { eventRef } from '../../store.js';
@@ -176,14 +178,165 @@ class SnowLumaChatRecordSession implements ChatRecordSession {
         case 'mface': return `[sticker ${data.summary ?? ''}]`;
         case 'record': return this.ctx.observed ? `[voice ${media++}]` : '[voice]';
         case 'video': return this.ctx.observed ? `[video ${media++}]` : '[video]';
-        // What a file's name shows to be an image, audio, video, or a PDF is numbered with those, so it can be asked for (ADR-0029).
-        case 'file': { const kind = this.ctx.observed ? qqFileKind(qqFileName(data))?.kind : undefined; return `[file ${data.name ?? ''}${kind === 'image' ? `, image ${images++}` : kind ? `, ${kind} ${media++}` : ''}]`; }
+        // What a file's name shows to be an image, audio, video, or a PDF is numbered with those, so it can be asked for (ADR-0029);
+        // UTF-8 text/code files are flagged as text so read_chat_file can read them.
+        case 'file': {
+          const name = qqFileName(data);
+          const kind = qqFileKind(name)?.kind;
+          const suffix = kind === 'text'
+            ? ', text'
+            : this.ctx.observed
+              ? kind === 'image' ? `, image ${images++}` : kind ? `, ${kind} ${media++}` : ''
+              : '';
+          return `[file ${name}${suffix}]`;
+        }
         case 'forward': return this.ctx.observed && data.id ? `[forwarded chat ${data.id}]` : '[forwarded chat]';
-        case 'json': { try { return `[card ${JSON.parse(String(data.data)).prompt ?? ''}]`; } catch { return '[card]'; } }
+        case 'json': {
+          const card = parseQqJsonCard(data.data);
+          if (!card) return '[card]';
+          let body = formatQqJsonCardSummary(card);
+          if (this.ctx.observed && card.forwardId) body = body ? `${body} | forward_id=${card.forwardId}` : `forward_id=${card.forwardId}`;
+          if (this.ctx.observed && card.previewUrl) body = body ? `${body}, image ${images++}` : `image ${images++}`;
+          return body ? `[card ${body}]` : '[card]';
+        }
         default: return `[${segment.type}]`;
       }
     }).join('').trim();
   }
+}
+
+const FORWARD_MAX_LINES = 60;
+const FORWARD_MAX_CHARS = 6000;
+const FORWARD_LINE_LIMIT = 500;
+const FORWARD_MAX_DEPTH = 4;
+
+function forwardTimestampMs(raw: unknown): number | undefined {
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) return;
+  return value < 1e12 ? value * 1000 : value;
+}
+
+function forwardSegmentsOf(content: unknown): { type?: string; data?: Record<string, any> }[] | string {
+  if (Array.isArray(content)) return content.filter((item): item is { type?: string; data?: Record<string, any> } => Boolean(item && typeof item === 'object'));
+  if (typeof content === 'string') {
+    if (!content.includes('[CQ:')) return content;
+    try { return fromCQString(content).toSegments(); } catch { return content; }
+  }
+  return '';
+}
+
+/**
+ * Format a SnowLuma `get_forward_msg` payload (`{ messages: [...] }`) into a compact, readable
+ * multi-line transcript while safely handling nested forwards, QQ cards, images, files, and length caps.
+ */
+export function formatForwardMessages(result: unknown, faces: Record<string, string> = {}): string | undefined {
+  const rootList = Array.isArray(result)
+    ? result
+    : result && typeof result === 'object' && Array.isArray((result as { messages?: unknown }).messages)
+      ? (result as { messages: unknown[] }).messages
+      : undefined;
+  if (!rootList?.length) return;
+
+  const lines: string[] = [];
+  let totalChars = 0;
+  let omitted = 0;
+  let stopped = false;
+
+  const pushLine = (line: string) => {
+    if (stopped) { omitted++; return; }
+    if (lines.length >= FORWARD_MAX_LINES || totalChars + line.length > FORWARD_MAX_CHARS) {
+      stopped = true;
+      omitted++;
+      return;
+    }
+    lines.push(line);
+    totalChars += line.length + 1;
+  };
+
+  const renderList = (items: unknown[], depth: number) => {
+    const indent = '  '.repeat(depth);
+    let lastDay = '';
+    for (const rawItem of items) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const item = rawItem as Record<string, any>;
+      const entry = item.type === 'node' && item.data && typeof item.data === 'object'
+        ? item.data as Record<string, any>
+        : item;
+
+      const at = forwardTimestampMs(entry.time);
+      const day = at ? recordDay(at) : '';
+      if (depth === 0 && day && day !== lastDay) {
+        lastDay = day;
+        pushLine(`— ${day} —`);
+      }
+      const clock = at ? `${recordClock(at)} ` : '';
+      const sender = entry.sender && typeof entry.sender === 'object' ? entry.sender as Record<string, unknown> : undefined;
+      const userId = entry.user_id ?? entry.uin ?? sender?.user_id;
+      const rawName = String(sender?.card || sender?.nickname || entry.nickname || entry.name || userId || 'unknown').replace(/\s+/g, ' ').trim();
+      const who = userId != null && String(userId) !== '' && rawName !== String(userId) ? `${rawName}(${userId})` : rawName;
+
+      const nested: unknown[][] = [];
+      const content = forwardSegmentsOf(entry.message ?? entry.content ?? entry.raw_message ?? '');
+      let body: string;
+      if (typeof content === 'string') {
+        body = content.trim();
+      } else {
+        body = content.map(segment => {
+          const data = segment.data ?? {};
+          switch (segment.type) {
+            case 'text': return String(data.text ?? '');
+            case 'at': return data.qq === 'all' ? '@all ' : `@${data.name || data.qq} `;
+            case 'reply': return `[reply to ${data.id ?? ''}] `;
+            case 'image': {
+              const summary = data.summary && data.summary !== '[图片]' ? ` ${String(data.summary)}` : '';
+              const url = typeof data.url === 'string' && /^https?:\/\//i.test(data.url) ? ` ${data.url}` : '';
+              return `[image${summary}${url}]`;
+            }
+            case 'face': return `[face ${emojiLabel(data.id, faces)}]`;
+            case 'mface': return `[sticker ${data.summary ?? ''}]`;
+            case 'record': return '[voice]';
+            case 'video': return '[video]';
+            case 'file': {
+              const name = qqFileName(data);
+              const kind = qqFileKind(name)?.kind;
+              return `[file ${name}${kind ? `, ${kind}` : ''}]`;
+            }
+            case 'json': {
+              const card = parseQqJsonCard(data.data);
+              const summary = card ? formatQqJsonCardSummary(card) : '';
+              return summary ? `[card ${summary}]` : '[card]';
+            }
+            case 'forward': {
+              const children = Array.isArray(data.content) ? data.content : Array.isArray(data.messages) ? data.messages : undefined;
+              if (children?.length && depth < FORWARD_MAX_DEPTH) {
+                nested.push(children);
+                return `[forwarded chat (${children.length} ${children.length === 1 ? 'message' : 'messages'})]`;
+              }
+              return data.id ? `[forwarded chat ${data.id}]` : '[forwarded chat]';
+            }
+            case 'node': {
+              if (depth < FORWARD_MAX_DEPTH) nested.push([segment]);
+              return '[forwarded node]';
+            }
+            default: return `[${segment.type ?? 'unknown'}]`;
+          }
+        }).join('').trim();
+      }
+
+      const singleLine = body.replace(/\r?\n/g, ' ⏎ ');
+      const clipped = singleLine.length > FORWARD_LINE_LIMIT ? `${singleLine.slice(0, FORWARD_LINE_LIMIT - 1)}…` : singleLine;
+      pushLine(`${indent}${clock}${who}: ${clipped}`);
+      for (const children of nested) renderList(children, depth + 1);
+    }
+  };
+
+  renderList(rootList, 0);
+  if (!lines.length) return;
+  const header = `Forwarded chat (${rootList.length} ${rootList.length === 1 ? 'message' : 'messages'}, times +08:00):`;
+  const footer = omitted > 0
+    ? `\n[${omitted} additional forwarded ${omitted === 1 ? 'line' : 'lines'} omitted; inspect sourceId with read_event if needed]`
+    : '';
+  return `${header}\n${lines.join('\n')}${footer}`;
 }
 
 export const snowlumaChatRecordFormatter: ChatRecordFormatter = {

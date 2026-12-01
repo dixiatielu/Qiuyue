@@ -11,7 +11,7 @@ import { fauxAssistantMessage as answer, fauxToolCall as call, getCurrentSystemP
 import { allowedSnowLumaAction, findSnowLumaAction, getSnowLumaCatalog } from '../src/adapters/snowluma/catalog.js';
 import { sanitizeToolSchema } from '../src/schema.js';
 import { loadConfig } from '../src/config.js';
-import { event, fixture, qqEvent } from './helpers.js';
+import { config, event, fixture, qqEvent } from './helpers.js';
 
 test('generated native tools expose canonical native names and schemas directly', async () => {
   const f = fixture();
@@ -41,7 +41,7 @@ test('generated native tools expose canonical native names and schemas directly'
       } else if (['create_flash_task', 'download_file', 'get_group_file_url', 'send_forward_msg', 'send_group_forward_msg', 'send_private_forward_msg', 'upload_forward_msg'].includes(action.name)) {
         assert.deepEqual(Object.keys((tool.parameters as any).properties ?? {}).sort(), Object.keys(sanitized.properties ?? {}).sort(), action.name);
       } else assert.deepEqual(tool.parameters, sanitized);
-      const common = ['send_group_msg', 'send_private_msg', 'set_group_reaction', 'group_poke', 'get_msg', 'fetch_custom_face_detail', 'send_custom_face', 'add_custom_face', 'modify_custom_face', 'delete_msg', 'get_qzone_feeds', 'get_qzone_msg_detail', 'send_qzone_msg', 'like_qzone', 'comment_qzone', 'get_ai_characters', 'send_group_ai_record', 'set_diy_online_status'].includes(action.name);
+      const common = ['send_group_msg', 'send_private_msg', 'set_group_reaction', 'group_poke', 'get_msg', 'get_forward_msg', 'fetch_custom_face_detail', 'send_custom_face', 'add_custom_face', 'modify_custom_face', 'delete_msg', 'get_qzone_feeds', 'get_qzone_msg_detail', 'send_qzone_msg', 'like_qzone', 'comment_qzone', 'get_ai_characters', 'send_group_ai_record', 'set_diy_online_status'].includes(action.name);
       // A seldom-used interface says what it is and no more, and is loaded on demand where the model's API can do that (ADR-0023).
       if (!common) assert.equal(tool.description.replaceAll('qq_main__', ''), action.summary ?? action.name);
       assert.equal((tool as { defer?: boolean }).defer ?? false, !common, action.name);
@@ -99,14 +99,17 @@ test('find_tools documents a tool by its own or its native name, suggests near n
   f.brain.thought.lifeOnly = false;
   try {
     const find = async (names: string[]) => JSON.parse(((await f.tools.current().find(tool => tool.name === 'find_tools')!.execute('find', { names })).content[0] as { text: string }).text);
-    const found = await find(['qq_main__get_forward_msg', 'send_private_msg', 'remember']);
-    assert.deepEqual(found.tools.map((tool: { name: string; status: string }) => [tool.name, tool.status]), [['qq_main__get_forward_msg', 'available'], ['qq_main__send_private_msg', 'available'], ['remember', 'available']]);
-    // The declaration has the parameters; what the catalog says of results and use comes from here.
+    const found = await find(['qq_main__get_group_member_info', 'qq_main__get_forward_msg', 'send_private_msg', 'remember']);
+    assert.deepEqual(found.tools.map((tool: { name: string; status: string }) => [tool.name, tool.status]), [['qq_main__get_group_member_info', 'available'], ['qq_main__get_forward_msg', 'available'], ['qq_main__send_private_msg', 'available'], ['remember', 'available']]);
+    // Deferred tools carry only their summary in the declaration; find_tools adds full catalog documentation.
+    const memberInfo = findSnowLumaAction('get_group_member_info');
+    assert.equal(found.tools[0].description, memberInfo.summary);
+    assert.deepEqual(found.tools[0].documentation, JSON.parse(JSON.stringify({ category: memberInfo.category, returns: memberInfo.returns, returnsSchema: memberInfo.returnsSchema, examples: memberInfo.examples, invariants: memberInfo.invariants, readOnly: memberInfo.readOnly, stream: false })));
     const forward = findSnowLumaAction('get_forward_msg');
-    assert.equal(found.tools[0].description, forward.summary);
-    assert.deepEqual(found.tools[0].documentation, JSON.parse(JSON.stringify({ category: forward.category, returns: forward.returns, returnsSchema: forward.returnsSchema, examples: forward.examples, invariants: forward.invariants, readOnly: forward.readOnly, stream: false })));
-    assert.match(found.tools[1].description, /To quote a message/);
-    assert.equal('documentation' in found.tools[2], false);
+    assert.match(found.tools[1].description, /compact readable transcript/);
+    assert.deepEqual(found.tools[1].documentation, JSON.parse(JSON.stringify({ category: forward.category, returns: forward.returns, returnsSchema: forward.returnsSchema, examples: forward.examples, invariants: forward.invariants, readOnly: forward.readOnly, stream: false })));
+    assert.match(found.tools[2].description, /To quote a message/);
+    assert.equal('documentation' in found.tools[3], false);
     assert.equal('note' in found, false);
     const missing = await find(['qq_main__get_forward', 'Martian weather']);
     assert.deepEqual(missing.tools, []);
@@ -432,6 +435,84 @@ test('set_diy_online_status and set_self_longnick return unchanged noop without 
     assert.equal((repeatNick.details as any).noop, true);
     assert.equal(calls.length, 3);
   } finally { f.store.close(); }
+});
+
+test('get_forward_msg is in common tools, preserves native fields, and appends a readable transcript', async () => {
+  const payload = {
+    messages: [
+      {
+        user_id: 7,
+        time: 1764500000,
+        sender: { user_id: 7, nickname: 'Lin', card: '阿林' },
+        message: [
+          { type: 'text', data: { text: '看这个视频' } },
+          { type: 'json', data: { data: JSON.stringify({ meta: { detail_1: { title: '哔哩哔哩', desc: '雨夜白噪音', qqdocurl: 'https://b23.tv/rain' } } }) } },
+        ],
+      },
+      {
+        user_id: 8,
+        time: 1764500060,
+        sender: { user_id: 8, nickname: 'Momo' },
+        message: [
+          { type: 'image', data: { url: 'https://example.com/pic.png', summary: '雨景' } },
+          { type: 'face', data: { id: '212' } },
+          {
+            type: 'forward',
+            data: {
+              id: 'nested-1',
+              content: [{ type: 'node', data: { user_id: 9, nickname: 'K', content: [{ type: 'text', data: { text: '嵌套消息' } }] } }],
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const f = fixture({ execute: async action => action === 'get_forward_msg' ? payload : { message_id: -1 } });
+  f.brain.thought.lifeOnly = false;
+  f.store.setSetting('faces', { '212': { name: '托腮' } });
+  try {
+    const tool = f.tools.declared().find(item => item.name === 'qq_main__get_forward_msg');
+    assert.ok(tool, 'get_forward_msg is declared up front in common tools');
+    const result = await tool.execute('fwd-1', { id: 'res-123' });
+    // Native JSON payload stays intact in content[0].
+    assert.deepEqual(JSON.parse((result.content[0] as { text: string }).text), payload);
+    // Compact readable transcript is attached cleanly alongside native fields.
+    const transcript = (result.content[1] as { text: string }).text;
+    assert.match(transcript, /^Forwarded chat \(2 messages, times \+08:00\):/);
+    assert.match(transcript, /阿林\(7\): 看这个视频\[card 哔哩哔哩: 雨夜白噪音 \| https:\/\/b23\.tv\/rain\]/);
+    assert.match(transcript, /Momo\(8\): \[image 雨景 https:\/\/example\.com\/pic\.png\]\[face 212 托腮\]\[forwarded chat \(1 message\)\]/);
+    assert.match(transcript, /  K\(9\): 嵌套消息/);
+    assert.match((result.content[2] as { text: string }).text, /Local execution information:/);
+  } finally { f.store.close(); }
+});
+
+test('fetch_ptt_text guidance appears in platform notes and voice observations only when allowed', () => {
+  const f = fixture();
+  try {
+    const notes = f.plugins.platformNotes().join('\n');
+    assert.match(notes, /qq_main__fetch_ptt_text.*auto-transcription.*never claim you heard/i);
+    const voice = f.store.receive(qqEvent({
+      key: 'qq:voice:hint', kind: 'message', at: Date.now(), text: '[record]', groupId: 100, actorId: 7,
+      payload: { message_id: 77, message: [{ type: 'record', data: { file: 'a.amr' } }] },
+    }, f.store))!;
+    const obsNotes = f.plugins.observation([voice], f.brain.thought).join('\n');
+    assert.match(obsNotes, /qq_main__fetch_ptt_text.*auto-transcription.*never claim you heard/i);
+    // Own voice echoes do not trigger the incoming voice hint.
+    const ownVoice = f.store.receive(qqEvent({
+      key: 'qq:voice:own', kind: 'message', at: Date.now(), text: '[record]', groupId: 100, actorId: 900,
+      payload: { message_id: 78, post_type: 'message_sent', message: [{ type: 'record', data: { file: 'b.amr' } }] },
+    }, f.store))!;
+    assert.equal(f.plugins.observation([ownVoice], f.brain.thought).some(line => line.includes('fetch_ptt_text')), false);
+    // Denying fetch_ptt_text suppresses observation guidance immediately.
+    f.cfg.adapters[0]!.tools = { allow: '*', deny: ['fetch_ptt_text'] };
+    assert.equal(f.plugins.observation([voice], f.brain.thought).some(line => line.includes('fetch_ptt_text')), false);
+  } finally { f.store.close(); }
+
+  // When fetch_ptt_text is denied at startup, platformNotes also omits it.
+  const deniedCfg = config();
+  deniedCfg.adapters[0]!.tools = { allow: '*', deny: ['fetch_ptt_text'] };
+  const deniedPlugin = snowlumaToolsPlugin(deniedCfg, deniedCfg.adapters[0]!);
+  assert.equal((deniedPlugin.promptNotes ?? []).some(line => line.includes('fetch_ptt_text')), false);
 });
 
 const snowlumaCatalog = getSnowLumaCatalog().actions;

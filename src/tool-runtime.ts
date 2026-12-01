@@ -209,10 +209,14 @@ const emptyExtensions: ToolExtensions = {
   media: () => [],
 };
 
-/** Every http(s) URL in an event's strings, with HTML's &amp; decoded, so an image named in a tool result can be viewed or referenced by its exact URL. */
+/** Every http(s) URL in an event's strings, with HTML's &amp; and JSON-escaped \/ decoded, so an image named in a tool result or card can be viewed or referenced by its exact URL. */
 export function urlsIn(value: unknown, found = new Set<string>()): Set<string> {
-  if (typeof value === 'string') for (const match of value.replaceAll('&amp;', '&').matchAll(/https?:\/\/[\w\-.~:/?#@!$&()*+,;=%]+/g)) found.add(match[0]);
-  else if (value && typeof value === 'object') for (const item of Object.values(value)) urlsIn(item, found);
+  if (typeof value === 'string') {
+    const normalized = value.replaceAll('\\/', '/').replaceAll('&amp;', '&');
+    for (const match of normalized.matchAll(/https?:\/\/[\w\-.~:/?#@!$&()*+,;=%]+/g)) found.add(match[0]);
+  } else if (value && typeof value === 'object') {
+    for (const item of Object.values(value)) urlsIn(item, found);
+  }
   return found;
 }
 
