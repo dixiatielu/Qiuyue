@@ -214,6 +214,9 @@ export class AppManager {
       assertValidInstanceId(instanceId, entry.id, traits.multiInstance);
 
       if (obj.tokenEnv !== undefined) {
+        if (typeof obj.tokenEnv !== 'string') {
+          throw new Error(`Invalid tokenEnv for "${instanceId}": must be a credential environment variable name.`);
+        }
         checkCredentialName(obj.tokenEnv);
       }
       const tokenEnv = obj.tokenEnv ?? traits.account?.defaultTokenEnv;
@@ -379,6 +382,7 @@ export class AppManager {
       essential: plan.essential,
       enabled: true,
       account: plan.account,
+      tokenEnv: plan.tokenEnv,
       settings: plan.settings,
       permissions: plan.permissions,
       directory: appDirectory,

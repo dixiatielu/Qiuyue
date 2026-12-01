@@ -1801,3 +1801,137 @@ test('buggy catalog.conversation() callback is caught defensively in chatTarget 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('AppContext exposes per-instance tokenEnv for multi-instance and singleton apps', async () => {
+  const dir = makeTempDir();
+  const store = new Store(':memory:');
+  try {
+    const seen = new Map<string, { tokenEnv: string | undefined; secret: string | undefined }>();
+
+    const discordApp: BuiltinAppRegistration = {
+      manifest: {
+        id: 'discord',
+        apiVersion: 3,
+        traits: {
+          multiInstance: true,
+          reload: 'restart',
+          account: {
+            platform: 'discord',
+            accountIdPattern: '^[0-9]{17,20}$',
+            required: true,
+            defaultTokenEnv: 'DISCORD_TOKEN',
+          },
+        },
+      },
+      definition: defineApp({
+        id: 'discord',
+        apiVersion: 3,
+        traits: {
+          multiInstance: true,
+          reload: 'restart',
+          account: {
+            platform: 'discord',
+            accountIdPattern: '^[0-9]{17,20}$',
+            required: true,
+            defaultTokenEnv: 'DISCORD_TOKEN',
+          },
+        },
+        setup(ctx) {
+          seen.set(ctx.instanceId, {
+            tokenEnv: ctx.tokenEnv,
+            secret: ctx.tokenEnv ? ctx.credential(ctx.tokenEnv) : undefined,
+          });
+        },
+      }),
+    };
+
+    const drawingApp: BuiltinAppRegistration = {
+      manifest: {
+        id: 'drawing',
+        apiVersion: 3,
+        traits: { multiInstance: false, reload: 'hot' },
+      },
+      definition: defineApp({
+        id: 'drawing',
+        apiVersion: 3,
+        traits: { multiInstance: false, reload: 'hot' },
+        setup(ctx) {
+          seen.set(ctx.instanceId, {
+            tokenEnv: ctx.tokenEnv,
+            secret: ctx.tokenEnv ? ctx.credential(ctx.tokenEnv) : undefined,
+          });
+        },
+      }),
+    };
+
+    const webSearchApp: BuiltinAppRegistration = {
+      manifest: {
+        id: 'web-search',
+        apiVersion: 3,
+        traits: { multiInstance: false, reload: 'hot' },
+      },
+      definition: defineApp({
+        id: 'web-search',
+        apiVersion: 3,
+        traits: { multiInstance: false, reload: 'hot' },
+        setup(ctx) {
+          seen.set(ctx.instanceId, {
+            tokenEnv: ctx.tokenEnv,
+            secret: ctx.tokenEnv ? ctx.credential(ctx.tokenEnv) : undefined,
+          });
+        },
+      }),
+    };
+
+    const secrets: Record<string, string> = {
+      DISCORD_TOKEN: 'secret-discord-main',
+      DISCORD_ALT_TOKEN: 'secret-discord-alt',
+      DRAWING_KEY: 'secret-drawing-1',
+      DRAWING_KEY_V2: 'secret-drawing-2',
+    };
+
+    const registry = new AppRegistry({ builtins: [discordApp, drawingApp, webSearchApp] });
+    const host = new AppHost();
+    let cfg: AppsRuntimeConfig = {
+      appsDirectory: join(dir, 'apps'),
+      appsDataDirectory: join(dir, 'data'),
+      appReloadTimeoutMs: 5000,
+      apps: {
+        discord_main: { app: 'discord', accountId: '123456789012345678' },
+        discord_alt: { app: 'discord', accountId: '987654321098765432', tokenEnv: 'DISCORD_ALT_TOKEN' },
+        drawing: { enabled: true, tokenEnv: 'DRAWING_KEY' },
+        'web-search': true,
+      },
+    };
+    const manager = new AppManager({
+      config: structuredClone(cfg),
+      registry,
+      host,
+      store,
+      credential: name => secrets[name],
+      readConfig: () => structuredClone(cfg),
+      readCredentials: () => name => secrets[name],
+    });
+
+    try {
+      await manager.start();
+      assert.deepEqual(seen.get('discord_main'), { tokenEnv: 'DISCORD_TOKEN', secret: 'secret-discord-main' });
+      assert.deepEqual(seen.get('discord_alt'), { tokenEnv: 'DISCORD_ALT_TOKEN', secret: 'secret-discord-alt' });
+      assert.deepEqual(seen.get('drawing'), { tokenEnv: 'DRAWING_KEY', secret: 'secret-drawing-1' });
+      assert.deepEqual(seen.get('web-search'), { tokenEnv: undefined, secret: undefined });
+
+      // Changing tokenEnv on a hot-reloadable singleton triggers pending & updates ctx.tokenEnv on reload
+      cfg = structuredClone(cfg);
+      cfg.apps.drawing = { enabled: true, tokenEnv: 'DRAWING_KEY_V2' };
+      assert.equal(manager.list().find(i => i.instanceId === 'drawing')?.pending, true);
+      const reloadRes = await manager.reload('drawing');
+      assert.equal(reloadRes.status, 'done');
+      assert.deepEqual(seen.get('drawing'), { tokenEnv: 'DRAWING_KEY_V2', secret: 'secret-drawing-2' });
+    } finally {
+      await manager.stop();
+    }
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

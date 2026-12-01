@@ -134,6 +134,7 @@ export interface CreateAppInstanceOptions {
   readonly essential?: boolean;
   readonly enabled?: boolean;
   readonly account?: AppAccount;
+  readonly tokenEnv?: string;
   readonly settings: Record<string, unknown>;
   readonly permissions?: AppPermissions;
   readonly directory: string;
@@ -269,6 +270,7 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
   const traits = options.traits ?? resolveAppTraits(definition);
   const essential = options.essential ?? traits.essential;
   const enabled = options.enabled ?? true;
+  const tokenEnv = options.tokenEnv ?? traits.account?.defaultTokenEnv;
   const permissions = normalizeToolPermissions(options.permissions);
   const frozenPermissions: Readonly<AppPermissions> = Object.freeze({
     allow: permissions.allow === '*' ? '*' : Object.freeze([...permissions.allow]),
@@ -395,6 +397,7 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
     appId: definition.id,
     instanceId,
     ...(account ? { account } : {}),
+    ...(tokenEnv !== undefined ? { tokenEnv } : {}),
     settings: Object.freeze(structuredClone(options.settings)),
     permissions: frozenPermissions,
     directory,

@@ -341,6 +341,7 @@ export interface AppContext {
   readonly appId: string;
   readonly instanceId: string;
   readonly account?: AppAccount;
+  readonly tokenEnv?: string;
   readonly settings: Readonly<Record<string, any>>;
   readonly permissions: Readonly<AppPermissions>;
   readonly directory: string;
