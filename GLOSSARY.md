@@ -200,25 +200,25 @@ _Avoid_: disabling autonomous life mode, deleting memory, leaving a group
 A request made by someone in a group or private chat that the digital life decides how to handle, including the operator's ordinary statements in those settings.
 _Avoid_: an automatically effective management command
 
-**Platform Account**:
-An identity through which the Agent participates in a platform. One Agent may use several platform accounts while retaining one persona, memory, and continuing state.
-_Avoid_: a separate Agent per account, transport identity
+**App**:
+A self-contained platform or capability package installed for the digital life, supplying its tools, observations, media hooks, and lifecycle work under one contract. Built-in apps and operator-installed external apps follow the same contract with no privilege distinction, expressing operational differences through declarative traits rather than separate runtime categories.
+_Avoid_: platform adapter, plugin, built-in driver, a model tool
 
-**Platform Adapter**:
-The part of the program through which a platform account is reached. It offers the platform's native operations as tools and publishes its events; replacing one does not change who the Agent or its contacts are.
-_Avoid_: platform account, a plugin for one feature
+**App Instance**:
+A named configuration and running entity of an App. A multi-instance App may run several independent accounts or endpoints at once under separate instance identities and tool namespaces; a singleton App has one instance identified by its App ID.
+_Avoid_: adapter instance, platform account, a separate Agent
+
+**Platform Account**:
+An external platform identity—across chat or online-life platforms—carried by an App Instance that declares the `account` trait. One Agent may participate through several platform accounts while retaining one persona, memory, and continuing state, and switching to another App implementation for the same platform does not change who the Agent or its contacts are.
+_Avoid_: a separate Agent per account, transport identity, app instance
 
 **Deferred Tool**:
 A tool the instructions list by name and what it does, and that is declared to the model once it asks for it. It is enabled like any other and, once loaded, called by its own name; deferral changes what each model call carries, not what the Agent may do.
 _Avoid_: disabled tool, unlocked tool, hidden tool
 
-**Plugin**:
-A capability added to the digital life as one unit: its tools, what it adds to observations, and its background work. Built-in plugins ship with the program; user plugins live in the operator's plugin directory and reload between thoughts.
-_Avoid_: a model tool, platform adapter
-
 **Conversation**:
-A social setting in which messages and other interactions take place, identified within a platform account. A conversation can be a private chat, group, channel, or thread; changing the program used to access it does not create a new social setting.
-_Avoid_: model session, adapter instance
+A social setting in which messages and other interactions take place, identified within a platform account. A conversation can be a private chat, group, channel, or thread; changing the App used to access it does not create a new social setting.
+_Avoid_: model session, app instance
 
 **Conversation Policy**:
 An operator-configured boundary (`normal`, `addressed-only`, or `observe-only`) for a canonical conversation or pattern, together with optional ignored actor references. Events in constrained conversations remain perceived and persisted, while unaddressed chatter does not wake thinking and outgoing social actions are blocked in `observe-only` settings without altering the core persona.
