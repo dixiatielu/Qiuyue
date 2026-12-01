@@ -1,0 +1,189 @@
+{
+  "source": {
+    "name": "Bilibili App",
+    "version": "1.0.0",
+    "license": "MIT"
+  },
+  "frequent": [
+    "browse",
+    "following",
+    "read",
+    "history",
+    "keep",
+    "like",
+    "share"
+  ],
+  "actions": [
+    {
+      "name": "browse",
+      "category": "discovery",
+      "summary": "Search Bilibili videos by query or browse generic popular videos (previews only).",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "following",
+      "category": "discovery",
+      "summary": "Check recent videos posted by Bilibili creators you follow (requires login cookie).",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "offset": {
+            "type": "string",
+            "pattern": "^\\d{1,32}$",
+            "description": "Optional pagination cursor returned as nextOffset by a previous following call"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "read",
+      "category": "reading",
+      "summary": "Read a Bilibili video's description, subtitles, and sampled comments by BV/av ID, URL, or b23.tv link.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "input": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "An item ID or platform URL"
+          },
+          "restart": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "input"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "history",
+      "category": "reading",
+      "summary": "Browse local Bilibili reading history or cached favorites with reading cursors and last confirmed states.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "savedOnly": {
+            "type": "boolean"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "keep",
+      "category": "interactions",
+      "summary": "Favorite or unfavorite a discovered Bilibili video on the logged-in account.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "saved": {
+            "type": "boolean"
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 1000
+          }
+        },
+        "required": [
+          "id",
+          "saved"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "like",
+      "category": "interactions",
+      "summary": "Like or unlike a discovered Bilibili video on the logged-in account.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "liked": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "liked"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "share",
+      "category": "sharing",
+      "summary": "Share a Bilibili video into a QQ group or private chat as a signed mini-app card.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "input": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "Bilibili BV/av ID, video URL, or b23.tv link"
+          },
+          "group_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Target QQ group ID; specify exactly one of group_id or user_id"
+          },
+          "user_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Target QQ friend user ID; specify exactly one of group_id or user_id"
+          },
+          "instance": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "QQ app instance ID (optional when only one QQ app instance can send the share)"
+          }
+        },
+        "required": [
+          "input"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

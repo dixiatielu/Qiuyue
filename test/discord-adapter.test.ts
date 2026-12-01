@@ -6,22 +6,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { WebSocketServer, type WebSocket as WsSocket } from 'ws';
+import { defineApp } from '../src/app-sdk.js';
+import { AppHost } from '../src/app-host.js';
+import { AppManager, type AppInstanceConfig } from '../src/app-manager.js';
+import { AppRegistry, type BuiltinAppRegistration } from '../src/app-registry.js';
 import {
   DISCORD_API_VERSION,
   DISCORD_FREQUENT_OPERATIONS,
+  DISCORD_MANIFEST,
   DISCORD_OPERATIONS,
-  discordAdapter,
-  type DiscordSettings,
-} from '../packages/discord/index.js';
-import { nativeAdapterPlugin } from '../src/adapters/native.js';
+  createDiscordRegistration,
+  type DiscordAppDeps,
+} from '../src/apps/discord/index.js';
 import { projectActionDisplay, projectEventDisplay } from '../src/display-message.js';
-import { PluginHost, type LifePlugin } from '../src/plugins.js';
-import { loadUserPlugin } from '../src/plugin-loader.js';
-import { inspectPluginManifests, pluginCredentialReferences } from '../src/plugin-manifest.js';
 import { Store } from '../src/store.js';
 import { ToolRuntime, type ThoughtContext } from '../src/tool-runtime.js';
-import { installPackagedPlugin } from './packaged-plugins.js';
-import { config } from './helpers.js';
+import { makeAppTestConfig } from './packaged-apps.js';
 
 const BOT_ID = '112233445566778899';
 const BOT_TOKEN = 'MTExMjIyMzMz.FAKE_DISCORD_TOKEN.SECRET_SIG';
@@ -200,34 +200,65 @@ async function createMockDiscordServer(t: TestContext) {
   };
 }
 
-function baseSettings(mock: { apiBaseUrl: string; gatewayUrl: string }, overrides: Partial<DiscordSettings> = {}): DiscordSettings {
-  return {
-    instance: 'discord_main',
-    accountId: BOT_ID,
-    tokenEnv: 'DISCORD_BOT_TOKEN',
-    apiBaseUrl: mock.apiBaseUrl,
-    gatewayUrl: mock.gatewayUrl,
-    intents: 65025,
-    allowGuildIds: [],
-    denyTools: [],
-    maxFileBytes: 25_000_000,
-    ...overrides,
-  };
-}
-
-function bindHost(store: Store, host: PluginHost) {
-  const cfg = config();
-  cfg.adapters = [];
+function makeDiscordHarness(
+  store: Store,
+  mock: { apiBaseUrl: string; gatewayUrl: string },
+  options: {
+    token?: string;
+    instanceConfig?: Partial<AppInstanceConfig>;
+    settings?: Record<string, unknown>;
+    deps?: DiscordAppDeps;
+    extraBuiltins?: BuiltinAppRegistration[];
+    extraApps?: Record<string, AppInstanceConfig>;
+  } = {},
+) {
+  const cfg = makeAppTestConfig({
+    apps: {
+      discord_main: {
+        app: 'discord',
+        enabled: true,
+        accountId: BOT_ID,
+        tokenEnv: 'DISCORD_BOT_TOKEN',
+        ...options.instanceConfig,
+        settings: {
+          apiBaseUrl: mock.apiBaseUrl,
+          gatewayUrl: mock.gatewayUrl,
+          intents: 65025,
+          allowGuildIds: [],
+          maxFileBytes: 25_000_000,
+          ...options.settings,
+        },
+      },
+      ...options.extraApps,
+    },
+  });
+  const registry = new AppRegistry({
+    builtins: [
+      createDiscordRegistration({ store, ...options.deps }),
+      ...(options.extraBuiltins ?? []),
+    ],
+  });
+  const host = new AppHost();
+  const manager = new AppManager({
+    config: cfg,
+    registry,
+    host,
+    store,
+    credential: name => (name === 'DISCORD_BOT_TOKEN' ? options.token : undefined),
+  });
   const thought: ThoughtContext = { generation: store.settings().generation, sources: new Set(), triggers: new Set(), lifeOnly: false };
-  const runtime = new ToolRuntime(cfg, store, () => thought, host);
-  const tools = host.bind(runtime)([]);
-  const run = async (name: string, args: Record<string, unknown> = {}) => {
-    const tool = tools.find(item => item.name === name);
-    assert.ok(tool, `tool ${name} not found`);
-    const res = await tool.execute('test', args);
-    return JSON.parse((res.content[0] as { text: string }).text);
+  const bind = () => {
+    const runtime = new ToolRuntime(cfg as any, store, () => thought, host);
+    const tools = host.bind(runtime)([]);
+    const run = async (name: string, args: Record<string, unknown> = {}) => {
+      const tool = tools.find(item => item.name === name);
+      assert.ok(tool, `tool ${name} not found`);
+      const res = await tool.execute('test', args);
+      return JSON.parse((res.content[0] as { text: string }).text);
+    };
+    return { run, tools, thought, runtime };
   };
-  return { run, tools, thought, runtime };
+  return { cfg, registry, host, manager, bind };
 }
 
 function allEvents(store: Store) {
@@ -243,44 +274,46 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3000) {
   }
 }
 
-test('Discord adapter verifies bot identity via GET /users/@me and Gateway READY before allowing dispatch', async t => {
+test('built-in Discord app verifies bot identity via GET /users/@me and Gateway READY before allowing dispatch', async t => {
   const mock = await createMockDiscordServer(t);
   const store = new Store(':memory:');
   t.after(() => store.close());
 
   // Missing token fails cleanly.
-  const noTokenHost = new PluginHost([nativeAdapterPlugin(discordAdapter(baseSettings(mock), () => undefined), store)]);
-  await assert.rejects(noTokenHost.start(), /DISCORD_BOT_TOKEN/);
-  await noTokenHost.stop();
+  const noToken = makeDiscordHarness(store, mock, { token: undefined });
+  await assert.rejects(noToken.manager.start(), /DISCORD_BOT_TOKEN/);
+  await noToken.manager.stop();
 
   // Mismatched /users/@me ID fails startup.
   mock.state.meId = '999999999999999999';
-  const badMeHost = new PluginHost([nativeAdapterPlugin(discordAdapter(baseSettings(mock), () => BOT_TOKEN), store)]);
-  await assert.rejects(badMeHost.start(), /does not match configured accountId/);
-  await badMeHost.stop();
+  const badMe = makeDiscordHarness(store, mock, { token: BOT_TOKEN });
+  await assert.rejects(badMe.manager.start(), /does not match configured accountId/);
+  await badMe.manager.stop();
   mock.state.meId = BOT_ID;
 
   // Mismatched Gateway READY user ID fails startup.
   mock.state.readyUserId = '888888888888888888';
-  const badReadyHost = new PluginHost([nativeAdapterPlugin(discordAdapter(baseSettings(mock), () => BOT_TOKEN), store)]);
-  await assert.rejects(badReadyHost.start(), /READY user.*does not match/);
-  await badReadyHost.stop();
+  const badReady = makeDiscordHarness(store, mock, { token: BOT_TOKEN });
+  await assert.rejects(badReady.manager.start(), /READY user.*does not match/);
+  await badReady.manager.stop();
   mock.state.readyUserId = BOT_ID;
 
   // Fatal close code 4004 fails without leaking bot token.
   mock.state.closeCodeOnIdentify = 4004;
-  const authFailHost = new PluginHost([nativeAdapterPlugin(discordAdapter(baseSettings(mock), () => BOT_TOKEN), store)]);
-  await assert.rejects(authFailHost.start(), error => /4004/.test(String(error)) && !String(error).includes(BOT_TOKEN));
-  await authFailHost.stop();
+  const authFail = makeDiscordHarness(store, mock, { token: BOT_TOKEN });
+  await assert.rejects(authFail.manager.start(), error => /4004/.test(String(error)) && !String(error).includes(BOT_TOKEN));
+  await authFail.manager.stop();
 });
 
-test('Discord gateway lifecycle: HELLO, IDENTIFY, HEARTBEAT, RECONNECT/RESUME, INVALID_SESSION, and clean shutdown', async t => {
+test('built-in Discord gateway lifecycle: HELLO, IDENTIFY, HEARTBEAT, RECONNECT/RESUME, INVALID_SESSION, and clean shutdown', async t => {
   const mock = await createMockDiscordServer(t);
   const store = new Store(':memory:');
-  const adapter = discordAdapter(baseSettings(mock), () => BOT_TOKEN, { reconnectBaseDelayMs: 25 });
-  const host = new PluginHost([nativeAdapterPlugin(adapter, store)]);
+  const harness = makeDiscordHarness(store, mock, {
+    token: BOT_TOKEN,
+    deps: { reconnectBaseDelayMs: 25 },
+  });
   try {
-    await host.start();
+    await harness.manager.start();
     const identify = mock.wsReceived.find(frame => frame.op === 2);
     assert.ok(identify);
     assert.equal(identify.d.token, BOT_TOKEN);
@@ -311,29 +344,29 @@ test('Discord gateway lifecycle: HELLO, IDENTIFY, HEARTBEAT, RECONNECT/RESUME, I
       assert.equal(mock.wsReceived.filter(frame => frame.op === 6).length, resumesBeforeClose, `close code ${closeCode} must not send RESUME`);
     }
   } finally {
-    await host.stop();
+    await harness.manager.stop();
     await waitFor(() => mock.sockets.size === 0);
     store.close();
   }
 });
 
-test('Discord events map canonical conversations, addressing, ambient/ephemeral flags, guild allowlist, display, and media', async t => {
+test('built-in Discord events map canonical conversations, addressing, ambient/ephemeral flags, guild allowlist, display, and media', async t => {
   const mock = await createMockDiscordServer(t);
   const store = new Store(':memory:');
-  const adapter = discordAdapter(baseSettings(mock, { allowGuildIds: ['1001'] }), () => BOT_TOKEN);
-  const host = new PluginHost([nativeAdapterPlugin(adapter, store)]);
+  const harness = makeDiscordHarness(store, mock, {
+    token: BOT_TOKEN,
+    settings: { allowGuildIds: ['1001'] },
+  });
   try {
-    const h = bindHost(store, host);
-    await host.start();
+    await harness.manager.start();
+    const h = harness.bind();
 
-    // Register guild channel and thread metadata.
     mock.dispatch('GUILD_CREATE', {
       id: '1001',
       channels: [{ id: '2001', type: 0, name: 'general' }],
       threads: [{ id: '3001', type: 11, name: 'sketch-thread' }],
     });
 
-    // Send a bot message first so replies to it are recognized as addressed even without referenced_message.
     const sent = await h.run('discord_main__createMessage', { channel_id: '2001', content: 'Hi everyone' });
     assert.equal(sent.outcome.status, 'success');
     const botMsgId = sent.outcome.result.id as string;
@@ -398,13 +431,13 @@ test('Discord events map canonical conversations, addressing, ambient/ephemeral 
     assert.equal(m1.source?.attention, 'normal');
 
     // Media hook exposes only Discord CDN attachments and labels voice messages as voice.
-    const media = host.media(m1);
+    const media = harness.host.media(m1);
     assert.equal(media.length, 1);
     assert.equal(media[0]!.kind, 'voice');
     assert.equal(media[0]!.seconds, 5);
 
     // Display projector renders structured incoming & outgoing Discord messages.
-    const projectedIn = projectEventDisplay(m1, host.displayProjectors());
+    const projectedIn = projectEventDisplay(m1, harness.host.displayProjectors());
     assert.equal(projectedIn.sender, 'AliceNick');
     assert.equal(projectedIn.sourceName, 'general');
     assert.equal(projectedIn.message?.direction, 'incoming');
@@ -435,16 +468,16 @@ test('Discord events map canonical conversations, addressing, ambient/ephemeral 
     assert.equal(typing.source?.ephemeral, true);
 
     const sentAction = store.actions().find(a => a.kind === 'discord_main__createMessage')!;
-    const projectedOut = projectActionDisplay(sentAction, host.displayProjectors());
+    const projectedOut = projectActionDisplay(sentAction, harness.host.displayProjectors());
     assert.equal(projectedOut.message?.direction, 'outgoing');
     assert.equal(projectedOut.message?.parts[0]?.text, 'Hi everyone');
   } finally {
-    await host.stop();
+    await harness.manager.stop();
     store.close();
   }
 });
 
-test('Discord REST v10 catalog, multipart drawing:<uuid> uploads, and ADR-0008 failed vs unknown classification', async t => {
+test('built-in Discord REST v10 catalog, multipart drawing:<uuid> uploads, and ADR-0008 failed vs unknown classification', async t => {
   const mock = await createMockDiscordServer(t);
   const store = new Store(':memory:');
   const dir = mkdtempSync(join(tmpdir(), 'qiuyue-discord-upload-'));
@@ -452,21 +485,29 @@ test('Discord REST v10 catalog, multipart drawing:<uuid> uploads, and ADR-0008 f
   const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
   writeFileSync(drawingPath, pngBytes);
 
-  // Lightweight drawing resolver plugin exercising encodeMedia on the Discord adapter.
+  // Lightweight media resolver App exercising encodeMedia on the built-in Discord App.
   const fakeDrawingId = 'drawing:11111111-2222-3333-4444-555555555555';
-  const drawingPlugin: LifePlugin = {
-    id: 'test-drawing-resolver',
-    tools: () => [],
-    resolveMedia: value => value === fakeDrawingId
-      ? { data: pngBytes, mimeType: 'image/png', path: drawingPath, filename: 'sketch.png' }
-      : undefined,
+  const resolverReg: BuiltinAppRegistration = {
+    manifest: { id: 'test-drawing-resolver', apiVersion: 3, traits: { multiInstance: false, reload: 'hot', essential: false } },
+    definition: defineApp({
+      id: 'test-drawing-resolver',
+      apiVersion: 3,
+      setup(ctx) {
+        ctx.resolveMedia(value => (value === fakeDrawingId
+          ? { data: pngBytes, mimeType: 'image/png', path: drawingPath, filename: 'sketch.png' }
+          : undefined));
+      },
+    }),
   };
 
-  const adapterPlugin = nativeAdapterPlugin(discordAdapter(baseSettings(mock), () => BOT_TOKEN), store);
-  const host = new PluginHost([drawingPlugin, adapterPlugin]);
+  const harness = makeDiscordHarness(store, mock, {
+    token: BOT_TOKEN,
+    extraBuiltins: [resolverReg],
+    extraApps: { 'test-drawing-resolver': { app: 'test-drawing-resolver', enabled: true } },
+  });
   try {
-    const h = bindHost(store, host);
-    await host.start();
+    await harness.manager.start();
+    const h = harness.bind();
 
     // Verify frequent vs deferred split (ADR-0023) and reviewTools (readOnly only).
     assert.equal(h.tools.length, DISCORD_OPERATIONS.length);
@@ -477,10 +518,10 @@ test('Discord REST v10 catalog, multipart drawing:<uuid> uploads, and ADR-0008 f
     }
     const bulkDelete = h.tools.find(item => item.name === 'discord_main__bulkDeleteMessages') as { defer?: boolean };
     assert.equal(bulkDelete.defer, true, 'non-frequent operation should be deferred');
-    assert.ok(adapterPlugin.reviewTools?.includes('discord_main__getChannelMessages'));
-    assert.ok(!adapterPlugin.reviewTools?.includes('discord_main__createMessage'));
-    assert.equal(host.endsThought('discord_main__createMessage', { outcome: 'success' }), true);
-    assert.equal(host.endsThought('discord_main__createMessage', { outcome: 'failed' }), false);
+    assert.equal(harness.host.reviewAllowed('discord_main__getChannelMessages'), true);
+    assert.equal(harness.host.reviewAllowed('discord_main__createMessage'), false);
+    assert.equal(harness.host.endsThought('discord_main__createMessage', { outcome: 'success' }), true);
+    assert.equal(harness.host.endsThought('discord_main__createMessage', { outcome: 'failed' }), false);
 
     // Read-only query records experience provenance.
     const history = await h.run('discord_main__getChannelMessages', { channel_id: '555', limit: 10 });
@@ -498,7 +539,7 @@ test('Discord REST v10 catalog, multipart drawing:<uuid> uploads, and ADR-0008 f
     assert.equal(deleted.outcome.status, 'success');
     assert.equal(mock.restRequests.at(-1)!.headers['x-audit-log-reason'], 'cleanup%20test');
 
-    // Multipart upload via drawing:<uuid> -> encodeMedia -> FormData with payload_json + files[0].
+    // Multipart upload via drawing:<uuid> -> resolveMedia -> Discord encodeMedia -> FormData with payload_json + files[0].
     const uploaded = await h.run('discord_main__createMessage', {
       channel_id: '555',
       content: 'Here is my sketch',
@@ -544,83 +585,60 @@ test('Discord REST v10 catalog, multipart drawing:<uuid> uploads, and ADR-0008 f
     assert.equal(dropped.outcome.status, 'unknown');
     assert.ok(!JSON.stringify(store.actions()).includes(BOT_TOKEN));
   } finally {
-    await host.stop();
+    await harness.manager.stop();
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('packaged Discord plugin builds cleanly with packages/build.mjs, exposes manifest/credential metadata, and runs end-to-end', async t => {
+test('built-in Discord app exposes static SDK v3 manifest/catalog/credentials, enforces tools.deny, and gates hot reload', async t => {
   const mock = await createMockDiscordServer(t);
-  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-discord-pkg-'));
   const store = new Store(':memory:');
-  const cfg = config();
-  cfg.extensions.directory = join(dir, 'plugins');
-  cfg.extensions.dataDirectory = join(dir, 'data');
-  cfg.extensions.settings.discord = {
-    instance: 'discord_main',
-    accountId: BOT_ID,
-    tokenEnv: 'DISCORD_BOT_TOKEN',
-    apiBaseUrl: mock.apiBaseUrl,
-    gatewayUrl: mock.gatewayUrl,
-    denyTools: ['bulkDeleteMessages', 'executeWebhook'],
-  };
-  cfg.plugins.discord = true;
-  await installPackagedPlugin(cfg.extensions.directory, 'discord');
+  const harness = makeDiscordHarness(store, mock, {
+    token: BOT_TOKEN,
+    instanceConfig: {
+      tools: { allow: '*', deny: ['bulkDeleteMessages', 'executeWebhook'] },
+    },
+  });
 
-  const inspected = inspectPluginManifests(cfg.extensions.directory);
-  assert.equal(inspected.metadata.discord?.defaultEnabled, false);
-  assert.equal(inspected.metadata.discord?.apiVersion, 2);
-  assert.deepEqual(pluginCredentialReferences(cfg.extensions), [{ name: 'DISCORD_BOT_TOKEN', plugin: 'discord' }]);
+  // Static ADR-0020 registry inspection (built-in Discord follows the exact same contract as external Apps).
+  const entry = harness.registry.get('discord');
+  assert.ok(entry);
+  assert.equal(entry.origin, 'builtin');
+  assert.equal(entry.manifest.apiVersion, 3);
+  assert.equal(entry.manifest.defaultEnabled, false);
+  assert.equal(entry.traits.multiInstance, true);
+  assert.equal(entry.traits.reload, 'restart');
+  assert.equal(entry.traits.essential, true);
+  assert.equal(DISCORD_MANIFEST.apiVersionLabel, DISCORD_API_VERSION);
+  assert.equal(DISCORD_API_VERSION, 'discord-rest-v10');
+  assert.equal(harness.registry.catalog('discord')?.actions.length, DISCORD_OPERATIONS.length);
+  assert.ok(harness.registry.credentialReferences().some(ref => ref.appId === 'discord' && ref.name === 'DISCORD_BOT_TOKEN'));
 
-  const loaded = await loadUserPlugin('discord', cfg, store, name => name === 'DISCORD_BOT_TOKEN' ? BOT_TOKEN : undefined, AbortSignal.timeout(5000));
-  assert.equal(loaded.plugin.requiresRestart, true, 'platform adapter plugins must require restart');
-  const host = new PluginHost([loaded.plugin]);
   try {
-    const h = bindHost(store, host);
-    await host.start();
+    await harness.manager.start();
+    const h = harness.bind();
+
+    // reload: 'restart' refuses hot reload cleanly.
+    const reload = await harness.manager.reload('discord_main');
+    assert.equal(reload.status, 'restart_required');
+    assert.equal(reload.restartRequired, true);
+    assert.deepEqual(reload.skippedRestartRequired, ['discord_main']);
 
     assert.ok(h.tools.some(tool => tool.name === 'discord_main__createMessage'));
     assert.ok(!h.tools.some(tool => tool.name === 'discord_main__bulkDeleteMessages'));
     assert.ok(!h.tools.some(tool => tool.name === 'discord_main__executeWebhook'));
 
     mock.dispatch('MESSAGE_CREATE', {
-      id: 'pkg_m1', channel_id: '6001', content: 'ping from packaged test',
+      id: 'pkg_m1', channel_id: '6001', content: 'ping from built-in test',
       author: { id: '5001', username: 'tester' },
     });
     await waitFor(() => allEvents(store).some(ev => ev.source?.messageId === 'pkg_m1'));
     const reply = await h.run('discord_main__createMessage', { channel_id: '6001', content: 'pong!' });
     assert.equal(reply.outcome.status, 'success');
-    assert.equal(loaded.plugin.nativeActions?.accounts?.[0]?.platform, 'discord');
-    assert.equal(DISCORD_API_VERSION, 'discord-rest-v10');
-
-    // Bundled plugin ADR-0008 classification across esbuild realm boundary:
-    // pre-dispatch failure and 4xx rejection map to 'failed', while 5xx and dropped connections remain 'unknown'.
-    const countBeforeMissing = mock.restRequests.length;
-    const pkgMissing = await h.run('discord_main__createMessage', { channel_id: '6001', files: [{ file: join(dir, 'missing.png') }] });
-    assert.equal(pkgMissing.outcome.status, 'failed');
-    assert.equal(mock.restRequests.length, countBeforeMissing);
-
-    mock.state.restOverride = () => ({ status: 403, body: { code: 50013, message: `Missing Permissions (${BOT_TOKEN})` } });
-    const pkg403 = await h.run('discord_main__createMessage', { channel_id: '6001', content: 'bundled-403' });
-    assert.equal(pkg403.outcome.status, 'failed');
-    assert.equal((pkg403.outcome.result as { status?: number })?.status, 403);
-    assert.ok(!JSON.stringify(pkg403).includes(BOT_TOKEN));
-
-    mock.state.restOverride = () => ({ status: 503, body: { message: 'Upstream Down' } });
-    const countBefore503 = mock.restRequests.length;
-    const pkg503 = await h.run('discord_main__createMessage', { channel_id: '6001', content: 'bundled-503' });
-    assert.equal(pkg503.outcome.status, 'unknown');
-    const pkg503Retry = await h.run('discord_main__createMessage', { channel_id: '6001', content: 'bundled-503' });
-    assert.equal(pkg503Retry.reused, true);
-    assert.equal(mock.restRequests.length, countBefore503 + 1);
-
-    mock.state.restOverride = () => ({ status: 0, drop: true });
-    const pkgDropped = await h.run('discord_main__createMessage', { channel_id: '6001', content: 'bundled-drop' });
-    assert.equal(pkgDropped.outcome.status, 'unknown');
+    assert.equal(harness.host.listInstances({ platform: 'discord' })[0]?.accountId, BOT_ID);
   } finally {
-    await host.stop();
+    await harness.manager.stop();
     store.close();
-    rmSync(dir, { recursive: true, force: true });
   }
 });

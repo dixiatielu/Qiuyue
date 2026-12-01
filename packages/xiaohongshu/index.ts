@@ -1,7 +1,26 @@
 import { isIP } from 'node:net';
-import type { MediaLocation, PluginContext, PluginDefinition, PluginCall } from '../../src/plugin-sdk.js';
-import metadata from './plugin.json' with { type: 'json' };
-import { registerOnlineReading, PlatformNetwork, ReadingHistory, canShareInQq, qqShareChat, qqShareParameters, qqShareTarget, type PluginStorage, type NetworkSettings, type OnlineReader, type QqShareArgs, type ReadingEntry, type ReadingItem } from '../online-reading/index.js';
+import { defineApp, type AppCall, type AppContext, type AppManifest, type MediaLocation } from '../../src/app-sdk.js';
+import manifestJson from './app.json' with { type: 'json' };
+import {
+  registerOnlineReading,
+  PlatformNetwork,
+  ReadingHistory,
+  canShareInQq,
+  qqShareChat,
+  qqShareParameters,
+  qqShareTarget,
+  resolveCredentialEnv,
+  type AppStorage,
+  type NetworkSettings,
+  type OnlineReader,
+  type QqShareArgs,
+  type ReadingEntry,
+  type ReadingItem,
+} from '../online-reading/index.js';
+
+const manifest = manifestJson as AppManifest;
+const DEFAULT_TOKEN_ENV = 'XIAOHONGSHU_TOKEN';
+
 const text = (value: unknown, max = 1000) => String(value ?? '').slice(0, max);
 const idPattern = /^[a-f\d]{24}$/i;
 const shortLinkPath = /^\/[A-Za-z0-9/_-]{1,128}$/;
@@ -80,7 +99,13 @@ export class XiaohongshuReader implements OnlineReader {
   private history: ReadingHistory;
   private loggedInUntil = 0;
   private base: string;
-  constructor(private network: PlatformNetwork, storage: PluginStorage, baseUrl: string, private token: () => string | undefined) {
+  constructor(
+    private network: PlatformNetwork,
+    storage: AppStorage,
+    baseUrl: string,
+    private token: () => string | undefined,
+    private browseToolName = 'browse',
+  ) {
     const url = new URL(baseUrl);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('xiaohongshu.baseUrl must be an HTTP/HTTPS service URL without credentials, query or fragment.');
     this.base = url.href.replace(/\/$/, ''); this.history = new ReadingHistory(storage);
@@ -154,7 +179,7 @@ export class XiaohongshuReader implements OnlineReader {
     const notes = data.feeds.filter((entry: any) => entry.modelType === 'note' && entry.noteCard);
     return { items: notes.slice(0, 10).map((entry: any) => this.item(entry.id, entry.noteCard, entry.xsecToken)), more: false, mode: query ? 'search sample' : 'recommendation sample' };
   }
-  async favorite(item: ReadingEntry, saved: boolean, call: PluginCall) {
+  async favorite(item: ReadingEntry, saved: boolean, call: AppCall) {
     const token = item.locator?.token;
     if (!token) throw new Error('Discover this note again to obtain its current access token before favoriting.');
     await this.login(call.signal);
@@ -166,7 +191,7 @@ export class XiaohongshuReader implements OnlineReader {
     // As with likes, a reused success receipt may predate a later removal.
     return { confirmed: action.outcome.status === 'success' && !action.reused, saved, action };
   }
-  async like(item: ReadingEntry, liked: boolean, call: PluginCall) {
+  async like(item: ReadingEntry, liked: boolean, call: AppCall) {
     const token = item.locator?.token;
     if (!token) throw new Error('Discover this note again to obtain its current access token before liking.');
     await this.login(call.signal);
@@ -190,15 +215,15 @@ export class XiaohongshuReader implements OnlineReader {
    * Send a note into a QQ chat as someone sharing it does: its share link, alone in a message. There is no card to sign
    * from a desktop QQ account, and what she says of it is a message of her own.
    */
-  async share(args: { id: string } & QqShareArgs, call: PluginCall) {
-    const { instance, operation, target, chat } = qqShareTarget(call.adapters, args);
+  async share(args: { id: string } & QqShareArgs, call: AppCall) {
+    const { instance, operation, target, chat } = qqShareTarget(call.apps, args);
     const reference = await this.resolveReference(args.id, call.signal);
     const entry = this.history.get(reference.id);
     const token = reference.token || entry?.locator?.token;
-    if (!token) throw new Error('This note needs a current access token to open for others. Find it again with xhs_browse before sharing.');
+    if (!token) throw new Error(`This note needs a current access token to open for others. Find it again with ${this.browseToolName} before sharing.`);
     const source = reference.source || entry?.locator?.source || 'pc_share';
     const url = xiaohongshuShareLink(reference.id, token, source);
-    const { outcome, reused } = await call.adapters.perform('share', { instance, ...target, id: reference.id }, async dispatch => {
+    const { outcome, reused } = await call.apps.perform('share', { instance, ...target, id: reference.id }, async dispatch => {
       const receipt = await dispatch(instance, operation, { ...target, message: [{ type: 'text', data: { text: url } }] }) as Record<string, unknown> | null;
       const messageId = typeof receipt?.message_id === 'number' ? receipt.message_id : undefined;
       return { ...(messageId === undefined ? {} : { message_id: messageId }), receipt, id: reference.id, url, instance };
@@ -220,7 +245,7 @@ export class XiaohongshuReader implements OnlineReader {
    */
   async locate(id: string, signal?: AbortSignal): Promise<MediaLocation> {
     const token = this.history.get(id)?.locator?.token;
-    if (!token) throw new Error('This note needs a current access token. Find it again with xhs_browse before watching.');
+    if (!token) throw new Error(`This note needs a current access token. Find it again with ${this.browseToolName} before watching.`);
     await this.login(signal);
     const result = await this.request('feeds/detail', signal, { feed_id: id, xsec_token: token, load_all_comments: false });
     const note = result.data?.note;
@@ -258,7 +283,7 @@ export class XiaohongshuReader implements OnlineReader {
     previous ??= this.history.get(reference.id);
     const token = reference.token || previous?.locator?.token;
     const source = reference.source || previous?.locator?.source;
-    if (!token) throw new Error('This note needs a current access token. Discover it with xhs_browse first, or supply its full URL or xhslink.com short link including xsec_token.');
+    if (!token) throw new Error(`This note needs a current access token. Discover it with ${this.browseToolName} first, or supply its full URL or xhslink.com short link including xsec_token.`);
     await this.login(signal);
     const result = await this.request('feeds/detail', signal, { feed_id: reference.id, xsec_token: token, load_all_comments: false });
     const data = result.data;
@@ -287,22 +312,30 @@ export class XiaohongshuReader implements OnlineReader {
   }
 }
 
-export function setup(ctx: PluginContext) {
-  const options = ctx.settings as NetworkSettings & { baseUrl: string; tokenEnv: string };
-  const reader = new XiaohongshuReader(new PlatformNetwork(ctx.id, ctx.storage, options), ctx.storage, options.baseUrl, () => ctx.credential(options.tokenEnv));
-  registerOnlineReading(ctx, 'xhs', reader, {
-    browse: 'Browse Xiaohongshu recommendations or search for a topic. This service returns one bounded batch; only page 1 is supported. Each item may include noteType ("normal" image/text notes deliver text and actual pictures in xhs_read; "video" notes deliver text, subtitles where there are some, comments and the cover, and the video can then be watched).',
+export function setup(ctx: AppContext) {
+  const options = ctx.settings as NetworkSettings & { baseUrl: string; tokenEnv?: string };
+  const tokenEnv = resolveCredentialEnv(ctx, options.tokenEnv, DEFAULT_TOKEN_ENV, true);
+  const toolRef = (op: string) => `${ctx.instanceId}__${op}`;
+  const reader = new XiaohongshuReader(
+    new PlatformNetwork(ctx.appId, ctx.storage, options),
+    ctx.storage,
+    options.baseUrl,
+    () => ctx.credential(tokenEnv),
+    toolRef('browse'),
+  );
+  registerOnlineReading(ctx, reader, {
+    browse: `Browse Xiaohongshu recommendations or search for a topic. This service returns one bounded batch; only page 1 is supported. Each item may include noteType ("normal" image/text notes deliver text and actual pictures in ${toolRef('read')}; "video" notes deliver text, subtitles where there are some, comments and the cover, and the video can then be watched).`,
     read: 'Read a discovered Xiaohongshu note ID, full note URL, or xhslink.com short link: text, sampled comments and actual images together in one response. imageDelivery identifies attached, failed and omitted images; no extra viewing call is needed for attached images. Reading a video note is not watching it; to watch and hear it yourself, call view_event_media with the returned sourceId.',
-    activity: 'Browse Xiaohongshu pictures and notes that interest you, or revisit something kept in xhs_history; stop, keep it to yourself, or share a genuine find',
+    activity: `Browse Xiaohongshu pictures and notes that interest you, or revisit something kept in ${toolRef('history')}; stop, keep it to yourself, or share a genuine find`,
     browseGuidance: 'Search by topics you genuinely enjoy, or occasionally browse recommendations without a query.',
   });
   ctx.tool({
-    name: 'xhs_share',
+    name: 'share',
     experienceKind: 'share',
     stale: true,
-    available: adapters => canShareInQq(adapters),
-    chatTarget: (args, adapters) => qqShareChat(adapters, args),
-    description: 'Share a Xiaohongshu note into a QQ group or private chat: its share link is sent alone as one message, the way a note arrives when someone shares it. The note URL in browse and read results does not open for anyone else; this link does. Pass the note ID, note URL, or xhslink.com short link, and specify exactly one of group_id or user_id; omit instance when only one QQ adapter can send. Anything you want to say about the note is a separate chat message, before or after this one, or nothing.',
+    available: apps => canShareInQq(apps),
+    chatTarget: (args, apps) => qqShareChat(apps, args),
+    description: 'Share a Xiaohongshu note into a QQ group or private chat: its share link is sent alone as one message, the way a note arrives when someone shares it. The note URL in browse and read results does not open for anyone else; this link does. Pass the note ID, note URL, or xhslink.com short link, and specify exactly one of group_id or user_id; omit instance when only one QQ app instance can send. Anything you want to say about the note is a separate chat message, before or after this one, or nothing.',
     parameters: {
       type: 'object',
       properties: {
@@ -316,9 +349,9 @@ export function setup(ctx: PluginContext) {
   });
   ctx.activity({
     activity: 'Share a Xiaohongshu note in QQ',
-    tools: ['xhs_share'],
-    instructions: 'To share a Xiaohongshu note in a QQ group or private chat, use xhs_share; do not paste the note URL from browse or read results yourself, since it does not open for others. Share only notes you actually read, choosing a fitting audience and timing; anything you want to say about it goes in your own chat message, sent separately. Keep sharing occasional and natural rather than routine.',
+    tools: ['share'],
+    instructions: `To share a Xiaohongshu note in a QQ group or private chat, use ${toolRef('share')}; do not paste the note URL from browse or read results yourself, since it does not open for others. Share only notes you actually read, choosing a fitting audience and timing; anything you want to say about it goes in your own chat message, sent separately. Keep sharing occasional and natural rather than routine.`,
   });
 }
 
-export default { ...metadata, apiVersion: 2, setup } satisfies PluginDefinition;
+export default defineApp({ ...manifest, apiVersion: 3, setup });

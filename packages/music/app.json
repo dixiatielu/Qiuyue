@@ -1,10 +1,18 @@
 {
   "id": "music",
-  "apiVersion": 2,
-  "version": "0.1.0",
+  "apiVersion": 3,
+  "version": "1.0.0",
   "name": "音乐与歌词",
   "description": "搜索歌曲与歌手、阅读歌词、维护本地听歌与收藏记录，并通过 ctx.media 为支持音频的模型提供 30 秒试听片段；基于零鉴权的 iTunes Search 与 LRCLIB 公开接口，可选对接自托管 NetEaseCloudMusicApi，并支持向 QQ 聊天分享歌曲链接。",
+  "category": "social",
+  "catalogFile": "catalog.json",
   "defaultEnabled": false,
+  "contextVersion": "2",
+  "traits": {
+    "multiInstance": true,
+    "reload": "hot",
+    "essential": false
+  },
   "defaults": {
     "country": "CN",
     "customApiBaseUrl": "",
@@ -34,7 +42,7 @@
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
         "credential": true,
         "title": "自定义服务凭据名称（可选）",
-        "description": "仅在配置了 customApiBaseUrl 且服务启用 Bearer 鉴权时使用。"
+        "description": "仅在配置了 customApiBaseUrl 且服务启用 Bearer 鉴权时使用；可由实例顶层 tokenEnv 覆盖。"
       },
       "maxResults": {
         "type": "integer",
@@ -70,7 +78,6 @@
     "required": [
       "country",
       "customApiBaseUrl",
-      "apiKeyEnv",
       "maxResults",
       "timeoutMs",
       "requestGapMs",
@@ -78,6 +85,5 @@
       "cooldownMs"
     ],
     "additionalProperties": false
-  },
-  "contextVersion": "1"
+  }
 }

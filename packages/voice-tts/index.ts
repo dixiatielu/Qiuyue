@@ -3,16 +3,22 @@ import { lookup } from 'node:dns/promises';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
-import type {
-  AdapterInspector,
-  EventMedia,
-  PluginCall,
-  PluginContext,
-  PluginDefinition,
-  PluginEvent,
-  UserChatTarget,
-} from '../../src/plugin-sdk.js';
-import metadata from './plugin.json' with { type: 'json' };
+import {
+  defineApp,
+  type AppCall,
+  type AppContext,
+  type AppEvent,
+  type AppInspector,
+  type AppManifest,
+  type EventMedia,
+  type ResolvedMedia,
+  type UserChatTarget,
+} from '../../src/app-sdk.js';
+import manifestJson from './app.json' with { type: 'json' };
+import { resolveCredentialEnv } from '../online-reading/index.js';
+
+const manifest = manifestJson as AppManifest;
+const DEFAULT_API_KEY_ENV = 'VOICE_TTS_API_KEY';
 
 export const VOICE_ID_PATTERN = /^voice:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 export const MAX_AUDIO_BYTES = 12_000_000;
@@ -26,7 +32,7 @@ export interface VoiceTtsSettings {
   voice: string;
   format: VoiceFormat;
   speed: number;
-  apiKeyEnv: string;
+  apiKeyEnv?: string;
   timeoutMs: number;
   requestsPerDay: number;
   allowLocalBaseUrl: boolean;
@@ -339,15 +345,15 @@ export interface ResolvedVoiceTarget {
   targetLabel: string;
 }
 
-export function canSendVoice(adapters: AdapterInspector): boolean {
-  return adapters.list().some(item =>
-    (item.platform === 'qq' && (adapters.allowed(item.instance, 'send_group_msg') || adapters.allowed(item.instance, 'send_private_msg')))
-    || (item.platform === 'telegram' && adapters.allowed(item.instance, 'sendVoice')),
+export function canSendVoice(apps: AppInspector): boolean {
+  return apps.list().some(item =>
+    (item.platform === 'qq' && (apps.allowed(item.instanceId, 'send_group_msg') || apps.allowed(item.instanceId, 'send_private_msg')))
+    || (item.platform === 'telegram' && apps.allowed(item.instanceId, 'sendVoice')),
   );
 }
 
-/** Resolve and validate the target chat + adapter + permission for `voice_send`. */
-export function resolveVoiceTarget(adapters: AdapterInspector, args: VoiceSendArgs): ResolvedVoiceTarget {
+/** Resolve and validate the target chat + app instance + permission for `send`. */
+export function resolveVoiceTarget(apps: AppInspector, args: VoiceSendArgs): ResolvedVoiceTarget {
   const targetCount = Number(args.group_id !== undefined) + Number(args.user_id !== undefined) + Number(args.chat_id !== undefined);
   if (targetCount !== 1) {
     throw new Error('Specify exactly one target: group_id (QQ group), user_id (QQ private), or chat_id (Telegram).');
@@ -365,21 +371,21 @@ export function resolveVoiceTarget(adapters: AdapterInspector, args: VoiceSendAr
 
   let instance: string;
   if (args.instance !== undefined) {
-    const account = adapters.list().find(item => item.instance === args.instance && item.platform === platform);
-    if (!account) throw new Error(`${platform === 'qq' ? 'QQ' : 'Telegram'} adapter ${args.instance} is not available.`);
-    if (!adapters.allowed(account.instance, operation)) {
-      throw new Error(`The operator has not enabled ${operation} on ${account.instance}.`);
+    const account = apps.list({ platform }).find(item => item.instanceId === args.instance);
+    if (!account) throw new Error(`${platform === 'qq' ? 'QQ' : 'Telegram'} app instance ${args.instance} is not available.`);
+    if (!apps.allowed(account.instanceId, operation)) {
+      throw new Error(`The operator has not enabled ${operation} on ${account.instanceId}.`);
     }
-    instance = account.instance;
+    instance = account.instanceId;
   } else {
-    const eligible = adapters.list().filter(item => item.platform === platform && adapters.allowed(item.instance, operation));
+    const eligible = apps.list({ platform }).filter(item => apps.allowed(item.instanceId, operation));
     if (eligible.length > 1) {
-      throw new Error(`Multiple ${platform === 'qq' ? 'QQ' : 'Telegram'} adapters can send voice (${eligible.map(item => item.instance).join(', ')}); specify instance.`);
+      throw new Error(`Multiple ${platform === 'qq' ? 'QQ' : 'Telegram'} app instances can send voice (${eligible.map(item => item.instanceId).join(', ')}); specify instance.`);
     }
     if (!eligible[0]) {
-      throw new Error(`No ${platform === 'qq' ? 'QQ' : 'Telegram'} adapter has ${operation} enabled.`);
+      throw new Error(`No ${platform === 'qq' ? 'QQ' : 'Telegram'} app instance has ${operation} enabled.`);
     }
-    instance = eligible[0].instance;
+    instance = eligible[0].instanceId;
   }
 
   if (isTelegram) {
@@ -419,9 +425,9 @@ export function resolveVoiceTarget(adapters: AdapterInspector, args: VoiceSendAr
   };
 }
 
-export function voiceSendChat(adapters: AdapterInspector, args: VoiceSendArgs | undefined): UserChatTarget | undefined {
+export function voiceSendChat(apps: AppInspector, args: VoiceSendArgs | undefined): UserChatTarget | undefined {
   try {
-    return args ? resolveVoiceTarget(adapters, args).chat : undefined;
+    return args ? resolveVoiceTarget(apps, args).chat : undefined;
   } catch {
     return undefined;
   }
@@ -429,12 +435,20 @@ export function voiceSendChat(adapters: AdapterInspector, args: VoiceSendArgs | 
 
 export class VoiceTtsService {
   private recovered = false;
+  readonly readyKind: string;
   constructor(
-    private ctx: PluginContext,
+    private ctx: AppContext,
     private settings: VoiceTtsSettings,
+    private credentialEnv = DEFAULT_API_KEY_ENV,
     private fetcher: typeof fetch = fetch,
     private lookupHost: HostLookup = lookup,
-  ) {}
+  ) {
+    this.readyKind = `app:${ctx.instanceId}:ready`;
+  }
+
+  private toolRef(op: string): string {
+    return `${this.ctx.instanceId}__${op}`;
+  }
 
   private clipPath(voiceId: string, ext: string): string {
     const uuid = VOICE_ID_PATTERN.exec(voiceId)?.[1];
@@ -478,7 +492,7 @@ export class VoiceTtsService {
 
   private publishReady(clip: VoiceClipRecord) {
     const durationText = clip.durationSeconds !== undefined ? ` (${clip.durationSeconds}s)` : '';
-    const text = `Your synthesized voice clip ${clip.id}${durationText} is ready; voice="${clip.voice}", format=${clip.format}. Text: ${clip.text.slice(0, 400)}\nListen back with view_event_media (if your model takes audio) before deciding whether to send it with voice_send or keep it in voice_library.`;
+    const text = `Your synthesized voice clip ${clip.id}${durationText} is ready; voice="${clip.voice}", format=${clip.format}. Text: ${clip.text.slice(0, 400)}\nListen back with view_event_media (if your model takes audio) before deciding whether to send it with ${this.toolRef('send')} or keep it in ${this.toolRef('library')}.`;
     this.ctx.publish({
       key: clip.id,
       kind: 'ready',
@@ -583,9 +597,25 @@ export class VoiceTtsService {
     this.setUnderWay({});
   }
 
+  /** Resolve a `voice:<uuid>` reference to a local audio asset for cross-app media encoding (`ctx.resolveMedia`). */
+  resolveMedia(ref: string): ResolvedMedia | undefined {
+    const match = VOICE_ID_PATTERN.exec(ref);
+    if (!match) return undefined;
+    this.recoverPending();
+    const clip = this.getLibrary().find(item => item.id === ref);
+    if (!clip || !this.clipFileAvailable(clip)) return undefined;
+    const path = this.clipPath(clip.id, clip.ext);
+    return {
+      data: readFileSync(path),
+      mimeType: clip.mimeType,
+      path,
+      filename: `${match[1]!}.${clip.ext}`,
+    };
+  }
+
   private async requestSpeech(job: UnderWayVoice, signal: AbortSignal): Promise<{ data: Buffer; format: string; ext: string; mimeType: string }> {
     const base = await assertSafeEndpointUrl(this.settings.baseUrl, this.settings.allowLocalBaseUrl, signal, this.lookupHost);
-    const key = this.ctx.credential(this.settings.apiKeyEnv)?.trim();
+    const key = this.ctx.credential(this.credentialEnv)?.trim();
     const formatInfo = FORMAT_INFO[job.format];
     const endpoint = `${base.href.replace(/\/+$/, '')}/audio/speech`;
     const timeout = AbortSignal.any([AbortSignal.timeout(this.settings.timeoutMs), signal]);
@@ -631,7 +661,7 @@ export class VoiceTtsService {
         reason = raw.trim();
       }
       const clean = reason ? scrubSecret(reason, key) : '';
-      const hint = response.status === 401 || response.status === 403 ? ` (check credential ${this.settings.apiKeyEnv})` : '';
+      const hint = response.status === 401 || response.status === 403 ? ` (check credential ${this.credentialEnv})` : '';
       throw new Error(`TTS request failed: HTTP ${response.status}${clean ? `: ${clean}` : ''}${hint}`);
     }
 
@@ -726,7 +756,7 @@ export class VoiceTtsService {
         this.setUnderWay(rest);
         this.publishReady(clip);
       } catch (error) {
-        // Cut short by plugin stop/reload: keep job in underWay so next startup recovers or reports interruption.
+        // Cut short by app stop/reload: keep job in underWay so next startup recovers or reports interruption.
         if (signal.aborted) return;
         const { [id]: _done, ...rest } = this.getUnderWay();
         this.setUnderWay(rest);
@@ -773,9 +803,9 @@ export class VoiceTtsService {
     };
   }
 
-  /** Expose synthesized audio on `plugin:voice-tts:ready` events so models can listen via `view_event_media` (ADR-0029). */
-  eventMedia(event: PluginEvent): EventMedia[] {
-    if (event.kind !== 'plugin:voice-tts:ready') return [];
+  /** Expose synthesized audio on `app:<instanceId>:ready` events so models can listen via `view_event_media` (ADR-0029). */
+  eventMedia(event: AppEvent): EventMedia[] {
+    if (event.kind !== this.readyKind) return [];
     const data = (event.payload as { data?: Record<string, unknown> } | null)?.data;
     if (!data || data.error !== undefined || typeof data.voiceId !== 'string' || !VOICE_ID_PATTERN.test(data.voiceId)) {
       return [];
@@ -801,17 +831,16 @@ export class VoiceTtsService {
     }];
   }
 
-  /** Send a saved voice clip to QQ (group/private) or Telegram via `call.adapters.perform` (ADR-0008). */
-  async send(args: VoiceSendArgs, call: PluginCall) {
+  /** Send a saved voice clip to QQ (group/private) or Telegram via `call.apps.perform` + `ctx.resolveMedia` (ADR-0008). */
+  async send(args: VoiceSendArgs, call: AppCall) {
     this.recoverPending();
     if (!VOICE_ID_PATTERN.test(args.voiceId)) throw new Error('Invalid voiceId.');
-    const resolved = resolveVoiceTarget(call.adapters, args);
+    const resolved = resolveVoiceTarget(call.apps, args);
     const clip = this.getLibrary().find(item => item.id === args.voiceId);
     if (!clip || !this.clipFileAvailable(clip)) {
       throw new Error(`Voice clip ${args.voiceId} does not exist or its audio file is unavailable.`);
     }
     const path = this.clipPath(clip.id, clip.ext);
-    const uuid = VOICE_ID_PATTERN.exec(clip.id)![1]!;
     const recordedArgs: Record<string, unknown> = {
       voiceId: clip.id,
       platform: resolved.platform,
@@ -820,23 +849,22 @@ export class VoiceTtsService {
       ...(args.caption !== undefined ? { caption: args.caption } : {}),
     };
 
-    const { outcome, reused } = await call.adapters.perform(
+    const { outcome, reused } = await call.apps.perform(
       'send',
       recordedArgs,
       async (dispatch, signal) => {
         signal.throwIfAborted();
         if (!existsSync(path)) throw new Error(`Voice clip ${clip.id} audio file is missing.`);
-        const bytes = readFileSync(path);
         if (resolved.platform === 'qq') {
           const receipt = await dispatch(resolved.instance, resolved.operation, {
             ...resolved.targetFields,
-            message: [{ type: 'record', data: { file: `base64://${bytes.toString('base64')}` } }],
+            message: [{ type: 'record', data: { file: clip.id } }],
           });
           return { voiceId: clip.id, platform: 'qq', instance: resolved.instance, ...resolved.targetFields, receipt };
         }
         const receipt = await dispatch(resolved.instance, 'sendVoice', {
           ...resolved.targetFields,
-          voice: { file: path, filename: `${uuid}.${clip.ext}`, contentType: clip.mimeType },
+          voice: clip.id,
           ...(clip.durationSeconds !== undefined ? { duration: Math.max(1, Math.round(clip.durationSeconds)) } : {}),
           ...(args.caption !== undefined ? { caption: args.caption } : {}),
         });
@@ -862,7 +890,7 @@ export class VoiceTtsService {
           this.saveLibrary(library);
         }
       } catch {
-        // Do not mask the action outcome if the plugin stopped mid-dispatch.
+        // Do not mask the action outcome if the app stopped mid-dispatch.
       }
     }
 
@@ -890,30 +918,33 @@ export class VoiceTtsService {
   }
 }
 
-export function setup(ctx: PluginContext) {
+export function setup(ctx: AppContext) {
   const settings = ctx.settings as VoiceTtsSettings;
   parseBaseUrl(settings.baseUrl);
-  const service = new VoiceTtsService(ctx, settings);
+  const credentialEnv = resolveCredentialEnv(ctx, settings.apiKeyEnv, DEFAULT_API_KEY_ENV);
+  const service = new VoiceTtsService(ctx, settings, credentialEnv);
+  const toolRef = (op: string) => `${ctx.instanceId}__${op}`;
 
-  // Only register a startup recovery timer when unfinished jobs actually exist in storage;
-  // normal clean startups schedule no background polling timer at all.
+  // Only register a startup recovery hook when unfinished jobs actually exist in storage;
+  // normal clean startups schedule no extra startup work or background polling timer at all.
   if (service.hasPendingRecovery()) {
-    ctx.every(1000, () => {
+    ctx.onStart(() => {
       service.recoverPending();
     });
   }
 
   ctx.media(event => service.eventMedia(event));
+  ctx.resolveMedia(ref => service.resolveMedia(ref));
 
   ctx.observe(events => events.some(event =>
-    event.kind === 'plugin:voice-tts:ready' && (event.payload as { data?: { error?: unknown } } | null)?.data?.error === undefined)
-    ? ['Your synthesized voice clip is saved in voice_library. If your model supports audio, listen via view_event_media before deciding whether to send it with voice_send or keep it to yourself.']
+    event.kind === service.readyKind && (event.payload as { data?: { error?: unknown } } | null)?.data?.error === undefined)
+    ? [`Your synthesized voice clip is saved in ${toolRef('library')}. If your model supports audio, listen via view_event_media before deciding whether to send it with ${toolRef('send')} or keep it to yourself.`]
     : []);
 
   ctx.tool({
-    name: 'voice_speak',
+    name: 'speak',
     experienceKind: 'ready',
-    description: 'Synthesize a custom voice audio clip asynchronously via the configured OpenAI-compatible TTS endpoint. Returns a voice:<uuid> ID immediately while synthesis runs in the background; when done, a ready observation arrives with the clip saved in voice_library. Listen back (via view_event_media if your model supports audio) before deciding whether to send it with voice_send.',
+    description: `Synthesize a custom voice audio clip asynchronously via the configured OpenAI-compatible TTS endpoint. Returns a voice:<uuid> ID immediately while synthesis runs in the background; when done, a ready observation arrives with the clip saved in ${toolRef('library')}. Listen back (via view_event_media if your model supports audio) before deciding whether to send it with ${toolRef('send')}.`,
     parameters: {
       type: 'object',
       properties: {
@@ -930,7 +961,7 @@ export function setup(ctx: PluginContext) {
   });
 
   ctx.tool({
-    name: 'voice_library',
+    name: 'library',
     readOnly: true,
     review: true,
     description: 'List or search saved synthesized voice clips (text, duration, voice, timestamp, and usage history).',
@@ -948,19 +979,19 @@ export function setup(ctx: PluginContext) {
   });
 
   ctx.tool({
-    name: 'voice_send',
+    name: 'send',
     experienceKind: 'send',
     stale: true,
     endsThought: true,
-    available: adapters => canSendVoice(adapters),
-    chatTarget: (args, adapters) => voiceSendChat(adapters, args),
-    description: 'Send a saved voice:<uuid> clip from voice_library to a QQ group/private chat or Telegram chat. Specify exactly one of group_id (QQ group), user_id (QQ private), or chat_id (Telegram). Omit instance when only one matching adapter is available.',
+    available: apps => canSendVoice(apps),
+    chatTarget: (args, apps) => voiceSendChat(apps, args),
+    description: `Send a saved voice:<uuid> clip from ${toolRef('library')} to a QQ group/private chat or Telegram chat. Specify exactly one of group_id (QQ group), user_id (QQ private), or chat_id (Telegram). Omit instance when only one matching chat app instance is available.`,
     parameters: {
       type: 'object',
       properties: {
-        voiceId: { type: 'string', pattern: VOICE_ID_PATTERN.source, description: 'Saved voice:<uuid> ID from voice_speak or voice_library' },
+        voiceId: { type: 'string', pattern: VOICE_ID_PATTERN.source, description: `Saved voice:<uuid> ID from ${toolRef('speak')} or ${toolRef('library')}` },
         platform: { type: 'string', enum: ['qq', 'telegram'], description: 'Optional platform disambiguator (qq or telegram)' },
-        instance: { type: 'string', minLength: 1, maxLength: 64, description: 'Optional adapter instance ID when multiple adapters on that platform are enabled' },
+        instance: { type: 'string', minLength: 1, maxLength: 64, description: 'Optional chat app instance ID when multiple instances on that platform are enabled' },
         group_id: { type: 'integer', minimum: 1, description: 'Target QQ group ID' },
         user_id: { type: 'integer', minimum: 1, description: 'Target QQ friend user ID' },
         chat_id: { anyOf: [{ type: 'integer' }, { type: 'string', minLength: 1, maxLength: 128 }], description: 'Target Telegram chat ID or @username' },
@@ -975,9 +1006,9 @@ export function setup(ctx: PluginContext) {
 
   ctx.activity({
     activity: 'Synthesize and send a custom voice clip',
-    tools: ['voice_speak', 'voice_library', 'voice_send'],
-    instructions: 'When a short spoken message fits the moment or someone asks for a voice clip and you want to, synthesize it with voice_speak, listen back when your model supports audio, and decide whether to send it with voice_send.',
+    tools: ['speak', 'library', 'send'],
+    instructions: `When a short spoken message fits the moment or someone asks for a voice clip and you want to, synthesize it with ${toolRef('speak')}, listen back when your model supports audio, and decide whether to send it with ${toolRef('send')}.`,
   });
 }
 
-export default { ...metadata, apiVersion: 2, setup } satisfies PluginDefinition;
+export default defineApp({ ...manifest, apiVersion: 3, setup });

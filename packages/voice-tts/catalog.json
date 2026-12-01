@@ -1,0 +1,162 @@
+{
+  "source": {
+    "name": "Voice TTS App",
+    "version": "1.0.0",
+    "license": "MIT"
+  },
+  "frequent": [
+    "speak",
+    "library",
+    "send"
+  ],
+  "actions": [
+    {
+      "name": "speak",
+      "category": "synthesis",
+      "summary": "Synthesize a custom voice audio clip asynchronously via the configured OpenAI-compatible TTS endpoint.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "Spoken text to synthesize"
+          },
+          "voice": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "description": "Optional voice/speaker ID overriding the configured default"
+          },
+          "speed": {
+            "type": "number",
+            "minimum": 0.25,
+            "maximum": 4,
+            "description": "Optional playback speed (0.25 to 4.0)"
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "mp3",
+              "ogg",
+              "wav"
+            ],
+            "description": "Optional audio format overriding the configured default"
+          },
+          "instructions": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500,
+            "description": "Optional style or tone instructions for endpoints that support them"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "library",
+      "category": "library",
+      "summary": "List or search saved synthesized voice clips with duration, voice, timestamp, and usage history.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Optional keyword filter matching text, voice, model, or voiceId"
+          },
+          "voice": {
+            "type": "string",
+            "maxLength": 120,
+            "description": "Optional exact voice/speaker filter"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "description": "Maximum clips to return (default 10)"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Pagination offset (default 0)"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "send",
+      "category": "sharing",
+      "summary": "Send a saved voice:<uuid> clip to a QQ group/private chat or Telegram chat.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "voiceId": {
+            "type": "string",
+            "pattern": "^voice:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
+            "description": "Saved voice:<uuid> ID from speak or library"
+          },
+          "platform": {
+            "type": "string",
+            "enum": [
+              "qq",
+              "telegram"
+            ],
+            "description": "Optional platform disambiguator (qq or telegram)"
+          },
+          "instance": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "Optional chat app instance ID when multiple instances on that platform are enabled"
+          },
+          "group_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Target QQ group ID"
+          },
+          "user_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Target QQ friend user ID"
+          },
+          "chat_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            ],
+            "description": "Target Telegram chat ID or @username"
+          },
+          "message_thread_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Optional Telegram forum topic ID"
+          },
+          "caption": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "Optional Telegram voice caption"
+          }
+        },
+        "required": [
+          "voiceId"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

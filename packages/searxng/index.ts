@@ -1,6 +1,9 @@
-import type { PluginContext, PluginDefinition } from '../../src/plugin-sdk.js';
-import metadata from './plugin.json' with { type: 'json' };
-import { PlatformNetwork, type NetworkSettings } from '../online-reading/index.js';
+import { defineApp, type AppContext, type AppManifest } from '../../src/app-sdk.js';
+import manifestJson from './app.json' with { type: 'json' };
+import { PlatformNetwork, resolveCredentialEnv, type NetworkSettings } from '../online-reading/index.js';
+
+const manifest = manifestJson as AppManifest;
+const DEFAULT_API_KEY_ENV = 'SEARXNG_API_KEY';
 
 export type SearchProvider = 'searxng' | 'tavily' | 'bocha' | 'brave';
 export type SearchTimeRange = 'day' | 'week' | 'month' | 'year';
@@ -9,7 +12,7 @@ export type SearchCategory = 'general' | 'news' | 'science' | 'it' | 'music' | '
 export interface SearchSettings extends NetworkSettings {
   provider: SearchProvider;
   baseUrl: string;
-  apiKeyEnv: string;
+  apiKeyEnv?: string;
   maxResults: number;
   language: string;
 }
@@ -31,7 +34,7 @@ export interface SearchOptions {
   timeRange?: SearchTimeRange;
 }
 
-const agent = 'qiuyue-digital-life/0.1';
+const agent = 'qiuyue-digital-life/1.0';
 const providerEndpoints: Record<Exclude<SearchProvider, 'searxng'>, string> = {
   tavily: 'https://api.tavily.com/search',
   bocha: 'https://api.bochaai.com/v1/web-search',
@@ -121,11 +124,14 @@ function normalizeHit(raw: {
 
 export class OpenWebSearch {
   private searxngBase?: string;
+  private credentialEnv: string;
   constructor(
     private network: PlatformNetwork,
     private settings: SearchSettings,
     private credential: () => string | undefined,
+    credentialEnv?: string,
   ) {
+    this.credentialEnv = credentialEnv ?? settings.apiKeyEnv ?? DEFAULT_API_KEY_ENV;
     if (settings.provider === 'searxng') {
       this.searxngBase = validateSearxngBaseUrl(settings.baseUrl);
     }
@@ -134,7 +140,7 @@ export class OpenWebSearch {
   private requireKey(): string {
     const key = this.credential()?.trim();
     if (!key) {
-      throw new Error(`Search credential ${this.settings.apiKeyEnv} is not configured for provider "${this.settings.provider}".`);
+      throw new Error(`Search credential ${this.credentialEnv} is not configured for provider "${this.settings.provider}".`);
     }
     return key;
   }
@@ -340,13 +346,15 @@ export class OpenWebSearch {
   }
 }
 
-export function setup(ctx: PluginContext) {
+export function setup(ctx: AppContext) {
   const settings = ctx.settings as SearchSettings;
-  const network = new PlatformNetwork(ctx.id, ctx.storage, settings);
-  const client = new OpenWebSearch(network, settings, () => ctx.credential(settings.apiKeyEnv));
+  const credentialEnv = resolveCredentialEnv(ctx, settings.apiKeyEnv, DEFAULT_API_KEY_ENV);
+  const network = new PlatformNetwork(ctx.appId, ctx.storage, settings);
+  const client = new OpenWebSearch(network, settings, () => ctx.credential(credentialEnv), credentialEnv);
+  const searchTool = `${ctx.instanceId}__search`;
 
   ctx.tool({
-    name: 'searxng_search',
+    name: 'search',
     readOnly: true,
     experienceKind: 'search',
     description: 'Search the public web through the configured open search provider (SearXNG, Tavily, Bocha, or Brave). Results are titles, URLs, and short excerpts—not full webpages; open promising URLs with read_webpage before relying on their full content.',
@@ -354,7 +362,7 @@ export function setup(ctx: PluginContext) {
       type: 'object',
       properties: {
         query: { type: 'string', minLength: 1, maxLength: 256, description: 'Search query (1 to 256 characters)' },
-        count: { type: 'integer', minimum: 1, maximum: 20, description: 'Maximum results to return (bounded by plugin maxResults)' },
+        count: { type: 'integer', minimum: 1, maximum: 20, description: 'Maximum results to return (bounded by app maxResults)' },
         page: { type: 'integer', minimum: 1, maximum: 10, description: 'Result page number (used by SearXNG; defaults to 1)' },
         category: { type: 'string', enum: ['general', 'news', 'science', 'it', 'music', 'videos', 'images'], description: 'Optional category filter (SearXNG categories; news also maps to Tavily news topic)' },
         timeRange: { type: 'string', enum: ['day', 'week', 'month', 'year'], description: 'Optional recency filter' },
@@ -371,9 +379,9 @@ export function setup(ctx: PluginContext) {
 
   ctx.activity({
     activity: 'Look things up online via open web search: news, references, or whatever you are curious about',
-    tools: ['searxng_search'],
-    instructions: 'Use searxng_search when you want to find public pages, references, or news. Search results are excerpts, not full reading experiences—open a page with read_webpage before describing its full content.',
+    tools: ['search'],
+    instructions: `Use ${searchTool} when you want to find public pages, references, or news. Search results are excerpts, not full reading experiences—open a page with read_webpage before describing its full content.`,
   });
 }
 
-export default { ...metadata, apiVersion: 2, setup } satisfies PluginDefinition;
+export default defineApp({ ...manifest, apiVersion: 3, setup });

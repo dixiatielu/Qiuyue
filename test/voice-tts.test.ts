@@ -5,19 +5,14 @@ import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadUserPlugin } from '../src/plugin-loader.js';
-import { pluginCredentialReferences, readPluginManifest } from '../src/plugin-manifest.js';
-import { PluginHost } from '../src/plugins.js';
-import { nativeAdapterPlugin } from '../src/adapters/native.js';
-import { telegramAdapter } from '../src/adapters/telegram/index.js';
-import { scopePlugin } from '../src/adapters/scope.js';
-import { getSnowLumaCatalog } from '../src/adapters/snowluma/catalog.js';
-import { snowlumaToolsPlugin } from '../src/plugins/snowluma-tools.js';
+import { AppHost } from '../src/app-host.js';
+import { AppManager } from '../src/app-manager.js';
+import { AppRegistry } from '../src/app-registry.js';
+import { createSnowlumaRegistration } from '../src/apps/snowluma/index.js';
+import { createTelegramRegistration } from '../src/apps/telegram/index.js';
 import { createTools, forReview } from '../src/tools.js';
 import { Store } from '../src/store.js';
 import type { ThoughtContext } from '../src/tool-runtime.js';
-import type { SocialAdapter } from '../src/platform.js';
-import type { AdapterConfig } from '../src/config.js';
 import {
   assertSafeEndpointUrl,
   detectAudioFormat,
@@ -25,8 +20,15 @@ import {
   parseBaseUrl,
   setup as setupVoiceTts,
 } from '../packages/voice-tts/index.js';
-import { installPackagedPlugin } from './packaged-plugins.js';
-import { config } from './helpers.js';
+import {
+  asToolsHost,
+  installPackagedApp,
+  makeAppTestConfig,
+  makeMockSnowlumaClientFactory,
+} from './packaged-apps.js';
+
+const QQ_ACCOUNT_ID = '1000000001';
+const TG_ACCOUNT_ID = '1000000002';
 
 /** Constant-rate MPEG-1 Layer III stream at 44.1 kHz / 128 kbps (~2.6s for 100 frames). */
 function mp3(frames = 100): Buffer {
@@ -97,47 +99,56 @@ test('audio format detection and duration measurement handle MP3, WAV, and Ogg O
   assert.equal(detectAudioFormat(Buffer.from('{}')), undefined);
 });
 
-test('packaged voice-tts plugin manifest is opt-in (defaultEnabled: false) and exposes credential metadata safely', async t => {
+test('packaged voice-tts app manifest & catalog are opt-in (defaultEnabled: false) and expose credential metadata safely', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'qiuyue-voice-manifest-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const pluginsDir = join(dir, 'plugins');
-  await installPackagedPlugin(pluginsDir, 'voice-tts');
+  const appsDir = join(dir, 'apps');
+  await installPackagedApp(appsDir, 'voice-tts');
 
-  const manifest = readPluginManifest(pluginsDir, 'voice-tts')!;
-  assert.equal(manifest.id, 'voice-tts');
-  assert.equal(manifest.apiVersion, 2);
-  assert.equal(manifest.defaultEnabled, false);
-  assert.deepEqual(pluginCredentialReferences({ directory: pluginsDir, settings: {} }), [
-    { name: 'VOICE_TTS_API_KEY', plugin: 'voice-tts' },
-  ]);
+  const registry = new AppRegistry({ appsDirectory: appsDir });
+  const entry = registry.get('voice-tts');
+  assert.ok(entry);
+  assert.equal(entry.manifest.id, 'voice-tts');
+  assert.equal(entry.manifest.apiVersion, 3);
+  assert.equal(entry.manifest.category, 'creative');
+  assert.equal(entry.manifest.defaultEnabled, false);
+  assert.equal(entry.traits.multiInstance, true);
+  assert.equal(entry.traits.reload, 'hot');
+  assert.deepEqual(registry.catalog('voice-tts')?.actions.map(a => a.name), ['speak', 'library', 'send']);
+  assert.ok(registry.credentialReferences().some(ref => ref.appId === 'voice-tts' && ref.name === 'VOICE_TTS_API_KEY'));
 
-  const cfg = config();
-  cfg.extensions.directory = pluginsDir;
-  cfg.extensions.dataDirectory = join(dir, 'data');
   const store = new Store(':memory:');
   t.after(() => store.close());
 
-  // Absent from config.plugins -> disabled by default.
-  const disabled = await loadUserPlugin('voice-tts', cfg, store, () => undefined, AbortSignal.timeout(5000));
-  assert.equal(disabled.plugin.enabled?.(), false);
-  await disabled.plugin.stop?.();
+  // Absent from config.apps -> not instantiated (opt-in).
+  const emptyCfg = makeAppTestConfig({ appsDirectory: appsDir, appsDataDirectory: join(dir, 'data'), apps: {} });
+  const emptyHost = new AppHost();
+  const emptyMgr = new AppManager({ config: emptyCfg, registry, host: emptyHost, store });
+  await emptyMgr.start();
+  assert.equal(emptyHost.listInstances().length, 0);
+  await emptyMgr.stop();
 
-  // Explicitly enabled -> tools load, voice_library is review-allowed, voice_speak/voice_send are not.
-  cfg.plugins['voice-tts'] = true;
-  const enabled = await loadUserPlugin('voice-tts', cfg, store, () => undefined, AbortSignal.timeout(5000));
-  t.after(async () => { await enabled.plugin.stop?.(); });
-  const host = new PluginHost([enabled.plugin]);
-  await host.start();
+  // Explicitly enabled -> tools load namespaced, library is review-allowed, speak/send are not.
+  const cfg = makeAppTestConfig({
+    appsDirectory: appsDir,
+    appsDataDirectory: join(dir, 'data'),
+    apps: { voice_main: { app: 'voice-tts', enabled: true } },
+  });
+  const host = new AppHost();
+  const mgr = new AppManager({ config: cfg, registry, host, store });
+  await mgr.start();
+  t.after(async () => { await mgr.stop(); });
+
   const thought: ThoughtContext = { generation: store.settings().generation, sources: new Set(), triggers: new Set(), lifeOnly: false };
-  const tools = createTools(cfg, store, () => thought, undefined, host);
+  const tools = createTools(cfg as any, store, () => thought, undefined, asToolsHost(host));
   const review = forReview(tools);
-  assert.ok(tools.current().some(tool => tool.name === 'voice_speak'));
-  assert.ok(tools.current().some(tool => tool.name === 'voice_library'));
-  // No QQ or Telegram adapter registered in host -> voice_send dynamically hidden.
-  assert.equal(tools.current().some(tool => tool.name === 'voice_send'), false);
-  assert.ok(review.current().some(tool => tool.name === 'voice_library'));
-  assert.equal(review.current().some(tool => tool.name === 'voice_speak'), false);
-  assert.equal(review.current().some(tool => tool.name === 'voice_send'), false);
+  assert.ok(tools.current().some(tool => tool.name === 'voice_main__speak'));
+  assert.ok(tools.current().some(tool => tool.name === 'voice_main__library'));
+  // No QQ or Telegram instance registered in host -> send dynamically hidden.
+  assert.equal(tools.current().some(tool => tool.name === 'voice_main__send'), false);
+  assert.ok(review.current().some(tool => tool.name === 'voice_main__library'));
+  assert.equal(review.current().some(tool => tool.name === 'voice_main__speak'), false);
+  assert.equal(review.current().some(tool => tool.name === 'voice_main__send'), false);
 });
 
 test('SSRF validation blocks private/local hosts by default and always blocks metadata, bad schemes, credentials, and redirects', async () => {
@@ -145,7 +156,6 @@ test('SSRF validation blocks private/local hosts by default and always blocks me
   assert.throws(() => parseBaseUrl('https://user:pass@api.example.com/v1'), /embedded credentials/);
   assert.throws(() => parseBaseUrl('https://api.example.com/v1?token=1'), /query parameters/);
 
-  // Default (allowLocalBaseUrl=false) blocks loopback, RFC1918, and link-local/metadata.
   await assert.rejects(assertSafeEndpointUrl('http://127.0.0.1:8080/v1', false), /local or private network/);
   await assert.rejects(assertSafeEndpointUrl('http://10.0.0.5:8080/v1', false), /local or private network/);
   await assert.rejects(assertSafeEndpointUrl('http://192.168.1.5:8080/v1', false), /local or private network/);
@@ -156,12 +166,9 @@ test('SSRF validation blocks private/local hosts by default and always blocks me
     /local or private network/,
   );
 
-  // Public IP passes default policy.
   const ok = await assertSafeEndpointUrl('https://tts.example/v1', false, undefined, async () => [{ address: '8.8.8.8', family: 4 }]);
   assert.equal(ok.href, 'https://tts.example/v1');
 
-  // allowLocalBaseUrl=true allows loopback/RFC1918 gateways, while still blocking metadata/unspecified/link-local
-  // including IPv4-mapped IPv6 (which Node URL normalizes to hex ::ffff:a9fe:a9fe) and NAT64 forms.
   const localOk = await assertSafeEndpointUrl('http://127.0.0.1:8080/v1', true);
   assert.equal(localOk.href, 'http://127.0.0.1:8080/v1');
   await assert.rejects(assertSafeEndpointUrl('http://169.254.169.254/latest', true), /link-local, metadata/);
@@ -174,7 +181,7 @@ test('SSRF validation blocks private/local hosts by default and always blocks me
   await assert.rejects(assertSafeEndpointUrl('http://[0:0:0:0:0:0:0:0]:8080/v1', true), /link-local, metadata/);
 });
 
-test('voice_speak synthesizes asynchronously, supports ctx.media playback, enforces daily budget, and never leaks credentials or follows redirects', async t => {
+test('voice-tts speak synthesizes asynchronously, supports ctx.media playback, enforces daily budget, and never leaks credentials or follows redirects', async t => {
   const secret = 'tts-super-secret-token-999';
   const requests: { path: string; auth: string | undefined; body: any }[] = [];
   let mode: 'mp3' | 'ogg' | 'redirect' | 'auth-error' | 'html' = 'mp3';
@@ -212,56 +219,86 @@ test('voice_speak synthesizes asynchronously, supports ctx.media playback, enfor
 
   const dir = mkdtempSync(join(tmpdir(), 'qiuyue-voice-synth-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const pluginsDir = join(dir, 'plugins');
-  await installPackagedPlugin(pluginsDir, 'voice-tts');
-
-  const cfg = config();
-  cfg.extensions.directory = pluginsDir;
-  cfg.extensions.dataDirectory = join(dir, 'data');
-  cfg.plugins['voice-tts'] = true;
+  const appsDir = join(dir, 'apps');
+  await installPackagedApp(appsDir, 'voice-tts');
+  const registry = new AppRegistry({ appsDirectory: appsDir });
 
   // 1. Default allowLocalBaseUrl=false blocks localhost WITHOUT ever hitting the server or sending credentials.
-  cfg.extensions.settings['voice-tts'] = { baseUrl: `http://127.0.0.1:${port}/v1`, requestsPerDay: 5 };
   const ssrfStore = new Store(':memory:');
   t.after(() => ssrfStore.close());
-  const ssrfLoaded = await loadUserPlugin('voice-tts', cfg, ssrfStore, name => name === 'VOICE_TTS_API_KEY' ? secret : undefined, AbortSignal.timeout(5000));
-  const ssrfHost = new PluginHost([ssrfLoaded.plugin]);
-  await ssrfHost.start();
+  const ssrfCfg = makeAppTestConfig({
+    appsDirectory: appsDir,
+    appsDataDirectory: join(dir, 'data-ssrf'),
+    apps: {
+      voice_main: {
+        app: 'voice-tts',
+        enabled: true,
+        settings: { baseUrl: `http://127.0.0.1:${port}/v1`, requestsPerDay: 5 },
+      },
+    },
+  });
+  const ssrfHost = new AppHost();
+  const ssrfMgr = new AppManager({
+    config: ssrfCfg,
+    registry,
+    host: ssrfHost,
+    store: ssrfStore,
+    credential: name => (name === 'VOICE_TTS_API_KEY' ? secret : undefined),
+  });
+  await ssrfMgr.start();
   const ssrfThought: ThoughtContext = { generation: ssrfStore.settings().generation, sources: new Set(), triggers: new Set(), lifeOnly: false };
-  const ssrfTools = createTools(cfg, ssrfStore, () => ssrfThought, undefined, ssrfHost);
-  await ssrfTools.current().find(tool => tool.name === 'voice_speak')!.execute('s0', { text: 'Blocked localhost' });
-  await ssrfLoaded.plugin.idle!();
+  const ssrfTools = createTools(ssrfCfg as any, ssrfStore, () => ssrfThought, undefined, asToolsHost(ssrfHost));
+  await ssrfTools.current().find(tool => tool.name === 'voice_main__speak')!.execute('s0', { text: 'Blocked localhost' });
+  await ssrfHost.get('voice_main')!.idle();
   assert.equal(requests.length, 0, 'localhost request was blocked before sending Authorization');
-  const ssrfFailEvent = ssrfStore.claim(10)!.events.find(e => e.kind === 'plugin:voice-tts:ready')!;
+  const ssrfFailEvent = ssrfStore.claim(10)!.events.find(e => e.kind === 'app:voice_main:ready')!;
   assert.match(String((ssrfFailEvent.payload.data as any).error), /local or private network/);
-  await ssrfHost.stop();
+  await ssrfMgr.stop();
 
   // 2. With allowLocalBaseUrl=true, full async synthesis, ctx.media playback, redirect block, secret scrubbing, and daily budget work.
-  cfg.extensions.settings['voice-tts'] = {
-    baseUrl: `http://127.0.0.1:${port}/v1`,
-    model: 'cosyvoice-v2',
-    voice: 'qiuyue-soft',
-    format: 'mp3',
-    speed: 1.05,
-    requestsPerDay: 5,
-    allowLocalBaseUrl: true,
-  };
   const store = new Store(':memory:');
   t.after(() => store.close());
-  const loaded = await loadUserPlugin('voice-tts', cfg, store, name => name === 'VOICE_TTS_API_KEY' ? secret : undefined, AbortSignal.timeout(5000));
-  const host = new PluginHost([loaded.plugin]);
-  await host.start();
-  t.after(async () => { await host.stop(); });
+  const cfg = makeAppTestConfig({
+    appsDirectory: appsDir,
+    appsDataDirectory: join(dir, 'data'),
+    apps: {
+      voice_main: {
+        app: 'voice-tts',
+        enabled: true,
+        tokenEnv: 'VOICE_CUSTOM_KEY',
+        settings: {
+          baseUrl: `http://127.0.0.1:${port}/v1`,
+          model: 'cosyvoice-v2',
+          voice: 'qiuyue-soft',
+          format: 'mp3',
+          speed: 1.05,
+          requestsPerDay: 5,
+          allowLocalBaseUrl: true,
+        },
+      },
+    },
+  });
+  const host = new AppHost();
+  const mgr = new AppManager({
+    config: cfg,
+    registry,
+    host,
+    store,
+    credential: name => (name === 'VOICE_CUSTOM_KEY' ? secret : undefined),
+  });
+  await mgr.start();
+  t.after(async () => { await mgr.stop(); });
   const thought: ThoughtContext = { generation: store.settings().generation, sources: new Set(), triggers: new Set(), lifeOnly: false };
-  const tools = createTools(cfg, store, () => thought, undefined, host);
+  const tools = createTools(cfg as any, store, () => thought, undefined, asToolsHost(host));
   const run = (name: string, args: Record<string, unknown>) => tools.current().find(tool => tool.name === name)!.execute('call', args);
+  const voiceInst = host.get('voice_main')!;
 
   // Synthesize an MP3 clip asynchronously.
-  const started = jsonOf(await run('voice_speak', { text: '晚安呀，早点休息', instructions: 'gentle warm tone' }));
+  const started = jsonOf(await run('voice_main__speak', { text: '晚安呀，早点休息', instructions: 'gentle warm tone' }));
   assert.match(started.voiceId, /^voice:[0-9a-f-]{36}$/);
   assert.equal(started.status, 'synthesizing');
   assert.equal(started.voice, 'qiuyue-soft');
-  await loaded.plugin.idle!();
+  await voiceInst.idle();
 
   assert.equal(requests[0]!.path, '/v1/audio/speech');
   assert.equal(requests[0]!.auth, `Bearer ${secret}`);
@@ -274,7 +311,7 @@ test('voice_speak synthesizes asynchronously, supports ctx.media playback, enfor
     instructions: 'gentle warm tone',
   });
 
-  const readyEvent = store.claim(10)!.events.find(e => e.kind === 'plugin:voice-tts:ready')!;
+  const readyEvent = store.claim(10)!.events.find(e => e.kind === 'app:voice_main:ready')!;
   assert.equal(readyEvent.payload.origin, 'self');
   assert.equal((readyEvent.payload.data as any).voiceId, started.voiceId);
   assert.equal((readyEvent.payload.data as any).status, 'ready');
@@ -293,93 +330,92 @@ test('voice_speak synthesizes asynchronously, supports ctx.media playback, enfor
 
   // Synthesize an Ogg Opus clip (maps format 'ogg' -> response_format 'opus').
   mode = 'ogg';
-  const oggStart = jsonOf(await run('voice_speak', { text: '明天见', voice: 'qiuyue-bright', format: 'ogg', speed: 1.0 }));
-  await loaded.plugin.idle!();
+  await run('voice_main__speak', { text: '明天见', voice: 'qiuyue-bright', format: 'ogg', speed: 1.0 });
+  await voiceInst.idle();
   assert.equal(requests[1]!.body.response_format, 'opus');
-  const oggEvent = store.claim(10)!.events.find(e => e.kind === 'plugin:voice-tts:ready')!;
+  const oggEvent = store.claim(10)!.events.find(e => e.kind === 'app:voice_main:ready')!;
   assert.equal((oggEvent.payload.data as any).mimeType, 'audio/ogg');
   assert.equal((oggEvent.payload.data as any).durationSeconds, 3);
 
   // Library search & filtering works cleanly.
-  const allClips = jsonOf(await run('voice_library', {}));
+  const allClips = jsonOf(await run('voice_main__library', {}));
   assert.equal(allClips.total, 2);
-  const filtered = jsonOf(await run('voice_library', { query: '晚安', voice: 'qiuyue-soft' }));
+  const filtered = jsonOf(await run('voice_main__library', { query: '晚安', voice: 'qiuyue-soft' }));
   assert.equal(filtered.total, 1);
   assert.equal(filtered.items[0].voiceId, started.voiceId);
   assert.equal(filtered.items[0].available, true);
 
   // Redirect is blocked cleanly.
   mode = 'redirect';
-  await run('voice_speak', { text: 'Redirect test' });
-  await loaded.plugin.idle!();
-  const redirectEv = store.claim(10)!.events.find(e => e.kind === 'plugin:voice-tts:ready')!;
+  await run('voice_main__speak', { text: 'Redirect test' });
+  await voiceInst.idle();
+  const redirectEv = store.claim(10)!.events.find(e => e.kind === 'app:voice_main:ready')!;
   assert.match(String((redirectEv.payload.data as any).error), /redirects are disabled/);
 
-  // Auth error scrubs secret value before publishing or storing.
+  // Auth error scrubs secret value before publishing or storing, and hints the effective tokenEnv.
   mode = 'auth-error';
-  await run('voice_speak', { text: 'Auth test' });
-  await loaded.plugin.idle!();
-  const authEv = store.claim(10)!.events.find(e => e.kind === 'plugin:voice-tts:ready')!;
-  assert.match(String((authEv.payload.data as any).error), /HTTP 401.*<REDACTED>.*VOICE_TTS_API_KEY/);
+  await run('voice_main__speak', { text: 'Auth test' });
+  await voiceInst.idle();
+  const authEv = store.claim(10)!.events.find(e => e.kind === 'app:voice_main:ready')!;
+  assert.match(String((authEv.payload.data as any).error), /HTTP 401.*<REDACTED>.*VOICE_CUSTOM_KEY/);
   assert.ok(!JSON.stringify(authEv).includes(secret));
   assert.ok(!JSON.stringify(store.logs(50)).includes(secret));
 
   // Non-audio HTTP 200 body (e.g. HTML error page) is rejected instead of saving junk.
   mode = 'html';
-  await run('voice_speak', { text: 'Html test' });
-  await loaded.plugin.idle!();
-  const htmlEv = store.claim(10)!.events.find(e => e.kind === 'plugin:voice-tts:ready')!;
+  await run('voice_main__speak', { text: 'Html test' });
+  await voiceInst.idle();
+  const htmlEv = store.claim(10)!.events.find(e => e.kind === 'app:voice_main:ready')!;
   assert.match(String((htmlEv.payload.data as any).error), /not a recognized MP3, Ogg, WAV, or FLAC/);
 
   // Daily budget (5/day) is now exhausted synchronously.
-  await assert.rejects(run('voice_speak', { text: 'Over budget' }), /daily synthesis budget/);
+  await assert.rejects(run('voice_main__speak', { text: 'Over budget' }), /daily synthesis budget/);
 });
 
-test('restart recovery reports interrupted jobs and recovers clips whose audio file committed before restart', async t => {
+test('restart recovery reports interrupted jobs and recovers clips whose audio file committed before restart via onStart', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'qiuyue-voice-recover-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const pluginsDir = join(dir, 'plugins');
-  await installPackagedPlugin(pluginsDir, 'voice-tts');
+  const appsDir = join(dir, 'apps');
+  await installPackagedApp(appsDir, 'voice-tts');
 
-  const cfg = config();
-  cfg.extensions.directory = pluginsDir;
-  cfg.extensions.dataDirectory = join(dir, 'data');
-  cfg.plugins['voice-tts'] = true;
+  const cfg = makeAppTestConfig({
+    appsDirectory: appsDir,
+    appsDataDirectory: join(dir, 'data'),
+    apps: { voice_main: { app: 'voice-tts', enabled: true } },
+  });
   const store = new Store(':memory:');
   t.after(() => store.close());
 
   const cutShortId = `voice:${crypto.randomUUID()}`;
   const committedId = `voice:${crypto.randomUUID()}`;
   const committedUuid = committedId.slice('voice:'.length);
-  const pluginDataDir = join(cfg.extensions.dataDirectory, 'voice-tts');
-  mkdirSync(pluginDataDir, { recursive: true });
-  writeFileSync(join(pluginDataDir, `${committedUuid}.mp3`), mp3(100));
+  const instanceDataDir = join(cfg.appsDataDirectory, 'voice_main');
+  mkdirSync(instanceDataDir, { recursive: true });
+  writeFileSync(join(instanceDataDir, `${committedUuid}.mp3`), mp3(100));
 
-  // Seed plugin storage with two unfinished jobs as if daemon stopped mid-flight.
-  store.setSetting('plugin:voice-tts:underWay', {
+  // Seed instance storage with two unfinished jobs as if daemon stopped mid-flight.
+  store.setSetting('app:voice_main:underWay', {
     [cutShortId]: { id: cutShortId, text: 'Interrupted clip', voice: 'alloy', model: 'gpt-4o-mini-tts', format: 'mp3', speed: 1, startedAt: 1000 },
     [committedId]: { id: committedId, text: 'Committed clip', voice: 'alloy', model: 'gpt-4o-mini-tts', format: 'mp3', speed: 1, startedAt: 2000 },
   });
 
-  const loaded = await loadUserPlugin('voice-tts', cfg, store, () => undefined, AbortSignal.timeout(5000));
-  const host = new PluginHost([loaded.plugin]);
-  await host.start();
-  t.after(async () => { await host.stop(); });
+  const registry = new AppRegistry({ appsDirectory: appsDir });
+  const host = new AppHost();
+  const mgr = new AppManager({ config: cfg, registry, host, store });
+  await mgr.start();
+  t.after(async () => { await mgr.stop(); });
   const thought: ThoughtContext = { generation: store.settings().generation, sources: new Set(), triggers: new Set(), lifeOnly: false };
-  const tools = createTools(cfg, store, () => thought, undefined, host);
+  const tools = createTools(cfg as any, store, () => thought, undefined, asToolsHost(host));
 
-  // Wait for the post-activation 1000ms recovery timer to reconcile underWay automatically without any tool call.
-  await new Promise(resolve => setTimeout(resolve, 1150));
-  await loaded.plugin.idle!();
-  assert.deepEqual(store.setting('plugin:voice-tts:underWay'), {});
+  // Recovery runs deterministically during onStart() without waiting for a polling timer.
+  assert.deepEqual(store.setting('app:voice_main:underWay'), {});
 
-  // Calling voice_library afterwards sees the recovered clip and produces no duplicate recovery events.
-  const lib = jsonOf(await tools.current().find(tool => tool.name === 'voice_library')!.execute('lib', {}));
+  const lib = jsonOf(await tools.current().find(tool => tool.name === 'voice_main__library')!.execute('lib', {}));
   assert.equal(lib.total, 1);
   assert.equal(lib.items[0].voiceId, committedId);
   assert.equal(lib.items[0].available, true);
 
-  const events = store.claim(10)!.events.filter(e => e.kind === 'plugin:voice-tts:ready');
+  const events = store.claim(10)!.events.filter(e => e.kind === 'app:voice_main:ready');
   assert.equal(events.length, 2, 'exactly one ready event per unfinished job');
   const failedEv = events.find(e => (e.payload.data as any).voiceId === cutShortId)!;
   const okEv = events.find(e => (e.payload.data as any).voiceId === committedId)!;
@@ -392,20 +428,30 @@ test('restart recovery reports interrupted jobs and recovers clips whose audio f
   assert.equal(played.content[1]?.type, 'media');
   assert.equal((played.content[1] as any).data, mp3(100).toString('base64'));
 
-  // Clean startup with empty underWay registers zero background polling timers.
+  // Clean startup with empty underWay registers zero onStart hooks and zero background polling timers.
   const intervals: number[] = [];
+  const startHooks: number[] = [];
   const noopCtx = (underWay: Record<string, unknown>) => ({
-    id: 'voice-tts',
+    appId: 'voice-tts',
+    instanceId: 'voice_main',
     settings: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini-tts', voice: 'alloy', format: 'mp3', speed: 1, apiKeyEnv: 'VOICE_TTS_API_KEY', timeoutMs: 60_000, requestsPerDay: 60, allowLocalBaseUrl: false },
+    permissions: { allow: '*', deny: [] },
     directory: dir,
     dataDirectory: dir,
     signal: new AbortController().signal,
     credential: () => undefined,
     tool: () => {},
-    adapter: () => {},
-    observe: () => {},
-    media: () => {},
+    catalog: () => {},
     activity: () => {},
+    promptNote: () => {},
+    observe: () => {},
+    images: () => {},
+    media: () => {},
+    display: () => {},
+    recordFormatter: () => {},
+    encodeMedia: () => {},
+    resolveMedia: () => {},
+    onStart: () => { startHooks.push(1); },
     every: (ms: number) => { intervals.push(ms); },
     background: () => {},
     publish: () => {},
@@ -415,32 +461,30 @@ test('restart recovery reports interrupted jobs and recovers clips whose audio f
   });
   setupVoiceTts(noopCtx({}) as never);
   assert.deepEqual(intervals, [], 'clean startup schedules no polling timer');
+  assert.deepEqual(startHooks, [], 'clean startup schedules no recovery hook');
   setupVoiceTts(noopCtx({ [cutShortId]: { id: cutShortId, text: 'x', voice: 'alloy', model: 'm', format: 'mp3', speed: 1, startedAt: 1 } }) as never);
-  assert.deepEqual(intervals, [1000], 'pending recovery schedules one 1000ms recovery timer');
+  assert.deepEqual(intervals, [], 'recovery uses onStart instead of a polling timer');
+  assert.equal(startHooks.length, 1, 'pending recovery registers one onStart hook');
 });
 
-test('voice_send delivers to QQ group/private and Telegram multipart sendVoice, obeys permissions/chatTarget/stale/endsThought, and preserves ADR-0008 unknown outcomes', async t => {
+test('voice-tts send resolves voice:<uuid> via ctx.resolveMedia to QQ & Telegram, obeys permissions/chatTarget/stale/endsThought, and preserves ADR-0008 unknown outcomes', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'qiuyue-voice-send-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const pluginsDir = join(dir, 'plugins');
-  await installPackagedPlugin(pluginsDir, 'voice-tts');
+  const appsDir = join(dir, 'apps');
+  await installPackagedApp(appsDir, 'voice-tts');
 
-  const cfg = config();
-  cfg.extensions.directory = pluginsDir;
-  cfg.extensions.dataDirectory = join(dir, 'data');
-  cfg.plugins['voice-tts'] = true;
   const store = new Store(':memory:');
   t.after(() => store.close());
 
-  // Seed one ready Ogg Opus clip directly in library + disk.
   const voiceId = `voice:${crypto.randomUUID()}`;
   const uuid = voiceId.slice('voice:'.length);
   const audioBytes = oggOpus(3);
-  const pluginDataDir = join(cfg.extensions.dataDirectory, 'voice-tts');
-  mkdirSync(pluginDataDir, { recursive: true });
-  const audioFile = join(pluginDataDir, `${uuid}.ogg`);
+  const dataDir = join(dir, 'data');
+  const instanceDataDir = join(dataDir, 'voice_main');
+  mkdirSync(instanceDataDir, { recursive: true });
+  const audioFile = join(instanceDataDir, `${uuid}.ogg`);
   writeFileSync(audioFile, audioBytes);
-  store.setSetting('plugin:voice-tts:library', [{
+  store.setSetting('app:voice_main:library', [{
     id: voiceId,
     text: '早安，今天天气不错',
     voice: 'qiuyue',
@@ -455,78 +499,118 @@ test('voice_send delivers to QQ group/private and Telegram multipart sendVoice, 
     uses: [],
   }]);
 
-  // Set up QQ adapter + Telegram adapter + voice-tts plugin together in one PluginHost.
   const qqSent: { action: string; args: Record<string, unknown> }[] = [];
   let failQqNext = false;
-  const qqAdapter: SocialAdapter = {
-    execute: async (action, args) => {
-      qqSent.push({ action, args });
+  const snowlumaReg = createSnowlumaRegistration({
+    store,
+    createClient: makeMockSnowlumaClientFactory(async (_inst, action, params) => {
+      qqSent.push({ action, args: params });
+      if (action === 'get_group_msg_history') return { messages: [] };
       if (failQqNext) throw new Error('websocket disconnected mid-send');
       return { message_id: -55 };
-    },
-  };
-  const qqAccount = cfg.adapters[0]!;
-  const qqPlugin = scopePlugin(snowlumaToolsPlugin(cfg, qqAccount, qqAdapter), qqAccount.id, getSnowLumaCatalog().actions, qqAdapter);
+    }),
+  });
 
   const tgUploads: { url: string; fields: Record<string, unknown>; file?: { name: string; type: string; bytes: Buffer } }[] = [];
-  const tgAccount: AdapterConfig = { ...qqAccount, id: 'tg_main', driver: 'telegram', accountId: '900', tokenEnv: 'TG_TOKEN', receive: 'manual', groups: [] };
-  const tgPlugin = nativeAdapterPlugin(telegramAdapter(tgAccount, () => '900:test', (async (url: string | URL | Request, init?: RequestInit) => {
-    const href = String(url);
-    if (href.endsWith('/getMe')) return new Response(JSON.stringify({ ok: true, result: { id: 900 } }), { headers: { 'content-type': 'application/json' } });
-    if (href.endsWith('/getWebhookInfo')) return new Response(JSON.stringify({ ok: true, result: { url: '' } }), { headers: { 'content-type': 'application/json' } });
-    const form = init?.body as FormData;
-    assert.ok(form instanceof FormData, 'Telegram sendVoice uses multipart/form-data');
-    const fields: Record<string, unknown> = {};
-    let file: { name: string; type: string; bytes: Buffer } | undefined;
-    for (const [k, v] of form.entries()) {
-      if (v instanceof File) {
-        file = { name: v.name, type: v.type, bytes: Buffer.from(await v.arrayBuffer()) };
-      } else {
-        fields[k] = v;
+  const telegramReg = createTelegramRegistration({
+    store,
+    fetcher: (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.endsWith('/getMe')) return new Response(JSON.stringify({ ok: true, result: { id: Number(TG_ACCOUNT_ID) } }), { headers: { 'content-type': 'application/json' } });
+      if (href.endsWith('/getWebhookInfo')) return new Response(JSON.stringify({ ok: true, result: { url: '' } }), { headers: { 'content-type': 'application/json' } });
+      const form = init?.body as FormData;
+      assert.ok(form instanceof FormData, 'Telegram sendVoice uses multipart/form-data');
+      const fields: Record<string, unknown> = {};
+      let file: { name: string; type: string; bytes: Buffer } | undefined;
+      for (const [k, v] of form.entries()) {
+        if (v instanceof File) {
+          file = { name: v.name, type: v.type, bytes: Buffer.from(await v.arrayBuffer()) };
+        } else {
+          fields[k] = v;
+        }
       }
-    }
-    tgUploads.push({ url: href, fields, file });
-    return new Response(JSON.stringify({ ok: true, result: { message_id: 777, chat: { id: -100123, type: 'supergroup' } } }), { headers: { 'content-type': 'application/json' } });
-  }) as typeof fetch), store);
+      tgUploads.push({ url: href, fields, file });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 777, chat: { id: -100123, type: 'supergroup' } } }), { headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch,
+  });
 
-  const loaded = await loadUserPlugin('voice-tts', cfg, store, () => undefined, AbortSignal.timeout(5000));
-  const host = new PluginHost([qqPlugin, tgPlugin, loaded.plugin]);
-  await host.start();
-  t.after(async () => { await host.stop(); });
+  const cfg = makeAppTestConfig({
+    appsDirectory: appsDir,
+    appsDataDirectory: dataDir,
+    apps: {
+      qq_main: {
+        app: 'snowluma',
+        enabled: true,
+        accountId: QQ_ACCOUNT_ID,
+        settings: { features: { stickers: false, faces: false, qzoneShare: false } },
+      },
+      tg_main: {
+        app: 'telegram',
+        enabled: true,
+        accountId: TG_ACCOUNT_ID,
+        tokenEnv: 'TG_TOKEN',
+        settings: { receive: 'manual' },
+      },
+      voice_main: {
+        app: 'voice-tts',
+        enabled: true,
+      },
+    },
+  });
+
+  const registry = new AppRegistry({ appsDirectory: appsDir, builtins: [snowlumaReg, telegramReg] });
+  const host = new AppHost();
+  const mgr = new AppManager({
+    config: cfg,
+    registry,
+    host,
+    store,
+    credential: name => (name === 'TG_TOKEN' ? `${TG_ACCOUNT_ID}:test` : name === 'SNOWLUMA_TOKEN' ? 'qq-token' : undefined),
+  });
+  await mgr.start();
+  t.after(async () => { await mgr.stop(); });
 
   const thought: ThoughtContext = { generation: store.settings().generation, sources: new Set(), triggers: new Set(), lifeOnly: false };
-  const tools = createTools(cfg, store, () => thought, undefined, host);
-  const sendTool = tools.current().find(tool => tool.name === 'voice_send')!;
+  const tools = createTools(cfg as any, store, () => thought, undefined, asToolsHost(host));
+  const sendTool = tools.current().find(tool => tool.name === 'voice_main__send')!;
   assert.ok(sendTool);
 
-  // Verify stale, endsThought, and chatTarget hooks across QQ and Telegram.
-  assert.equal(host.endsThought('voice_send', {}), true);
-  assert.equal(host.chatTarget('voice_send', { voiceId, group_id: 100 }, true), 'qq:900:group:100');
-  assert.equal(host.chatTarget('voice_send', { voiceId, user_id: 7 }, true), 'qq:900:private:7');
-  assert.equal(host.chatTarget('voice_send', { voiceId, chat_id: -100123, message_thread_id: 5 }, true), 'telegram:900:thread:-100123%2F5');
+  // Verify ctx.resolveMedia works for voice:<uuid> across chat apps.
+  assert.equal(host.resolveMedia(voiceId, 'qq_main__send_group_msg'), `base64://${audioBytes.toString('base64')}`);
+  assert.deepEqual(host.resolveMedia(voiceId, 'tg_main__sendVoice'), {
+    file: audioFile,
+    filename: `${uuid}.ogg`,
+    contentType: 'audio/ogg',
+  });
 
-  // 1. Send to QQ group chat -> record segment with base64://, action record keeps only voiceId (not megabytes of audio).
+  // Verify stale, endsThought, and chatTarget hooks across QQ and Telegram.
+  assert.equal(host.endsThought('voice_main__send', {}), true);
+  assert.equal(host.chatTarget('voice_main__send', { voiceId, group_id: 100 }, true), `qq:${QQ_ACCOUNT_ID}:group:100`);
+  assert.equal(host.chatTarget('voice_main__send', { voiceId, user_id: 7 }, true), `qq:${QQ_ACCOUNT_ID}:private:7`);
+  assert.equal(host.chatTarget('voice_main__send', { voiceId, chat_id: -100123, message_thread_id: 5 }, true), `telegram:${TG_ACCOUNT_ID}:thread:-100123%2F5`);
+
+  // 1. Send to QQ group chat -> resolved to base64:// via ctx.resolveMedia + snowluma encodeMedia; action ledger stores only voiceId.
   const grpRes = jsonOf(await sendTool.execute('s1', { voiceId, group_id: 100 }));
   assert.equal(grpRes.outcome, 'success');
-  assert.equal(qqSent[0]!.action, 'send_group_msg');
-  assert.deepEqual(qqSent[0]!.args, {
+  assert.equal(qqSent.at(-1)!.action, 'send_group_msg');
+  assert.deepEqual(qqSent.at(-1)!.args, {
     group_id: 100,
     message: [{ type: 'record', data: { file: `base64://${audioBytes.toString('base64')}` } }],
   });
   const grpAction = store.actionById(grpRes.actionId)!;
   assert.equal(grpAction.status, 'success');
-  assert.equal(grpAction.conversation, 'qq:900:group:100');
+  assert.equal(grpAction.conversation, `qq:${QQ_ACCOUNT_ID}:group:100`);
   assert.equal(grpAction.args.voiceId, voiceId);
   assert.ok(!JSON.stringify(grpAction.args).includes('base64://'), 'action args never store raw audio bytes');
 
   // 2. Send to QQ private chat -> send_private_msg.
   const privRes = jsonOf(await sendTool.execute('s2', { voiceId, user_id: 7 }));
   assert.equal(privRes.outcome, 'success');
-  assert.equal(qqSent[1]!.action, 'send_private_msg');
-  assert.equal(qqSent[1]!.args.user_id, 7);
-  assert.equal(store.actionById(privRes.actionId)?.conversation, 'qq:900:private:7');
+  assert.equal(qqSent.at(-1)!.action, 'send_private_msg');
+  assert.equal(qqSent.at(-1)!.args.user_id, 7);
+  assert.equal(store.actionById(privRes.actionId)?.conversation, `qq:${QQ_ACCOUNT_ID}:private:7`);
 
-  // 3. Send to Telegram chat -> sendVoice multipart upload with audio bytes, filename, contentType, duration, caption, thread.
+  // 3. Send to Telegram chat -> sendVoice multipart upload resolved via ctx.resolveMedia + telegram encodeMedia.
   const tgRes = jsonOf(await sendTool.execute('s3', { voiceId, chat_id: -100123, message_thread_id: 5, caption: '早安' }));
   assert.equal(tgRes.outcome, 'success');
   assert.equal(tgUploads.length, 1);
@@ -538,7 +622,7 @@ test('voice_send delivers to QQ group/private and Telegram multipart sendVoice, 
   assert.equal(tgUploads[0]!.file?.name, `${uuid}.ogg`);
   assert.equal(tgUploads[0]!.file?.type, 'audio/ogg');
   assert.deepEqual(tgUploads[0]!.file?.bytes, audioBytes);
-  assert.equal(store.actionById(tgRes.actionId)?.conversation, 'telegram:900:thread:-100123%2F5');
+  assert.equal(store.actionById(tgRes.actionId)?.conversation, `telegram:${TG_ACCOUNT_ID}:thread:-100123%2F5`);
 
   // 4. ADR-0008 unknown outcome preservation: transport error after dispatch records status='unknown' and points to inspect_actions.
   failQqNext = true;
@@ -554,15 +638,44 @@ test('voice_send delivers to QQ group/private and Telegram multipart sendVoice, 
   failQqNext = false;
 
   // Library records all uses including unknown outcomes, while useCount counts only confirmed successes.
-  const lib = jsonOf(await tools.current().find(tool => tool.name === 'voice_library')!.execute('lib', {}));
+  const lib = jsonOf(await tools.current().find(tool => tool.name === 'voice_main__library')!.execute('lib', {}));
   assert.equal(lib.items[0].useCount, 3);
   assert.ok(lib.items[0].uses.some((use: any) => use.actionId === unknownActionId && use.status === 'unknown'));
 
-  // 5. Permission checks block denied operations before dispatch.
-  qqAccount.tools = { allow: '*', deny: ['send_group_msg'] };
-  await assert.rejects(sendTool.execute('s5', { voiceId, group_id: 100 }), /has send_group_msg enabled|not enabled/);
+  // 5. Permission checks block denied operations before dispatch (re-instantiating qq_main with send_group_msg denied).
+  const deniedCfg = makeAppTestConfig({
+    appsDirectory: appsDir,
+    appsDataDirectory: dataDir,
+    apps: {
+      qq_main: {
+        app: 'snowluma',
+        enabled: true,
+        accountId: QQ_ACCOUNT_ID,
+        tools: { allow: '*', deny: ['send_group_msg'] },
+        settings: { features: { stickers: false, faces: false, qzoneShare: false } },
+      },
+      voice_main: {
+        app: 'voice-tts',
+        enabled: true,
+      },
+    },
+  });
+  const deniedHost = new AppHost();
+  const deniedMgr = new AppManager({
+    config: deniedCfg,
+    registry,
+    host: deniedHost,
+    store,
+    credential: name => (name === 'SNOWLUMA_TOKEN' ? 'qq-token' : undefined),
+  });
+  await deniedMgr.start();
+  t.after(async () => { await deniedMgr.stop(); });
+  const deniedTools = createTools(deniedCfg as any, store, () => thought, undefined, asToolsHost(deniedHost));
+  const deniedSend = deniedTools.current().find(tool => tool.name === 'voice_main__send')!;
+  await assert.rejects(deniedSend.execute('s5', { voiceId, group_id: 100 }), /has send_group_msg enabled|not enabled/);
+
   // Missing audio file fails cleanly before recording an action.
   rmSync(audioFile);
   assert.equal(existsSync(audioFile), false);
-  await assert.rejects(sendTool.execute('s6', { voiceId, user_id: 7 }), /does not exist or its audio file is unavailable/);
+  await assert.rejects(deniedSend.execute('s6', { voiceId, user_id: 7 }), /does not exist or its audio file is unavailable/);
 });

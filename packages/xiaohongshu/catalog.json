@@ -1,0 +1,171 @@
+{
+  "source": {
+    "name": "Xiaohongshu App",
+    "version": "1.0.0",
+    "license": "MIT"
+  },
+  "frequent": [
+    "browse",
+    "read",
+    "history",
+    "keep",
+    "like",
+    "share"
+  ],
+  "actions": [
+    {
+      "name": "browse",
+      "category": "discovery",
+      "summary": "Browse Xiaohongshu recommendations or search for a topic (previews only).",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "read",
+      "category": "reading",
+      "summary": "Read a Xiaohongshu note by ID, URL, or xhslink.com short link with attached images and comments.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "input": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "An item ID or platform URL"
+          },
+          "restart": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "input"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "history",
+      "category": "reading",
+      "summary": "Browse local Xiaohongshu reading history or cached favorites with last confirmed account states.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "savedOnly": {
+            "type": "boolean"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "keep",
+      "category": "interactions",
+      "summary": "Favorite or unfavorite a discovered Xiaohongshu note on the logged-in account.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "saved": {
+            "type": "boolean"
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 1000
+          }
+        },
+        "required": [
+          "id",
+          "saved"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "like",
+      "category": "interactions",
+      "summary": "Like or unlike a discovered Xiaohongshu note on the logged-in account.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "liked": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "liked"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "share",
+      "category": "sharing",
+      "summary": "Share a Xiaohongshu note into a QQ group or private chat as its standalone share link.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "Xiaohongshu note ID, note URL, or xhslink.com short link"
+          },
+          "group_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Target QQ group ID; specify exactly one of group_id or user_id"
+          },
+          "user_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Target QQ friend user ID; specify exactly one of group_id or user_id"
+          },
+          "instance": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "QQ app instance ID (optional when only one QQ app instance can send the share)"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

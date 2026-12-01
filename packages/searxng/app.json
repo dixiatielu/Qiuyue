@@ -1,10 +1,18 @@
 {
   "id": "searxng",
-  "apiVersion": 2,
-  "version": "0.1.0",
+  "apiVersion": 3,
+  "version": "1.0.0",
   "name": "开放联网搜索",
-  "description": "可切换后端的开源联网搜索插件，支持自托管 SearXNG JSON API 以及 Tavily、博查（Bocha）、Brave Search 预设；内置限速、每日预算与冷却保护，并将检索结果记为可引用经历。",
+  "description": "可切换后端的开源联网搜索应用，支持自托管 SearXNG JSON API 以及 Tavily、博查（Bocha）、Brave Search 预设；内置限速、每日预算与冷却保护，并将检索结果记为可引用经历。",
+  "category": "utility",
+  "catalogFile": "catalog.json",
   "defaultEnabled": false,
+  "contextVersion": "2",
+  "traits": {
+    "multiInstance": true,
+    "reload": "hot",
+    "essential": false
+  },
   "defaults": {
     "provider": "searxng",
     "baseUrl": "http://127.0.0.1:8080",
@@ -40,7 +48,7 @@
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
         "credential": true,
         "title": "搜索 API 凭据名称",
-        "description": "凭据值在模型页单独填写。tavily、bocha、brave 必填；searxng 仅在服务启用 Bearer 鉴权时使用。"
+        "description": "凭据值在模型页单独填写；可由实例顶层 tokenEnv 覆盖。tavily、bocha、brave 必填；searxng 仅在服务启用 Bearer 鉴权时使用。"
       },
       "maxResults": {
         "type": "integer",
@@ -82,7 +90,6 @@
     "required": [
       "provider",
       "baseUrl",
-      "apiKeyEnv",
       "maxResults",
       "language",
       "timeoutMs",
@@ -91,6 +98,5 @@
       "cooldownMs"
     ],
     "additionalProperties": false
-  },
-  "contextVersion": "1"
+  }
 }

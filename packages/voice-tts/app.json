@@ -1,10 +1,18 @@
 {
   "id": "voice-tts",
-  "apiVersion": 2,
-  "version": "0.1.0",
+  "apiVersion": 3,
+  "version": "1.0.0",
   "name": "自定义语音合成 (Voice TTS)",
   "description": "通过 OpenAI 兼容 /audio/speech 接口（如 OpenAI TTS、Fish Speech、GPT-SoVITS / CosyVoice 网关）异步合成自定义语音，维护本地语音库，支持通过 view_event_media 试听后再发送到 QQ 群/私聊或 Telegram 聊天。",
+  "category": "creative",
+  "catalogFile": "catalog.json",
   "defaultEnabled": false,
+  "contextVersion": "2",
+  "traits": {
+    "multiInstance": true,
+    "reload": "hot",
+    "essential": false
+  },
   "defaults": {
     "baseUrl": "https://api.openai.com/v1",
     "model": "gpt-4o-mini-tts",
@@ -40,7 +48,11 @@
       },
       "format": {
         "type": "string",
-        "enum": ["mp3", "ogg", "wav"],
+        "enum": [
+          "mp3",
+          "ogg",
+          "wav"
+        ],
         "title": "默认音频格式",
         "description": "mp3、ogg（Ogg Opus）或 wav。Telegram sendVoice 与多模态听觉模型均原生支持 mp3 与 ogg。"
       },
@@ -55,7 +67,7 @@
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
         "credential": true,
         "title": "TTS API 凭据名称",
-        "description": "凭据值在模型与凭据页单独保存；无需鉴权的本地网关可留空凭据值。"
+        "description": "凭据值在模型与凭据页单独保存；无需鉴权的本地网关可留空凭据值，也可由实例顶层 tokenEnv 覆盖。"
       },
       "timeoutMs": {
         "type": "integer",
@@ -81,12 +93,10 @@
       "voice",
       "format",
       "speed",
-      "apiKeyEnv",
       "timeoutMs",
       "requestsPerDay",
       "allowLocalBaseUrl"
     ],
     "additionalProperties": false
-  },
-  "contextVersion": "1"
+  }
 }

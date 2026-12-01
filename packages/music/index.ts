@@ -1,12 +1,25 @@
 import { isIP } from 'node:net';
-import type { MediaLocation, PluginCall, PluginContext, PluginDefinition } from '../../src/plugin-sdk.js';
-import metadata from './plugin.json' with { type: 'json' };
-import { PlatformNetwork, canShareInQq, qqShareChat, qqShareParameters, qqShareTarget, type NetworkSettings, type PluginStorage, type QqShareArgs } from '../online-reading/index.js';
+import { defineApp, type AppCall, type AppContext, type AppManifest, type MediaLocation } from '../../src/app-sdk.js';
+import manifestJson from './app.json' with { type: 'json' };
+import {
+  PlatformNetwork,
+  canShareInQq,
+  qqShareChat,
+  qqShareParameters,
+  qqShareTarget,
+  resolveCredentialEnv,
+  type AppStorage,
+  type NetworkSettings,
+  type QqShareArgs,
+} from '../online-reading/index.js';
+
+const manifest = manifestJson as AppManifest;
+const DEFAULT_API_KEY_ENV = 'MUSIC_API_TOKEN';
 
 export interface MusicSettings extends NetworkSettings {
   country: string;
   customApiBaseUrl: string;
-  apiKeyEnv: string;
+  apiKeyEnv?: string;
   maxResults: number;
 }
 
@@ -53,7 +66,7 @@ export interface LyricsResult {
   error?: string;
 }
 
-const agent = 'qiuyue-digital-life/0.1 (music-plugin)';
+const agent = 'qiuyue-digital-life/1.0 (music-app)';
 const itunesApi = 'https://itunes.apple.com';
 const lrclibApi = 'https://lrclib.net/api';
 const allowedPreviewHosts = /(^|\.)(itunes\.apple\.com|mzstatic\.com|music\.126\.net|music\.163\.com)$/;
@@ -131,7 +144,7 @@ export function parseMusicId(input: string): { source: 'itunes' | 'netease'; raw
 
 /** Local navigation and favorites cache for discovered/read tracks. Never claims remote account sync. */
 export class MusicHistory {
-  constructor(private storage: PluginStorage) {}
+  constructor(private storage: AppStorage) {}
   private entries(): MusicHistoryEntry[] { return this.storage.get<MusicHistoryEntry[]>('history', [])!; }
   get(id: string): MusicHistoryEntry | undefined { return this.entries().find(item => item.id === id || item.url === id); }
   private write(entries: MusicHistoryEntry[]) {
@@ -177,9 +190,10 @@ export class MusicClient {
   readonly history: MusicHistory;
   constructor(
     private network: PlatformNetwork,
-    storage: PluginStorage,
+    storage: AppStorage,
     private settings: MusicSettings,
     private credential: () => string | undefined,
+    private toolPrefix = 'music',
   ) {
     this.customBase = validateCustomMusicBaseUrl(settings.customApiBaseUrl);
     this.history = new MusicHistory(storage);
@@ -307,7 +321,7 @@ export class MusicClient {
       const songs = Array.isArray(data?.result?.songs) ? data.result.songs as unknown[] : [];
       const tracks: MusicTrack[] = songs.map(raw => this.mapNeteaseTrack(raw)).filter((item): item is MusicTrack => Boolean(item)).slice(0, limit);
       this.history.discover(tracks);
-      return { source, entity, query, count: tracks.length, tracks, note: 'Search results are metadata previews, not listened tracks. Open a track with music_read for lyrics and audio preview.' };
+      return { source, entity, query, count: tracks.length, tracks, note: `Search results are metadata previews, not listened tracks. Open a track with ${this.toolPrefix}__read for lyrics and audio preview.` };
     }
 
     const params = new URLSearchParams({
@@ -326,13 +340,13 @@ export class MusicClient {
     }
     const tracks: MusicTrack[] = rawResults.map(raw => this.mapItunesTrack(raw)).filter((item): item is MusicTrack => Boolean(item)).slice(0, limit);
     this.history.discover(tracks);
-    return { source, entity, query, count: tracks.length, tracks, note: 'Search results are metadata previews, not listened tracks. Open a track with music_read for lyrics and 30-second audio preview.' };
+    return { source, entity, query, count: tracks.length, tracks, note: `Search results are metadata previews, not listened tracks. Open a track with ${this.toolPrefix}__read for lyrics and 30-second audio preview.` };
   }
 
   private async lookupTrack(input: { id?: string; title?: string; artist?: string }, signal?: AbortSignal): Promise<MusicTrack> {
     if (input.id) {
       const parsed = parseMusicId(input.id);
-      if (!parsed) throw new Error('Use a track ID from music_search (such as itunes:123456 or netease:123456), or pass title and artist.');
+      if (!parsed) throw new Error(`Use a track ID from ${this.toolPrefix}__search (such as itunes:123456 or netease:123456), or pass title and artist.`);
       const canonicalId = `${parsed.source}:${parsed.rawId}`;
       const cached = this.history.get(canonicalId);
       if (cached) return cached;
@@ -518,14 +532,14 @@ export class MusicClient {
     };
   }
 
-  async share(args: { id: string } & QqShareArgs, call: PluginCall) {
-    const { instance, operation, target, chat } = qqShareTarget(call.adapters, args);
+  async share(args: { id: string } & QqShareArgs, call: AppCall) {
+    const { instance, operation, target, chat } = qqShareTarget(call.apps, args);
     const parsed = parseMusicId(args.id);
-    if (!parsed) throw new Error('Pass a track ID from music_search / music_read (such as itunes:123456 or netease:123456) or a track URL.');
+    if (!parsed) throw new Error(`Pass a track ID from ${this.toolPrefix}__search / ${this.toolPrefix}__read (such as itunes:123456 or netease:123456) or a track URL.`);
     const canonicalId = `${parsed.source}:${parsed.rawId}`;
     const entry = this.history.get(canonicalId) ?? await this.lookupTrack({ id: canonicalId }, call.signal);
     const shareText = `${entry.title} - ${entry.artist}\n${entry.url}`;
-    const { outcome, reused } = await call.adapters.perform('share', { instance, ...target, id: entry.id }, async dispatch => {
+    const { outcome, reused } = await call.apps.perform('share', { instance, ...target, id: entry.id }, async dispatch => {
       const receipt = await dispatch(instance, operation, { ...target, message: [{ type: 'text', data: { text: shareText } }] }) as Record<string, unknown> | null;
       const messageId = typeof receipt?.message_id === 'number' ? receipt.message_id : undefined;
       return { ...(messageId === undefined ? {} : { message_id: messageId }), receipt, id: entry.id, title: entry.title, artist: entry.artist, url: entry.url, instance };
@@ -545,25 +559,26 @@ export class MusicClient {
   }
 }
 
-export function setup(ctx: PluginContext) {
+export function setup(ctx: AppContext) {
   const settings = ctx.settings as MusicSettings;
-  const network = new PlatformNetwork(ctx.id, ctx.storage, settings);
-  const client = new MusicClient(network, ctx.storage, settings, () => ctx.credential(settings.apiKeyEnv));
+  const credentialEnv = resolveCredentialEnv(ctx, settings.apiKeyEnv, DEFAULT_API_KEY_ENV);
+  const network = new PlatformNetwork(ctx.appId, ctx.storage, settings);
+  const client = new MusicClient(network, ctx.storage, settings, () => ctx.credential(credentialEnv), ctx.instanceId);
+  const toolRef = (op: string) => `${ctx.instanceId}__${op}`;
+  const readingKind = `app:${ctx.instanceId}:reading`;
 
-  if (typeof ctx.media === 'function') {
-    ctx.media(event => {
-      if (event.kind !== `plugin:${ctx.id}:reading`) return [];
-      const result = (event.payload as { result?: unknown } | null)?.result;
-      const preview = result && typeof result === 'object' ? client.audioPreview(result as Record<string, unknown>) : undefined;
-      return preview ? [{ kind: 'audio', ...preview }] : [];
-    });
-  }
+  ctx.media(event => {
+    if (event.kind !== readingKind) return [];
+    const result = (event.payload as { result?: unknown } | null)?.result;
+    const preview = result && typeof result === 'object' ? client.audioPreview(result as Record<string, unknown>) : undefined;
+    return preview ? [{ kind: 'audio', ...preview }] : [];
+  });
 
   ctx.tool({
-    name: 'music_search',
+    name: 'search',
     readOnly: true,
     experienceKind: 'discovery',
-    description: 'Search public music tracks or artists (iTunes Search API by default; optionally netease when customApiBaseUrl is configured). Results are metadata previews only; use music_read to fetch lyrics and access the 30-second audio preview.',
+    description: `Search public music tracks or artists (iTunes Search API by default; optionally netease when customApiBaseUrl is configured). Results are metadata previews only; use ${toolRef('read')} to fetch lyrics and access the 30-second audio preview.`,
     parameters: {
       type: 'object',
       properties: {
@@ -583,14 +598,14 @@ export function setup(ctx: PluginContext) {
   });
 
   ctx.tool({
-    name: 'music_read',
+    name: 'read',
     readOnly: true,
     experienceKind: 'reading',
     description: 'Read a song’s metadata and full lyrics (from LRCLIB or configured NetEase service) by track id (e.g. itunes:123456) or by title and artist. When a 30-second audio preview is available, call view_event_media with the returned sourceId (index 0) to listen to the 30-second snippet yourself. Lyrics and 30-second previews are not the full song.',
     parameters: {
       type: 'object',
       properties: {
-        id: { type: 'string', minLength: 1, maxLength: 500, description: 'Track ID from music_search (itunes:... or netease:...) or track URL' },
+        id: { type: 'string', minLength: 1, maxLength: 500, description: `Track ID from ${toolRef('search')} (itunes:... or netease:...) or track URL` },
         title: { type: 'string', minLength: 1, maxLength: 200, description: 'Song title (used when id is omitted)' },
         artist: { type: 'string', minLength: 1, maxLength: 150, description: 'Optional artist name to refine lookup by title' },
       },
@@ -606,7 +621,7 @@ export function setup(ctx: PluginContext) {
   });
 
   ctx.tool({
-    name: 'music_history',
+    name: 'history',
     readOnly: true,
     review: true,
     description: 'Browse your local music discovery history or local favorites cache (favoritesOnly:true), including saved notes and original reading sourceId. Local navigation state only, not a synced music account.',
@@ -622,12 +637,12 @@ export function setup(ctx: PluginContext) {
   });
 
   ctx.tool({
-    name: 'music_keep',
-    description: 'Save (saved:true) or remove (saved:false) a discovered track in your local music favorites cache, with an optional personal note. This updates local plugin storage only and does not modify any external music account.',
+    name: 'keep',
+    description: 'Save (saved:true) or remove (saved:false) a discovered track in your local music favorites cache, with an optional personal note. This updates local app storage only and does not modify any external music account.',
     parameters: {
       type: 'object',
       properties: {
-        id: { type: 'string', minLength: 1, maxLength: 200, description: 'Track ID from music_search or music_read' },
+        id: { type: 'string', minLength: 1, maxLength: 200, description: `Track ID from ${toolRef('search')} or ${toolRef('read')}` },
         saved: { type: 'boolean', description: 'true to save in local favorites, false to remove' },
         note: { type: 'string', maxLength: 1000, description: 'Optional personal note (stored locally)' },
       },
@@ -641,12 +656,12 @@ export function setup(ctx: PluginContext) {
   });
 
   ctx.tool({
-    name: 'music_share',
+    name: 'share',
     experienceKind: 'share',
     stale: true,
-    available: adapters => canShareInQq(adapters),
-    chatTarget: (args, adapters) => qqShareChat(adapters, args),
-    description: 'Share a song link into a QQ group or private chat as one standalone message (title, artist, and canonical link). Specify a track id or URL and exactly one of group_id or user_id; omit instance when only one QQ adapter can send. Share only songs you actually checked, and send any personal comment as a separate chat message.',
+    available: apps => canShareInQq(apps),
+    chatTarget: (args, apps) => qqShareChat(apps, args),
+    description: 'Share a song link into a QQ group or private chat as one standalone message (title, artist, and canonical link). Specify a track id or URL and exactly one of group_id or user_id; omit instance when only one QQ app instance can send. Share only songs you actually checked, and send any personal comment as a separate chat message.',
     parameters: {
       type: 'object',
       properties: {
@@ -661,21 +676,21 @@ export function setup(ctx: PluginContext) {
 
   ctx.activity({
     activity: 'Explore music, read lyrics, or listen to 30-second track previews',
-    tools: ['music_search', 'music_read'],
-    instructions: 'Follow your own musical tastes and curiosity. Search results are metadata only; use music_read for lyrics and to expose a 30-second audio preview on sourceId (listen with view_event_media if your model supports audio). Be honest about provenance: reading lyrics is not hearing the song, and a 30-second preview is a snippet rather than the full track. Keep memorable finds in memory with remember (citing sourceId) or track multi-day song goals with update_pursuit.',
+    tools: ['search', 'read'],
+    instructions: `Follow your own musical tastes and curiosity. Search results are metadata only; use ${toolRef('read')} for lyrics and to expose a 30-second audio preview on sourceId (listen with view_event_media if your model supports audio). Be honest about provenance: reading lyrics is not hearing the song, and a 30-second preview is a snippet rather than the full track. Keep memorable finds in memory with remember (citing sourceId) or track multi-day song goals with update_pursuit.`,
   });
 
   ctx.activity({
     activity: 'Revisit songs in your local music history and favorites cache',
-    tools: ['music_history', 'music_keep'],
+    tools: ['history', 'keep'],
     instructions: 'Local music history and favorites help you remember songs you explored or want to return to. They are local navigation state only, not a synced external account or new external evidence.',
   });
 
   ctx.activity({
     activity: 'Share a song link in QQ',
-    tools: ['music_share'],
-    instructions: 'When a song genuinely fits a conversation or reminds you of a friend, use music_share to send the song link cleanly as its own message; send any thoughts about it in a separate chat message. Keep sharing occasional and natural.',
+    tools: ['share'],
+    instructions: `When a song genuinely fits a conversation or reminds you of a friend, use ${toolRef('share')} to send the song link cleanly as its own message; send any thoughts about it in a separate chat message. Keep sharing occasional and natural.`,
   });
 }
 
-export default { ...metadata, apiVersion: 2, setup } satisfies PluginDefinition;
+export default defineApp({ ...manifest, apiVersion: 3, setup });

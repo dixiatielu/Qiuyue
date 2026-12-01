@@ -8,12 +8,21 @@ import { syncBuiltinESMExports } from 'node:module';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { AppHost } from '../src/app-host.js';
+import { AppManager } from '../src/app-manager.js';
+import { AppRegistry } from '../src/app-registry.js';
+import { createSnowlumaRegistration } from '../src/apps/snowluma/index.js';
 import { Store } from '../src/store.js';
-import { loadUserPlugin } from '../src/plugin-loader.js';
-import { inspectPluginManifests, pluginCredentialReferences } from '../src/plugin-manifest.js';
-import { installPackagedPlugin } from './packaged-plugins.js';
-import { config, fixture } from './helpers.js';
+import { createTools, forReview } from '../src/tools.js';
+import type { ThoughtContext } from '../src/tool-runtime.js';
+import {
+  asToolsHost,
+  installPackagedApp,
+  makeAppTestConfig,
+  makeMockSnowlumaClientFactory,
+} from './packaged-apps.js';
 
+const QQ_ACCOUNT_ID = '1000000001';
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 function fastClock(t: TestContext) { let now = Date.now(); t.mock.method(Date, 'now', () => now += 2000); }
 
@@ -93,86 +102,133 @@ async function setupMusicHarness(
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'qiuyue-music-'));
   t.mock.method(globalThis, 'fetch', fetcher);
-  const f = fixture(qqExecute ? { execute: qqExecute } : undefined);
-  f.cfg.extensions.directory = join(dir, 'plugins');
-  f.cfg.extensions.dataDirectory = join(dir, 'data');
-  f.cfg.extensions.settings.music = settings;
-  f.cfg.plugins.music = true;
-  await installPackagedPlugin(f.cfg.extensions.directory, 'music');
-  const loaded = await loadUserPlugin('music', f.cfg, f.store, name => name === 'MUSIC_API_TOKEN' ? credential : undefined, AbortSignal.timeout(5000));
-  await loaded.plugin.start?.();
-  f.plugins.install([...f.plugins.installed(), loaded.plugin]);
-  f.brain.thought.lifeOnly = false;
+  const appsDir = join(dir, 'apps');
+  const dataDir = join(dir, 'data');
+  await installPackagedApp(appsDir, 'music');
+
+  const store = new Store(':memory:');
+  const cfg = makeAppTestConfig({
+    appsDirectory: appsDir,
+    appsDataDirectory: dataDir,
+    apps: {
+      qq_main: {
+        app: 'snowluma',
+        enabled: true,
+        accountId: QQ_ACCOUNT_ID,
+        settings: { features: { stickers: false, faces: false, qzoneShare: false } },
+      },
+      music_main: {
+        app: 'music',
+        enabled: true,
+        settings,
+      },
+    },
+  });
+
+  const snowlumaReg = createSnowlumaRegistration({
+    store,
+    createClient: makeMockSnowlumaClientFactory(async (_inst, action, params) => {
+      if (qqExecute) return qqExecute(action, params);
+      if (action === 'get_group_msg_history') return { messages: [] };
+      return { message_id: -42 };
+    }),
+  });
+
+  const registry = new AppRegistry({ appsDirectory: appsDir, builtins: [snowlumaReg] });
+  const host = new AppHost();
+  const manager = new AppManager({
+    config: cfg,
+    registry,
+    host,
+    store,
+    credential: name => (name === 'MUSIC_API_TOKEN' ? credential : name === 'SNOWLUMA_TOKEN' ? 'qq-token' : undefined),
+  });
+  await manager.start();
+
+  const thought: ThoughtContext = { generation: store.settings().generation, sources: new Set(), triggers: new Set(), lifeOnly: false };
+  const tools = createTools(cfg as any, store, () => thought, undefined, asToolsHost(host));
+  const reviewTools = forReview(tools);
+
   t.after(async () => {
-    await loaded.plugin.stop?.();
-    f.store.close();
+    await manager.stop();
+    store.close();
     rmSync(dir, { recursive: true, force: true });
   });
-  const tool = (name: string) => f.tools.current().find(item => item.name === name);
+
+  const tool = (name: string) => tools.current().find(item => item.name === name);
   const run = async (name: string, args: Record<string, unknown> = {}) => {
-    const res = await tool(name)!.execute('test', args);
+    const target = tool(name);
+    assert.ok(target, `tool ${name} not found`);
+    const res = await target.execute('test', args);
     return JSON.parse((res.content[0] as { text: string }).text);
   };
-  return { f, dir, loaded, tool, run };
+  return { cfg, dir, store, thought, registry, host, manager, tools, reviewTools, tool, run };
 }
 
-test('music plugin searches iTunes, reads LRCLIB lyrics, tracks local favorites, and restricts review to history', async t => {
+test('music app searches iTunes, reads LRCLIB lyrics, tracks local favorites, and restricts review to history', async t => {
   fastClock(t);
   const transport = musicTransport();
   const h = await setupMusicHarness(t, transport.fetcher);
 
-  const inspected = inspectPluginManifests(h.f.cfg.extensions.directory);
-  assert.equal(inspected.metadata.music?.defaultEnabled, false);
-  assert.deepEqual(pluginCredentialReferences(h.f.cfg.extensions), [{ name: 'MUSIC_API_TOKEN', plugin: 'music' }]);
-  assert.deepEqual(h.f.reviewTools.current().filter(tool => tool.name.startsWith('music_')).map(tool => tool.name), ['music_history']);
+  const entry = h.registry.get('music');
+  assert.ok(entry);
+  assert.equal(entry.manifest.apiVersion, 3);
+  assert.equal(entry.manifest.category, 'social');
+  assert.equal(entry.manifest.defaultEnabled, false);
+  assert.deepEqual(h.registry.catalog('music')?.actions.map(a => a.name), ['search', 'read', 'history', 'keep', 'share']);
+  assert.ok(h.registry.credentialReferences().some(ref => ref.appId === 'music' && ref.name === 'MUSIC_API_TOKEN'));
+  assert.deepEqual(
+    h.reviewTools.current().filter(item => item.name.startsWith('music_main__')).map(item => item.name),
+    ['music_main__history'],
+  );
 
-  const searched = await h.run('music_search', { query: 'Haru Yorushika' });
+  const searched = await h.run('music_main__search', { query: 'Haru Yorushika' });
   assert.equal(searched.result.source, 'itunes');
   assert.equal(searched.result.tracks[0].id, 'itunes:1440857781');
   assert.equal(searched.result.tracks[0].durationSeconds, 256);
-  assert.equal(h.f.store.event(searched.sourceId)?.kind, 'plugin:music:discovery');
+  assert.equal(h.store.event(searched.sourceId)?.kind, 'app:music_main:discovery');
 
-  const artists = await h.run('music_search', { query: 'Yorushika', entity: 'artist' });
+  const artists = await h.run('music_main__search', { query: 'Yorushika', entity: 'artist' });
   assert.equal(artists.result.artists[0].name, 'Yorushika');
 
-  const read = await h.run('music_read', { id: 'itunes:1440857781' });
+  const read = await h.run('music_main__read', { id: 'itunes:1440857781' });
   assert.equal(read.result.lyrics.status, 'available');
   assert.match(read.result.lyrics.plain, /Spring wind blows/);
   assert.equal(read.result.preview.available, true);
   assert.equal(read.result.preview.isFullTrack, false);
   assert.equal(read.result.preview.seconds, 30);
   assert.match(read.result.perception, /30-second preview/);
-  assert.equal(h.f.store.event(read.sourceId)?.kind, 'plugin:music:reading');
-  assert.ok(h.f.brain.thought.sources.has(read.sourceId));
+  assert.equal(h.store.event(read.sourceId)?.kind, 'app:music_main:reading');
+  assert.ok(h.thought.sources.has(read.sourceId));
 
   // Fallback to LRCLIB /api/search when /api/get returns 404.
   transport.state.lrclibExact404 = true;
-  const fallback = await h.run('music_read', { title: 'Haru', artist: 'Yorushika' });
+  const fallback = await h.run('music_main__read', { title: 'Haru', artist: 'Yorushika' });
   assert.equal(fallback.result.lyrics.status, 'available');
   assert.equal(fallback.result.lyrics.plain, 'Fallback lyrics line');
 
   // Instrumental and missing lyrics stay honest.
   transport.state.lrclibExact404 = false;
   transport.state.instrumental = true;
-  assert.equal((await h.run('music_read', { id: 'itunes:1440857781' })).result.lyrics.status, 'instrumental');
+  assert.equal((await h.run('music_main__read', { id: 'itunes:1440857781' })).result.lyrics.status, 'instrumental');
   transport.state.instrumental = false;
   transport.state.lyricsFail = true;
-  const warnRead = await h.run('music_read', { id: 'itunes:1440857781' });
+  const warnRead = await h.run('music_main__read', { id: 'itunes:1440857781' });
   assert.equal(warnRead.result.lyrics.status, 'unavailable');
   assert.ok(warnRead.result.warnings.length > 0);
 
   // Local favorites cache with personal note.
-  const kept = await h.run('music_keep', { id: 'itunes:1440857781', saved: true, note: 'Practice this melody' });
+  const kept = await h.run('music_main__keep', { id: 'itunes:1440857781', saved: true, note: 'Practice this melody' });
   assert.equal(kept.saved, true);
   assert.match(kept.scope, /Local music favorites cache/);
-  const favs = await h.run('music_history', { favoritesOnly: true });
+  const favs = await h.run('music_main__history', { favoritesOnly: true });
   assert.equal(favs.items.length, 1);
   assert.equal(favs.items[0].note, 'Practice this melody');
   assert.equal(favs.items[0].sourceId, warnRead.sourceId);
-  await assert.rejects(h.run('music_keep', { id: 'itunes:999999', saved: true }), /Search or read/);
+  await assert.rejects(h.run('music_main__keep', { id: 'itunes:999999', saved: true }), /Search or read/);
 });
 
-test('music plugin exposes 30s audio preview via ctx.media for view_event_media and blocks untrusted audio hosts', async t => {
+test('music app exposes 30s audio preview via ctx.media for view_event_media and blocks untrusted audio hosts', async t => {
   fastClock(t);
   const previewBytes = Buffer.from('fake-m4a-audio-preview');
   const coverBytes = Buffer.from('fake-jpeg-cover');
@@ -203,20 +259,20 @@ test('music plugin exposes 30s audio preview via ctx.media for view_event_media 
   const transport = musicTransport();
   const h = await setupMusicHarness(t, transport.fetcher);
 
-  const read = await h.run('music_read', { id: 'itunes:1440857781' });
-  const event = h.f.store.event(read.sourceId)!;
-  const mediaList = h.f.plugins.media(event);
+  const read = await h.run('music_main__read', { id: 'itunes:1440857781' });
+  const event = h.store.event(read.sourceId)!;
+  const mediaList = h.host.media(event);
   assert.equal(mediaList.length, 1);
   assert.equal(mediaList[0]!.kind, 'audio');
   assert.equal(mediaList[0]!.seconds, 30);
 
   // Non-audio model refuses cleanly without fetching the audio preview.
-  h.f.tools.perceiveWith({ api: 'google-generative-ai', input: ['text', 'image'] } as never);
+  h.tools.perceiveWith({ api: 'google-generative-ai', input: ['text', 'image'] } as never);
   await assert.rejects(h.tool('view_event_media')!.execute('m1', { id: read.sourceId, index: 0 }), /takes no audio/);
   assert.equal(mediaRequests.length, 0);
 
   // Audio-capable model listens to the 30-second preview through view_event_media (ADR-0029).
-  h.f.tools.perceiveWith({ api: 'google-generative-ai', input: ['text', 'image', 'audio'] } as never);
+  h.tools.perceiveWith({ api: 'google-generative-ai', input: ['text', 'image', 'audio'] } as never);
   const heard = await h.tool('view_event_media')!.execute('m2', { id: read.sourceId, index: 0 });
   assert.match((heard.content[0] as { text: string }).text, /Audio 0 from event/);
   assert.deepEqual(heard.content[1], { type: 'media', mimeType: 'audio/mp4', data: previewBytes.toString('base64'), seconds: 30 });
@@ -227,17 +283,17 @@ test('music plugin exposes 30s audio preview via ctx.media for view_event_media 
   assert.deepEqual(viewed.content[1], { type: 'image', data: coverBytes.toString('base64'), mimeType: 'image/jpeg' });
 
   // Untrusted audio host is never exposed as playable media.
-  const tampered = h.f.store.receive({
+  const tampered = h.store.receive({
     key: 'tampered-music',
-    kind: 'plugin:music:reading',
+    kind: 'app:music_main:reading',
     at: Date.now(),
     text: '{}',
     payload: { result: { preview: { available: true, url: 'https://evil.example/a.mp3', mimeType: 'audio/mpeg', seconds: 30 } } },
   }, true)!;
-  assert.deepEqual(h.f.plugins.media(tampered), []);
+  assert.deepEqual(h.host.media(tampered), []);
 });
 
-test('music plugin supports optional custom NetEase API and QQ link sharing with ADR-0008 safety', async t => {
+test('music app supports optional custom NetEase API and QQ link sharing via call.apps.perform with ADR-0008 safety', async t => {
   fastClock(t);
   const transport = musicTransport();
   const qqCalls: { action: string; args: Record<string, unknown> }[] = [];
@@ -257,57 +313,57 @@ test('music plugin supports optional custom NetEase API and QQ link sharing with
     'music-secret',
   );
 
-  const searched = await h.run('music_search', { query: 'Qing Tian', source: 'netease' });
+  const searched = await h.run('music_main__search', { query: 'Qing Tian', source: 'netease' });
   assert.equal(searched.result.tracks[0].id, 'netease:186016');
   const neteaseReq = transport.requests.find(r => r.url.port === '19000')!;
   assert.equal(new Headers(neteaseReq.init?.headers).get('authorization'), 'Bearer music-secret');
 
-  const read = await h.run('music_read', { id: 'netease:186016' });
+  const read = await h.run('music_main__read', { id: 'netease:186016' });
   assert.equal(read.result.lyrics.provider, 'netease');
   assert.match(read.result.lyrics.plain, /little yellow flower/);
   assert.equal(read.result.preview.available, true);
   assert.equal(read.result.preview.mimeType, 'audio/mpeg');
   assert.equal(read.result.preview.seconds, 269);
   assert.equal(read.result.preview.isFullTrack, true);
-  const fullMedia = h.f.plugins.media(h.f.store.event(read.sourceId)!)[0]!;
+  const fullMedia = h.host.media(h.store.event(read.sourceId)!)[0]!;
   assert.equal(fullMedia.seconds, 269, 'full-length NetEase audio must not be clamped to 30s or 60s');
   assert.equal((await fullMedia.locate!()).seconds, 269);
 
   // Full NetEase track longer than limits.maxMediaSeconds is refused by view_event_media instead of bypassing limits.
   transport.state.neteaseAudio = { url: 'https://m7.music.126.net/long.mp3', time: 360_000, freeTrialInfo: null };
-  const longRead = await h.run('music_read', { id: 'netease:186017' });
+  const longRead = await h.run('music_main__read', { id: 'netease:186017' });
   assert.equal(longRead.result.preview.seconds, 360);
   assert.equal(longRead.result.preview.isFullTrack, true);
-  h.f.tools.perceiveWith({ api: 'google-generative-ai', input: ['text', 'image', 'audio'] } as never);
+  h.tools.perceiveWith({ api: 'google-generative-ai', input: ['text', 'image', 'audio'] } as never);
   await assert.rejects(h.tool('view_event_media')!.execute('long-audio', { id: longRead.sourceId, index: 0 }), /at most \d+s can be perceived/);
 
   // NetEase VIP trial snippet reports exact freeTrialInfo duration and isFullTrack: false.
   transport.state.neteaseAudio = { url: 'https://m7.music.126.net/trial.mp3', freeTrialInfo: { start: 30, end: 60 } };
-  const trialRead = await h.run('music_read', { id: 'netease:186018' });
+  const trialRead = await h.run('music_main__read', { id: 'netease:186018' });
   assert.equal(trialRead.result.preview.seconds, 30);
   assert.equal(trialRead.result.preview.isFullTrack, false);
   assert.match(trialRead.result.perception, /30-second preview snippet/);
 
   // When NetEase gives neither time nor freeTrialInfo, omit seconds from locate() so host measures real bytes.
   transport.state.neteaseAudio = { url: 'https://m7.music.126.net/unknown.mp3' };
-  const unknownDurRead = await h.run('music_read', { id: 'netease:186019' });
+  const unknownDurRead = await h.run('music_main__read', { id: 'netease:186019' });
   assert.equal(unknownDurRead.result.preview.seconds, undefined);
   assert.equal(unknownDurRead.result.preview.isFullTrack, false);
-  const unknownMedia = h.f.plugins.media(h.f.store.event(unknownDurRead.sourceId)!)[0]!;
+  const unknownMedia = h.host.media(h.store.event(unknownDurRead.sourceId)!)[0]!;
   assert.equal(unknownMedia.seconds, undefined);
   assert.equal((await unknownMedia.locate!()).seconds, undefined);
 
   // Share to QQ group.
-  const shared = await h.run('music_share', { id: 'netease:186016', group_id: 100 });
+  const shared = await h.run('music_main__share', { id: 'netease:186016', group_id: 100 });
   assert.equal(shared.outcome, 'success');
   assert.equal(shared.url, 'https://music.163.com/#/song?id=186016');
   assert.equal(qqCalls.at(-1)?.action, 'send_group_msg');
-  assert.equal(h.f.store.actions().find(a => a.id === shared.actionId)?.kind, 'plugin:music:share');
+  assert.equal(h.store.actions().find(a => a.id === shared.actionId)?.kind, 'app:music_main:share');
 
   // Lost send receipt leaves unknown outcome and is never blindly repeated.
   loseSend = true;
-  await assert.rejects(h.run('music_share', { id: 'netease:186016', group_id: 200 }), /"outcome":"unknown"/);
+  await assert.rejects(h.run('music_main__share', { id: 'netease:186016', group_id: 200 }), /"outcome":"unknown"/);
   const sendsBefore = qqCalls.length;
-  await assert.rejects(h.run('music_share', { id: 'netease:186016', group_id: 200 }), /"reused":true/);
+  await assert.rejects(h.run('music_main__share', { id: 'netease:186016', group_id: 200 }), /"reused":true/);
   assert.equal(qqCalls.length, sendsBefore);
 });

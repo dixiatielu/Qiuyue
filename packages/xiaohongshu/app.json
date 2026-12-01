@@ -1,17 +1,29 @@
 {
   "id": "xiaohongshu",
-  "apiVersion": 2,
-  "version": "0.6.0",
+  "apiVersion": 3,
+  "version": "1.0.0",
   "name": "小红书",
   "description": "通过已登录的 xiaohongshu-mcp 搜索、图文一起阅读、支持解析 xhslink.com 短链、亲自观看视频笔记（长视频分段看），执行账号原生点赞／取消点赞和收藏／取消收藏，并把笔记的分享链接单独发到 QQ 聊天。",
+  "category": "social",
+  "catalogFile": "catalog.json",
   "defaultEnabled": false,
+  "contextVersion": "5",
+  "traits": {
+    "multiInstance": true,
+    "reload": "hot",
+    "essential": false,
+    "account": {
+      "platform": "xiaohongshu",
+      "required": false,
+      "defaultTokenEnv": "XIAOHONGSHU_TOKEN"
+    }
+  },
   "defaults": {
     "timeoutMs": 60000,
     "requestGapMs": 3000,
     "requestsPerDay": 120,
     "cooldownMs": 900000,
-    "baseUrl": "http://127.0.0.1:18060",
-    "tokenEnv": "XIAOHONGSHU_TOKEN"
+    "baseUrl": "http://127.0.0.1:18060"
   },
   "configSchema": {
     "type": "object",
@@ -50,8 +62,8 @@
         "type": "string",
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
         "credential": true,
-        "title": "服务鉴权凭据名称",
-        "description": "对应服务的 AUTH_TOKEN；服务未开启鉴权时可不提供。此处不填写 Cookie。"
+        "title": "服务鉴权凭据名称（可选回退）",
+        "description": "对应服务的 AUTH_TOKEN；优先使用实例顶层 tokenEnv，服务未开启鉴权时可不提供。此处不填写 Cookie。"
       }
     },
     "required": [
@@ -59,10 +71,8 @@
       "requestGapMs",
       "requestsPerDay",
       "cooldownMs",
-      "baseUrl",
-      "tokenEnv"
+      "baseUrl"
     ],
     "additionalProperties": false
-  },
-  "contextVersion": "4"
+  }
 }

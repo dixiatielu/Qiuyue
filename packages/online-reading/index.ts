@@ -1,7 +1,15 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import type { AdapterInspector, MediaLocation, PluginContext, PluginCall, PluginActionResult, UserChatTarget } from '../../src/plugin-sdk.js';
+import {
+  ActionNotDispatchedError,
+  type AppActionResult,
+  type AppCall,
+  type AppContext,
+  type AppInspector,
+  type MediaLocation,
+  type UserChatTarget,
+} from '../../src/app-sdk.js';
 
-export type PluginStorage = PluginContext['storage'];
+export type AppStorage = AppContext['storage'];
 export const networkDefaults = { timeoutMs: 20_000, requestGapMs: 1500, requestsPerDay: 120, cooldownMs: 900_000 };
 export type NetworkSettings = typeof networkDefaults;
 export interface ReadingItem {
@@ -21,13 +29,29 @@ export interface Reading {
 export interface OnlineReader {
   browse(query: string | undefined, page: number, signal?: AbortSignal): Promise<{ items: ReadingItem[]; more: boolean; mode: string }>;
   read(input: string, previous: ReadingEntry | undefined, restart: boolean, signal?: AbortSignal): Promise<Reading>;
-  favorite(item: ReadingEntry, saved: boolean, call: PluginCall): Promise<FavoriteResult>;
-  like(item: ReadingEntry, liked: boolean, call: PluginCall): Promise<LikeResult>;
+  favorite(item: ReadingEntry, saved: boolean, call: AppCall): Promise<FavoriteResult>;
+  like(item: ReadingEntry, liked: boolean, call: AppCall): Promise<LikeResult>;
   /** The video a recorded reading found, which the host fetches or cuts from where `locate` says it is now. */
   video?(reading: Record<string, unknown>): { seconds?: number; locate(signal: AbortSignal): Promise<MediaLocation> } | undefined;
 }
-export interface FavoriteResult { confirmed: boolean; saved: boolean; collectionId?: number; unchanged?: boolean; action?: PluginActionResult }
-export interface LikeResult { confirmed: boolean; liked: boolean; unchanged?: boolean; action?: PluginActionResult }
+export interface FavoriteResult { confirmed: boolean; saved: boolean; collectionId?: number; unchanged?: boolean; action?: AppActionResult }
+export interface LikeResult { confirmed: boolean; liked: boolean; unchanged?: boolean; action?: AppActionResult }
+
+/**
+ * Resolve an instance's effective credential environment variable name.
+ * Precedence: explicit instance `tokenEnv` -> configured settings credential field -> `defaultEnv`.
+ */
+export function resolveCredentialEnv(
+  ctx: AppContext,
+  settingsField: unknown,
+  defaultEnv: string,
+  hasAccountDefault = false,
+): string {
+  const explicitSettings = typeof settingsField === 'string' && settingsField.trim() ? settingsField.trim() : undefined;
+  if (ctx.tokenEnv && (!hasAccountDefault || ctx.tokenEnv !== defaultEnv)) return ctx.tokenEnv;
+  if (explicitSettings && explicitSettings !== defaultEnv) return explicitSettings;
+  return ctx.tokenEnv ?? explicitSettings ?? defaultEnv;
+}
 
 type SendOperation = 'send_group_msg' | 'send_private_msg';
 /** Where a share goes in QQ: one group or one friend, and the account to send it from when several could. */
@@ -35,44 +59,48 @@ export interface QqShareArgs { group_id?: number; user_id?: number; instance?: s
 export const qqShareParameters = {
   group_id: { type: 'integer', minimum: 1, description: 'Target QQ group ID; specify exactly one of group_id or user_id' },
   user_id: { type: 'integer', minimum: 1, description: 'Target QQ friend user ID; specify exactly one of group_id or user_id' },
-  instance: { type: 'string', minLength: 1, maxLength: 64, description: 'QQ adapter instance ID (optional when only one QQ adapter can send the share)' },
+  instance: { type: 'string', minLength: 1, maxLength: 64, description: 'QQ app instance ID (optional when only one QQ app instance can send the share)' },
 };
-/** QQ accounts the operator lets send into a chat and call whatever else a share needs, such as signing a card. */
-function qqSenders(adapters: AdapterInspector, needs: readonly string[], operation?: SendOperation) {
-  return adapters.list().filter(item => item.platform === 'qq' && needs.every(need => adapters.allowed(item.instance, need))
-    && (operation ? adapters.allowed(item.instance, operation) : adapters.allowed(item.instance, 'send_group_msg') || adapters.allowed(item.instance, 'send_private_msg')));
+/** QQ app instances the operator lets send into a chat and call whatever else a share needs, such as signing a card. */
+function qqSenders(apps: AppInspector, needs: readonly string[], operation?: SendOperation) {
+  return apps.list({ platform: 'qq' }).filter(item =>
+    needs.every(need => apps.allowed(item.instanceId, need))
+    && (operation
+      ? apps.allowed(item.instanceId, operation)
+      : apps.allowed(item.instanceId, 'send_group_msg') || apps.allowed(item.instanceId, 'send_private_msg')),
+  );
 }
-export const canShareInQq = (adapters: AdapterInspector, needs: readonly string[] = []) => qqSenders(adapters, needs).length > 0;
-/** The chat a share goes to, and the one QQ account that sends it there. */
-export function qqShareTarget(adapters: AdapterInspector, args: QqShareArgs, needs: readonly string[] = []) {
+export const canShareInQq = (apps: AppInspector, needs: readonly string[] = []) => qqSenders(apps, needs).length > 0;
+/** The chat a share goes to, and the one QQ app instance that sends it there. */
+export function qqShareTarget(apps: AppInspector, args: QqShareArgs, needs: readonly string[] = []) {
   if ((args.group_id === undefined) === (args.user_id === undefined)) throw new Error('Specify exactly one of group_id or user_id.');
   const operation: SendOperation = args.group_id !== undefined ? 'send_group_msg' : 'send_private_msg';
   let instance: string;
   if (args.instance !== undefined) {
-    const account = adapters.list().find(item => item.instance === args.instance && item.platform === 'qq');
-    if (!account) throw new Error(`QQ adapter ${args.instance} is not available.`);
-    const missing = [...needs, operation].find(need => !adapters.allowed(account.instance, need));
-    if (missing) throw new Error(`The operator has not enabled ${missing} on ${account.instance}.`);
-    instance = account.instance;
+    const account = apps.list({ platform: 'qq' }).find(item => item.instanceId === args.instance);
+    if (!account) throw new Error(`QQ app instance ${args.instance} is not available.`);
+    const missing = [...needs, operation].find(need => !apps.allowed(account.instanceId, need));
+    if (missing) throw new Error(`The operator has not enabled ${missing} on ${account.instanceId}.`);
+    instance = account.instanceId;
   } else {
-    const eligible = qqSenders(adapters, needs, operation);
-    if (eligible.length > 1) throw new Error(`Multiple QQ adapters can send this share (${eligible.map(item => item.instance).join(', ')}); specify instance.`);
-    if (!eligible[0]) throw new Error(`No QQ adapter has ${[...needs, operation].join(' and ')} enabled.`);
-    instance = eligible[0].instance;
+    const eligible = qqSenders(apps, needs, operation);
+    if (eligible.length > 1) throw new Error(`Multiple QQ app instances can send this share (${eligible.map(item => item.instanceId).join(', ')}); specify instance.`);
+    if (!eligible[0]) throw new Error(`No QQ app instance has ${[...needs, operation].join(' and ')} enabled.`);
+    instance = eligible[0].instanceId;
   }
   const target = args.group_id !== undefined ? { group_id: args.group_id } : { user_id: args.user_id! };
   const chat: UserChatTarget = { instance, type: args.group_id !== undefined ? 'group' : 'private', id: String(args.group_id ?? args.user_id) };
   return { instance, operation, target, chat };
 }
 /** The chat a share call is aimed at, so steering and its action record bind to it; none while the call cannot go anywhere. */
-export function qqShareChat(adapters: AdapterInspector, args: QqShareArgs | undefined, needs: readonly string[] = []) {
-  try { return args ? qqShareTarget(adapters, args, needs).chat : undefined; } catch { return undefined; }
+export function qqShareChat(apps: AppInspector, args: QqShareArgs | undefined, needs: readonly string[] = []) {
+  try { return args ? qqShareTarget(apps, args, needs).chat : undefined; } catch { return undefined; }
 }
 
 /** Bounded platform requests. Limits survive reloads; credentials never follow redirects or enter error text. */
 export class PlatformNetwork {
   private queue: Promise<unknown> = Promise.resolve();
-  constructor(private platform: string, private storage: PluginStorage, private settings: NetworkSettings, private fetcher: typeof fetch = fetch) {}
+  constructor(private platform: string, private storage: AppStorage, private settings: NetworkSettings, private fetcher: typeof fetch = fetch) {}
   coolDown() { this.storage.set('blockedUntil', Date.now() + this.settings.cooldownMs); }
   async request(url: string, init: RequestInit = {}, signal?: AbortSignal, allowRedirect = false): Promise<Response> {
     // Hold the slot until the body is consumed, and apply a single timeout to both headers and body.
@@ -117,18 +145,18 @@ export class PlatformNetwork {
     const response = await this.request(url, init, signal);
     try { return await response.json(); } catch { throw new Error(`${this.platform} returned invalid JSON.`); }
   }
-  /** The request that carries out an external write, as the first thing its action does. Refused here by the cool-down or the daily budget, nothing was sent, so the attempt is a definite failure rather than an unknown outcome. */
+  /** The request that carries out an external write, as the first thing its action does. Refused here by the cool-down or the daily budget, nothing was sent, so the attempt is a definite failure rather than an unknown outcome (ADR-0008). */
   async write(url: string, init: RequestInit = {}, signal?: AbortSignal): Promise<any> {
     try { return await this.json(url, init, signal); }
-    catch (error) { throw error instanceof Refused ? Object.assign(error, { dispatched: false }) : error; }
+    catch (error) { throw error instanceof Refused ? new ActionNotDispatchedError(error.message) : error; }
   }
 }
-/** Declined by this plugin's own limits before any request was made. */
+/** Declined by this app's own limits before any request was made. */
 class Refused extends Error {}
 
 /** Bounded navigation cache. Eviction never changes remote favorites or likes. */
 export class ReadingHistory {
-  constructor(private storage: PluginStorage) {}
+  constructor(private storage: AppStorage) {}
   private entries() { return this.storage.get<ReadingEntry[]>('history', [])!; }
   get(input: string) { return this.entries().find(item => item.id === input || item.url === input); }
   private write(entries: ReadingEntry[]) {
@@ -167,13 +195,15 @@ export class ReadingHistory {
   }
 }
 
-export function registerOnlineReading(ctx: PluginContext, prefix: string, reader: OnlineReader, descriptions: { browse: string; read: string; activity: string; browseGuidance?: string }) {
-  const history = new ReadingHistory(ctx.storage), platform = ctx.id;
+export function registerOnlineReading(ctx: AppContext, reader: OnlineReader, descriptions: { browse: string; read: string; activity: string; browseGuidance?: string }) {
+  const history = new ReadingHistory(ctx.storage);
+  const platform = ctx.appId;
+  const readingKind = `app:${ctx.instanceId}:reading`;
+  const toolRef = (op: string) => `${ctx.instanceId}__${op}`;
   if (reader.video) {
-    if (typeof ctx.media !== 'function') throw new Error('This plugin version needs a program whose plugins can hand video to the model; rebuild and restart the program first.');
     // The reading a tool recorded holds the video, numbered 0, which view_event_media watches.
     ctx.media(event => {
-      if (event.kind !== `plugin:${platform}:reading`) return [];
+      if (event.kind !== readingKind) return [];
       const result = (event.payload as { result?: unknown } | null)?.result;
       const video = result && typeof result === 'object' ? reader.video!(result as Record<string, unknown>) : undefined;
       return video ? [{ kind: 'video', ...video }] : [];
@@ -182,15 +212,15 @@ export function registerOnlineReading(ctx: PluginContext, prefix: string, reader
   const browseHint = descriptions.browseGuidance ? ` ${descriptions.browseGuidance}` : '';
   ctx.activity({
     activity: descriptions.activity,
-    tools: [`${prefix}_browse`, `${prefix}_read`],
+    tools: ['browse', 'read'],
     instructions: `Browse according to your own interests; there is no need to manufacture something to talk about.${browseHint} Previews are not full reading experiences, and share only what you actually read or saw. When something you read genuinely catches your eye or reminds you of a group or friend, sharing it into a quiet group chat or private chat is a natural part of being an ordinary peer—not interrupting or over-talking. Share it as people in chats do: the link or card goes alone as a message of its own, through this platform's share tool where there is one, and whatever you want to say about it is a separate short message before or after it, or nothing; do not write your words and the link into one message. Let it stand whether or not anyone replies, and keep sharing occasional rather than routine. Liking or favoriting only updates the platform account and does not enter your memory; if you want to recall a good find later (for instance when chats are busy now), save a short note with remember including its sourceId and URL. New items and comments on this platform are seen by checking, not pushed to you.`,
   });
-  ctx.activity({ activity: `Resume your ${platform} reading`, tools: [`${prefix}_history`], instructions: 'Local history helps you find something again and continue where you left off. It is navigation state, not new evidence or a full live account favorites listing.' });
-  ctx.activity({ activity: `Manage your ${platform} favorites`, tools: [`${prefix}_keep`], instructions: 'Favorite something you want to return to, or unfavorite it when your interest changes. These are real account changes; choose for your interests, not to fill a quota or deliberately train recommendations.' });
-  ctx.activity({ activity: `Like something on ${platform}`, tools: [`${prefix}_like`], instructions: 'Like content you enjoy, or unlike it when your interest changes. Likes are real account interactions that may influence recommendations; choose according to your own interests. There is no quota or obligation to like each item.' });
+  ctx.activity({ activity: `Resume your ${platform} reading`, tools: ['history'], instructions: 'Local history helps you find something again and continue where you left off. It is navigation state, not new evidence or a full live account favorites listing.' });
+  ctx.activity({ activity: `Manage your ${platform} favorites`, tools: ['keep'], instructions: 'Favorite something you want to return to, or unfavorite it when your interest changes. These are real account changes; choose for your interests, not to fill a quota or deliberately train recommendations.' });
+  ctx.activity({ activity: `Like something on ${platform}`, tools: ['like'], instructions: 'Like content you enjoy, or unlike it when your interest changes. Likes are real account interactions that may influence recommendations; choose according to your own interests. There is no quota or obligation to like each item.' });
   ctx.tool({
-    name: `${prefix}_browse`, readOnly: true, experienceKind: 'discovery',
-    description: descriptions.browse + ' Results are previews, not read experiences. Open an item with ' + prefix + '_read.',
+    name: 'browse', readOnly: true, experienceKind: 'discovery',
+    description: `${descriptions.browse} Results are previews, not read experiences. Open an item with ${toolRef('read')}.`,
     parameters: { type: 'object', properties: { query: { type: 'string', minLength: 1, maxLength: 200 }, page: { type: 'integer', minimum: 1, maximum: 100 } }, additionalProperties: false },
     async execute({ query, page = 1 }, call) {
       const result = await reader.browse(query, page, call.signal); call.signal.throwIfAborted();
@@ -199,8 +229,8 @@ export function registerOnlineReading(ctx: PluginContext, prefix: string, reader
     },
   });
   ctx.tool({
-    name: `${prefix}_read`, readOnly: true, experienceKind: 'reading',
-    description: descriptions.read + ` Omitting restart resumes the saved reading cursor; restart:true starts again. Use ${prefix}_like to like something, ${prefix}_keep to favorite it on your platform account, and ${prefix}_history to find it. Likes and favorites do not put the item in your memory: if a genuine find strikes you as worth keeping for later, save a brief note with remember (with this result's sourceId and URL), or share it in a quiet group or private chat: the link or card alone as one message, and anything you say about it as another.`,
+    name: 'read', readOnly: true, experienceKind: 'reading',
+    description: `${descriptions.read} Omitting restart resumes the saved reading cursor; restart:true starts again. Use ${toolRef('like')} to like something, ${toolRef('keep')} to favorite it on your platform account, and ${toolRef('history')} to find it. Likes and favorites do not put the item in your memory: if a genuine find strikes you as worth keeping for later, save a brief note with remember (with this result's sourceId and URL), or share it in a quiet group or private chat: the link or card alone as one message, and anything you say about it as another.`,
     parameters: { type: 'object', properties: { input: { type: 'string', minLength: 1, maxLength: 2000, description: 'An item ID or platform URL' }, restart: { type: 'boolean' } }, required: ['input'], additionalProperties: false },
     async execute({ input, restart = false }, call) {
       const reading = await reader.read(input, history.get(input), restart, call.signal); call.signal.throwIfAborted();
@@ -212,13 +242,13 @@ export function registerOnlineReading(ctx: PluginContext, prefix: string, reader
     },
   });
   ctx.tool({
-    name: `${prefix}_history`, readOnly: true, review: true,
+    name: 'history', readOnly: true, review: true,
     description: `Browse your ${platform} local reading history or cached favorites (not the full live platform collection), including the last confirmed like state, real reading source and cursor. This is navigation state, not new evidence. Open a result to continue; important long-term interests belong in pursuits.`,
     parameters: { type: 'object', properties: { savedOnly: { type: 'boolean' }, offset: { type: 'integer', minimum: 0 } }, additionalProperties: false },
     execute: ({ savedOnly = false, offset = 0 }) => history.list(savedOnly, offset),
   });
   ctx.tool({
-    name: `${prefix}_like`,
+    name: 'like',
     description: `Like (liked:true) or unlike (liked:false) an already discovered ${platform} item on your logged-in platform account. This is a real account interaction that may influence recommendations; choose according to your own interests. Requires login. Checks current remote state before dispatch and updates the local cache only after confirmation. Unknown outcomes are not blindly retried.`,
     parameters: { type: 'object', properties: { id: { type: 'string', minLength: 1, maxLength: 100 }, liked: { type: 'boolean' } }, required: ['id', 'liked'], additionalProperties: false },
     async execute({ id, liked }, call) {
@@ -231,7 +261,7 @@ export function registerOnlineReading(ctx: PluginContext, prefix: string, reader
     },
   });
   ctx.tool({
-    name: `${prefix}_keep`,
+    name: 'keep',
     description: `Favorite (saved:true) or unfavorite (saved:false) an already discovered ${platform} item on your logged-in platform account. This is a real account interaction and may affect recommendations; choose it for your own genuine interests. Requires login. The local reading cache updates only after confirmed success. A note stays local. If outcome is unknown, do not assume success or blindly retry.`,
     parameters: { type: 'object', properties: { id: { type: 'string', minLength: 1, maxLength: 100 }, saved: { type: 'boolean' }, note: { type: 'string', maxLength: 1000 } }, required: ['id', 'saved'], additionalProperties: false },
     async execute({ id, saved, note }, call) {

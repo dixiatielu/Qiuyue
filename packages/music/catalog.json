@@ -1,0 +1,178 @@
+{
+  "source": {
+    "name": "Music App",
+    "version": "1.0.0",
+    "license": "MIT"
+  },
+  "frequent": [
+    "search",
+    "read",
+    "history",
+    "keep",
+    "share"
+  ],
+  "actions": [
+    {
+      "name": "search",
+      "category": "discovery",
+      "summary": "Search public music tracks or artists via iTunes Search API or configured NetEase API.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Song title, artist name, or keywords"
+          },
+          "entity": {
+            "type": "string",
+            "enum": [
+              "song",
+              "artist"
+            ],
+            "description": "Search songs (default) or artists"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20,
+            "description": "Maximum items to return"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "itunes",
+              "netease"
+            ],
+            "description": "Music catalog source (default: itunes; netease requires customApiBaseUrl)"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "read",
+      "category": "reading",
+      "summary": "Read a song's metadata, lyrics, and audio preview availability by track ID or title/artist.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500,
+            "description": "Track ID (itunes:... or netease:...) or track URL"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Song title (used when id is omitted)"
+          },
+          "artist": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 150,
+            "description": "Optional artist name to refine lookup by title"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "history",
+      "category": "reading",
+      "summary": "Browse local music discovery history or local favorites cache.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "favoritesOnly": {
+            "type": "boolean",
+            "description": "When true, list only locally saved favorite tracks"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Pagination offset"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "keep",
+      "category": "library",
+      "summary": "Save or remove a discovered track in the local music favorites cache with an optional note.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Track ID from search or read"
+          },
+          "saved": {
+            "type": "boolean",
+            "description": "true to save in local favorites, false to remove"
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 1000,
+            "description": "Optional personal note (stored locally)"
+          }
+        },
+        "required": [
+          "id",
+          "saved"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "share",
+      "category": "sharing",
+      "summary": "Share a song link into a QQ group or private chat as one standalone message.",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500,
+            "description": "Track ID (itunes:... or netease:...) or Apple Music / NetEase song URL"
+          },
+          "group_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Target QQ group ID; specify exactly one of group_id or user_id"
+          },
+          "user_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Target QQ friend user ID; specify exactly one of group_id or user_id"
+          },
+          "instance": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "QQ app instance ID (optional when only one QQ app instance can send the share)"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

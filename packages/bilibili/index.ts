@@ -1,7 +1,26 @@
 import { createHash } from 'node:crypto';
-import type { MediaLocation, PluginContext, PluginDefinition, PluginCall } from '../../src/plugin-sdk.js';
-import metadata from './plugin.json' with { type: 'json' };
-import { registerOnlineReading, PlatformNetwork, ReadingHistory, canShareInQq, qqShareChat, qqShareParameters, qqShareTarget, type PluginStorage, type NetworkSettings, type OnlineReader, type QqShareArgs, type ReadingEntry, type ReadingItem } from '../online-reading/index.js';
+import { defineApp, type AppCall, type AppContext, type AppManifest, type MediaLocation } from '../../src/app-sdk.js';
+import manifestJson from './app.json' with { type: 'json' };
+import {
+  registerOnlineReading,
+  PlatformNetwork,
+  ReadingHistory,
+  canShareInQq,
+  qqShareChat,
+  qqShareParameters,
+  qqShareTarget,
+  resolveCredentialEnv,
+  type AppStorage,
+  type NetworkSettings,
+  type OnlineReader,
+  type QqShareArgs,
+  type ReadingEntry,
+  type ReadingItem,
+} from '../online-reading/index.js';
+
+const manifest = manifestJson as AppManifest;
+const DEFAULT_COOKIE_ENV = 'BILIBILI_COOKIE';
+
 /** Signing the card is what a Bilibili share needs beside sending it. */
 const cardSigning = ['get_mini_app_ark'];
 const api = 'https://api.bilibili.com';
@@ -59,11 +78,21 @@ export function extractBilibiliMiniAppCard(response: unknown): string {
   }
   return card;
 }
+
 export class BilibiliReader implements OnlineReader {
   private signing?: { img: string; sub: string; at: number };
   private buvid?: string;
   private history: ReadingHistory;
-  constructor(private network: PlatformNetwork, storage: PluginStorage, private cookie: () => string | undefined, private favoriteFolderId = 0) { this.history = new ReadingHistory(storage); }
+  constructor(
+    private network: PlatformNetwork,
+    storage: AppStorage,
+    private cookie: () => string | undefined,
+    private favoriteFolderId = 0,
+    private cookieEnv = DEFAULT_COOKIE_ENV,
+    private expectedAccountId?: string,
+  ) {
+    this.history = new ReadingHistory(storage);
+  }
   private headers() {
     // Do not send unrelated browser cookies, or credentials to subtitle/short-link hosts.
     const cookies = (this.cookie() ?? '').split(';').map(part => part.trim()).filter(part => /^(SESSDATA|bili_jct|DedeUserID|buvid3|buvid4|DedeUserID__ckMd5|sid)=/.test(part));
@@ -73,7 +102,7 @@ export class BilibiliReader implements OnlineReader {
   private async request(path: string, signal?: AbortSignal, allowGuest = false) {
     const result = await this.network.json(api + path, { headers: this.headers() }, signal);
     if ([-352, -412, -509].includes(result.code)) this.network.coolDown();
-    if (result.code !== 0 && !(allowGuest && result.code === -101 && result.data?.wbi_img)) throw new Error(`Bilibili code ${Number(result.code)}${result.code === -101 ? ': login required; configure BILIBILI_COOKIE' : ''}.`);
+    if (result.code !== 0 && !(allowGuest && result.code === -101 && result.data?.wbi_img)) throw new Error(`Bilibili code ${Number(result.code)}${result.code === -101 ? `: login required; configure ${this.cookieEnv}` : ''}.`);
     if (!result.data || typeof result.data !== 'object') throw new Error('Bilibili returned invalid data.');
     return result.data;
   }
@@ -123,7 +152,7 @@ export class BilibiliReader implements OnlineReader {
   }
   async following(offset: string | undefined, signal?: AbortSignal) {
     const cookies = this.cookieMap();
-    if (!cookies.SESSDATA) throw new Error('Bilibili following feed requires a logged-in Cookie containing SESSDATA. Configure the BILIBILI_COOKIE credential first.');
+    if (!cookies.SESSDATA) throw new Error(`Bilibili following feed requires a logged-in Cookie containing SESSDATA. Configure the ${this.cookieEnv} credential first.`);
     const cursor = offset?.trim();
     if (cursor !== undefined && cursor !== '' && !/^\d{1,32}$/.test(cursor)) throw new Error('Invalid Bilibili following feed offset.');
     const path = `/x/polymer/web-dynamic/v1/feed/all?type=video${cursor ? `&offset=${encodeURIComponent(cursor)}` : ''}`;
@@ -164,12 +193,15 @@ export class BilibiliReader implements OnlineReader {
   }
   private async account(signal: AbortSignal) {
     const cookies = this.cookieMap();
-    if (!cookies.SESSDATA || !cookies.bili_jct) throw new Error('Bilibili native account actions require a logged-in Cookie containing SESSDATA and bili_jct. Configure the plugin Cookie credential first.');
+    if (!cookies.SESSDATA || !cookies.bili_jct) throw new Error(`Bilibili native account actions require a logged-in Cookie containing SESSDATA and bili_jct. Configure the ${this.cookieEnv} credential first.`);
     const user = await this.request('/x/web-interface/nav', signal);
     if (user.isLogin !== true || !Number.isSafeInteger(user.mid) || user.mid <= 0) throw new Error('Bilibili login is unavailable; refresh the configured Cookie.');
+    if (this.expectedAccountId && String(user.mid) !== this.expectedAccountId) {
+      throw new Error(`Bilibili account UID (${user.mid}) does not match configured accountId (${this.expectedAccountId}).`);
+    }
     return { cookies, user };
   }
-  async like(item: ReadingEntry, liked: boolean, call: PluginCall) {
+  async like(item: ReadingEntry, liked: boolean, call: AppCall) {
     const { cookies } = await this.account(call.signal);
     const video = await this.signed('/x/web-interface/wbi/view', { bvid: item.id }, call.signal);
     if (video.bvid !== item.id || !Number.isSafeInteger(video.aid) || video.aid <= 0) throw new Error('Bilibili returned a different or invalid video.');
@@ -190,7 +222,7 @@ export class BilibiliReader implements OnlineReader {
     // A reused success receipt may predate an unlike or a change in another client.
     return { confirmed: action.outcome.status === 'success' && !action.reused, liked, action };
   }
-  async favorite(item: ReadingEntry, saved: boolean, call: PluginCall) {
+  async favorite(item: ReadingEntry, saved: boolean, call: AppCall) {
     const { cookies, user } = await this.account(call.signal);
     const video = await this.signed('/x/web-interface/wbi/view', { bvid: item.id }, call.signal);
     if (video.bvid !== item.id || !Number.isSafeInteger(video.aid) || video.aid <= 0) throw new Error('Bilibili returned a different or invalid video.');
@@ -227,8 +259,8 @@ export class BilibiliReader implements OnlineReader {
     }
     return reference;
   }
-  async share(args: { input: string } & QqShareArgs, call: PluginCall) {
-    const { instance, operation, target, chat } = qqShareTarget(call.adapters, args, cardSigning);
+  async share(args: { input: string } & QqShareArgs, call: AppCall) {
+    const { instance, operation, target, chat } = qqShareTarget(call.apps, args, cardSigning);
     const reference = await this.resolveReference(args.input, call.signal);
     let prefetched: ReadingItem | undefined;
     let bvid = reference.bvid;
@@ -239,7 +271,7 @@ export class BilibiliReader implements OnlineReader {
       this.history.discover([prefetched]);
     }
     const actionArgs = { instance, ...target, id: bvid, ...(reference.part ? { part: reference.part } : {}) };
-    const { outcome, reused } = await call.adapters.perform('share', actionArgs, async (dispatch, signal) => {
+    const { outcome, reused } = await call.apps.perform('share', actionArgs, async (dispatch, signal) => {
       let video: ReadingItem | undefined = prefetched ?? this.history.get(bvid);
       let aid = Number(video?.locator?.aid);
       if (!video || !Number.isSafeInteger(aid) || aid <= 0 || !video.title || !video.cover) {
@@ -255,7 +287,7 @@ export class BilibiliReader implements OnlineReader {
       const webUrl = `https://www.bilibili.com/video/${bvid}${reference.part ? `?p=${reference.part}` : ''}`;
       const jumpUrl = `pages/video/video?avid=${aid}&bvid=${bvid}`;
       const desc = text(video.description || video.author || video.title, 200);
-      const ark = await call.adapters.query(instance, 'get_mini_app_ark', {
+      const ark = await call.apps.query(instance, 'get_mini_app_ark', {
         type: 'bili', title: video.title, desc, pic_url: video.cover, jump_url: jumpUrl, web_url: webUrl,
       });
       const card = extractBilibiliMiniAppCard(ark);
@@ -357,24 +389,33 @@ export class BilibiliReader implements OnlineReader {
   }
 }
 
-export function setup(ctx: PluginContext) {
-  const options = ctx.settings as NetworkSettings & { cookieEnv: string; favoriteFolderId: number };
-  const reader = new BilibiliReader(new PlatformNetwork(ctx.id, ctx.storage, options), ctx.storage, () => ctx.credential(options.cookieEnv), options.favoriteFolderId);
-  registerOnlineReading(ctx, 'bili', reader, {
-    browse: 'Find Bilibili videos by your own query, or omit query to browse generic popular videos (not a personalized feed). Use bili_following to check new videos from creators you follow. Items may include category and durationSeconds.',
+export function setup(ctx: AppContext) {
+  const options = ctx.settings as NetworkSettings & { cookieEnv?: string; favoriteFolderId: number };
+  const cookieEnv = resolveCredentialEnv(ctx, options.cookieEnv, DEFAULT_COOKIE_ENV, true);
+  const toolRef = (op: string) => `${ctx.instanceId}__${op}`;
+  const reader = new BilibiliReader(
+    new PlatformNetwork(ctx.appId, ctx.storage, options),
+    ctx.storage,
+    () => ctx.credential(cookieEnv),
+    options.favoriteFolderId,
+    cookieEnv,
+    ctx.account?.accountId,
+  );
+  registerOnlineReading(ctx, reader, {
+    browse: `Find Bilibili videos by your own query, or omit query to browse generic popular videos (not a personalized feed). Use ${toolRef('following')} to check new videos from creators you follow. Items may include category and durationSeconds.`,
     read: 'Read a Bilibili BV/av ID, video URL or b23.tv link: description, one chunk of subtitles and a sample of comments. Reading does not play the video; to watch and hear it yourself, call view_event_media with the returned sourceId, which plays a long video in parts. Cover images can be inspected with view_event_image using the returned sourceId and cover URL.',
-    activity: 'Browse Bilibili for something that interests you, or continue something kept in bili_history; stop, keep it to yourself, or share a genuine find',
-    browseGuidance: 'Searching by your own topics or checking bili_following usually fits your interests better than the generic popular chart, which is not personalized.',
+    activity: `Browse Bilibili for something that interests you, or continue something kept in ${toolRef('history')}; stop, keep it to yourself, or share a genuine find`,
+    browseGuidance: `Searching by your own topics or checking ${toolRef('following')} usually fits your interests better than the generic popular chart, which is not personalized.`,
   });
   ctx.tool({
-    name: 'bili_following',
+    name: 'following',
     readOnly: true,
     experienceKind: 'discovery',
-    description: 'Check recent videos posted by Bilibili creators you follow (requires a logged-in BILIBILI_COOKIE). Pass nextOffset from a previous call to load older updates. Results are previews, not read experiences; open a video with bili_read.',
+    description: `Check recent videos posted by Bilibili creators you follow (requires a logged-in ${cookieEnv}). Pass nextOffset from a previous call to load older updates. Results are previews, not read experiences; open a video with ${toolRef('read')}.`,
     parameters: {
       type: 'object',
       properties: {
-        offset: { type: 'string', pattern: '^\\d{1,32}$', description: 'Optional pagination cursor returned as nextOffset by a previous bili_following call' },
+        offset: { type: 'string', pattern: '^\\d{1,32}$', description: `Optional pagination cursor returned as nextOffset by a previous ${toolRef('following')} call` },
       },
       additionalProperties: false,
     },
@@ -386,16 +427,16 @@ export function setup(ctx: PluginContext) {
   });
   ctx.activity({
     activity: 'Check new videos from Bilibili creators you follow',
-    tools: ['bili_following'],
-    instructions: 'Check bili_following occasionally when curious about updates from creators you follow; items are previews until opened with bili_read. Updates are seen only when you check, not pushed.',
+    tools: ['following'],
+    instructions: `Check ${toolRef('following')} occasionally when curious about updates from creators you follow; items are previews until opened with ${toolRef('read')}. Updates are seen only when you check, not pushed.`,
   });
   ctx.tool({
-    name: 'bili_share',
+    name: 'share',
     experienceKind: 'share',
     stale: true,
-    available: adapters => canShareInQq(adapters, cardSigning),
-    chatTarget: (args, adapters) => qqShareChat(adapters, args, cardSigning),
-    description: 'Share a Bilibili video into a QQ group or private chat as a Bilibili mini-app card (signed via SnowLuma get_mini_app_ark and sent as a json card). Pass a BV/av ID, video URL, or b23.tv link, and specify exactly one of group_id or user_id; omit instance when only one QQ adapter is available. Share only videos you actually read or saw, choosing a fitting audience and timing. If you want to add a brief reaction alongside the card, send a separate chat message.',
+    available: apps => canShareInQq(apps, cardSigning),
+    chatTarget: (args, apps) => qqShareChat(apps, args, cardSigning),
+    description: 'Share a Bilibili video into a QQ group or private chat as a Bilibili mini-app card (signed via SnowLuma get_mini_app_ark and sent as a json card). Pass a BV/av ID, video URL, or b23.tv link, and specify exactly one of group_id or user_id; omit instance when only one QQ app instance is available. Share only videos you actually read or saw, choosing a fitting audience and timing. If you want to add a brief reaction alongside the card, send a separate chat message.',
     parameters: {
       type: 'object',
       properties: {
@@ -409,9 +450,9 @@ export function setup(ctx: PluginContext) {
   });
   ctx.activity({
     activity: 'Share a Bilibili video in QQ as a mini-app card',
-    tools: ['bili_share'],
-    instructions: 'When sharing a Bilibili video in a QQ group or private chat, prefer bili_share so it arrives as a Bilibili mini-app card rather than only a plain link. Share only videos you actually read or saw, choosing a fitting audience and timing; if you want to add a brief reaction, send it separately with your chat message tool. Keep sharing occasional and natural rather than routine.',
+    tools: ['share'],
+    instructions: `When sharing a Bilibili video in a QQ group or private chat, prefer ${toolRef('share')} so it arrives as a Bilibili mini-app card rather than only a plain link. Share only videos you actually read or saw, choosing a fitting audience and timing; if you want to add a brief reaction, send it separately with your chat message tool. Keep sharing occasional and natural rather than routine.`,
   });
 }
 
-export default { ...metadata, apiVersion: 2, setup } satisfies PluginDefinition;
+export default defineApp({ ...manifest, apiVersion: 3, setup });
