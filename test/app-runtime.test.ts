@@ -1935,3 +1935,122 @@ test('AppContext exposes per-instance tokenEnv for multi-instance and singleton 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('call.attachImageData appends image blocks cleanly without leaking base64 into JSON text', async () => {
+  const dir = makeTempDir();
+  const store = new Store(':memory:');
+  try {
+    // 1x1 PNG bytes embedded inside a larger buffer to verify byteOffset/byteLength slicing
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+    const padded = new Uint8Array(pngBytes.length + 4);
+    padded.set([0xde, 0xad], 0);
+    padded.set(pngBytes, 2);
+    padded.set([0xbe, 0xef], 2 + pngBytes.length);
+    const slicedView = padded.subarray(2, 2 + pngBytes.length);
+    const expectedBase64 = pngBytes.toString('base64');
+
+    const viewerApp = defineApp({
+      id: 'viewer',
+      apiVersion: 3,
+      traits: { multiInstance: false, reload: 'hot' },
+      setup(ctx) {
+        ctx.tool({
+          name: 'view_drawing',
+          description: 'View a local drawing image.',
+          readOnly: true,
+          review: true,
+          parameters: {
+            type: 'object',
+            properties: { id: { type: 'string' } },
+            required: ['id'],
+          },
+          execute(args, call) {
+            call.attachImageData(`Your saved image ${args.id}`, { data: slicedView, mimeType: 'IMAGE/PNG' });
+            return { id: args.id, title: 'Sunset' };
+          },
+        });
+        ctx.tool({
+          name: 'view_face',
+          description: 'View a local face image without extra JSON.',
+          readOnly: true,
+          review: true,
+          parameters: {
+            type: 'object',
+            properties: { id: { type: 'string' } },
+            required: ['id'],
+          },
+          execute(args, call) {
+            call.attachImageData(`QQ system face [${args.id}], as it looks:`, { data: pngBytes, mimeType: 'image/png' });
+          },
+        });
+        ctx.tool({
+          name: 'bad_attach',
+          description: 'Attempt invalid mime type attachment.',
+          readOnly: true,
+          parameters: { type: 'object', properties: {} },
+          execute(_args, call) {
+            call.attachImageData('bad', { data: pngBytes, mimeType: 'application/octet-stream' });
+            return { ok: true };
+          },
+        });
+      },
+    });
+
+    const host = new AppHost();
+    const inst = await createAppInstance({
+      definition: viewerApp,
+      instanceId: 'viewer',
+      settings: {},
+      directory: dir,
+      dataDirectory: join(dir, 'data', 'viewer'),
+      store,
+      credential: () => undefined,
+      host,
+    });
+    await inst.start();
+    host.install([inst]);
+
+    const thought = makeThought(store);
+    const runtime = new ToolRuntime(makeBaseConfig(), store, () => thought, host);
+    const tools = host.bind(runtime)([]);
+
+    const viewDrawing = tools.find(t => t.name === 'view_drawing')!;
+    const drawingRes = await viewDrawing.execute('call-1', { id: 'drawing:12345678-1234-1234-1234-1234567890ab' });
+    assert.equal(drawingRes.content.length, 3);
+    assert.equal(drawingRes.content[0]?.type, 'text');
+    assert.deepEqual(JSON.parse((drawingRes.content[0] as { type: 'text'; text: string }).text), {
+      id: 'drawing:12345678-1234-1234-1234-1234567890ab',
+      title: 'Sunset',
+    });
+    assert.ok(!(drawingRes.content[0] as { type: 'text'; text: string }).text.includes(expectedBase64));
+    assert.deepEqual(drawingRes.content[1], {
+      type: 'text',
+      text: 'Your saved image drawing:12345678-1234-1234-1234-1234567890ab',
+    });
+    assert.deepEqual(drawingRes.content[2], {
+      type: 'image',
+      data: expectedBase64,
+      mimeType: 'image/png',
+    });
+
+    // Returning undefined with attached image emits [label, image] cleanly (no empty/undefined JSON block)
+    const viewFace = tools.find(t => t.name === 'view_face')!;
+    const faceRes = await viewFace.execute('call-2', { id: '14' });
+    assert.deepEqual(faceRes.content, [
+      { type: 'text', text: 'QQ system face [14], as it looks:' },
+      { type: 'image', data: expectedBase64, mimeType: 'image/png' },
+    ]);
+
+    // Rejects non-image MIME types
+    const badAttach = tools.find(t => t.name === 'bad_attach')!;
+    await assert.rejects(
+      () => badAttach.execute('call-3', {}),
+      /image\/\* mimeType/,
+    );
+
+    await host.stop();
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

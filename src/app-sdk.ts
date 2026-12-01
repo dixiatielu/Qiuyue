@@ -277,6 +277,8 @@ export interface AppCall {
   record(kind: string, result: unknown): { sourceId: string; result: unknown };
   /** Attach actual images to this tool response. URLs must occur in a source recorded by this invocation. */
   attachImages(sourceId: string, urls: string[]): Promise<AttachImagesResult>;
+  /** Attach a local binary image block (`{ type: 'image', data, mimeType }`) to this tool response without placing base64 in JSON text. */
+  attachImageData(label: string, image: { data: Uint8Array; mimeType: string }): void;
   /**
    * External writes are recorded before dispatch; errors after dispatch preserve an unknown outcome (ADR-0008)
    * unless recognized as `ActionNotDispatchedError` or a definite `NativeApiError` failure.

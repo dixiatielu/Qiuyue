@@ -720,6 +720,8 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
     const sources = new Set<string>();
     let imageSlots = Math.min(runtime.config.limits.maxImages, 20);
     let imageBytes = 0;
+    let localImageCount = 0;
+    let localImageBytes = 0;
 
     const check = () => {
       assertActive();
@@ -783,6 +785,33 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
           attachImagesCollector?.images.push({ type: 'image', data: image.data.toString('base64'), mimeType: image.type });
         }
         return delivery;
+      },
+      attachImageData: (label, image) => {
+        check();
+        if (typeof label !== 'string') {
+          throw new Error('Image label must be a string.');
+        }
+        if (
+          !image ||
+          !(image.data instanceof Uint8Array) ||
+          image.data.byteLength === 0 ||
+          typeof image.mimeType !== 'string' ||
+          !/^image\/[a-z0-9.+-]+$/i.test(image.mimeType.trim())
+        ) {
+          throw new Error('attachImageData requires non-empty Uint8Array data and an image/* mimeType.');
+        }
+        if (localImageCount >= 20) {
+          throw new Error('At most 20 local images may be attached to one tool response.');
+        }
+        if (localImageBytes + image.data.byteLength > 20_000_000) {
+          throw new Error('Attached image data exceeds the 20 MB per-response limit.');
+        }
+        localImageCount++;
+        localImageBytes += image.data.byteLength;
+        const mimeType = image.mimeType.trim().toLowerCase();
+        const base64 = Buffer.from(image.data.buffer, image.data.byteOffset, image.data.byteLength).toString('base64');
+        attachImagesCollector?.labels.push(label);
+        attachImagesCollector?.images.push({ type: 'image', data: base64, mimeType });
       },
       action: async (kind, parameters, dispatch): Promise<AppActionResult> => {
         write();
@@ -995,9 +1024,15 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
           ...runtime.tool(entry.toolName, entry.tool.description, entry.schema, async (args, signal) => {
             const collector = { images: [] as { type: 'image'; data: string; mimeType: string }[], labels: [] as string[] };
             const result = await executeToolEntry(entry, args, runtime, signal, collector);
-            const response = jsonResult(result);
+            const response = result === undefined && collector.images.length > 0
+              ? { content: [] as ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[], details: {} }
+              : jsonResult(result);
             for (const [index, image] of collector.images.entries()) {
-              response.content.push({ type: 'text', text: collector.labels[index]! }, image);
+              const label = collector.labels[index];
+              if (label && label.trim()) {
+                response.content.push({ type: 'text', text: label });
+              }
+              response.content.push(image);
             }
             return response;
           }),
