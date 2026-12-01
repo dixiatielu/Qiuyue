@@ -58,6 +58,37 @@ function biliTransport(options: { noSubtitles?: boolean; subtitleFailure?: boole
       case '/x/player/wbi/v2': return options.subtitleFailure ? json({ code: -101 }) : json({ code: 0, data: { subtitle: { subtitles: options.noSubtitles ? [] : [{ lan: 'zh-CN', lan_doc: '中文', subtitle_url: options.externalSubtitle ? 'https://evil.example/steal' : '//i0.hdslb.com/subtitle.json' }] } } });
       case '/x/player/wbi/playurl': return json({ code: 0, data: { quality: 16, format: 'mp4', durl: [{ url: state.videoUrl, size: 9_000_000, length: 200_000 }] } });
       case '/x/v2/reply/wbi/main': return options.commentFailure ? json({ code: -352 }) : json({ code: 0, data: { replies: [{ rpid: 12, member: { uname: 'A viewer' }, content: { message: 'Useful!' } }] } });
+      case '/x/polymer/web-dynamic/v1/feed/all': {
+        if (!state.loggedIn) return json({ code: -101, message: '账号未登录' });
+        const offset = url.searchParams.get('offset');
+        if (offset === '999001') {
+          return json({ code: 0, data: { has_more: false, offset: '', items: [{
+            id_str: '999002',
+            type: 'DYNAMIC_TYPE_AV',
+            modules: {
+              module_author: { mid: 88, name: 'Sketcher', pub_ts: 1730000100, pub_time: '昨天' },
+              module_dynamic: {
+                desc: { text: 'Second page dynamic' },
+                major: { type: 'MAJOR_TYPE_ARCHIVE', archive: { aid: '43', bvid: 'BV1yy411c7mE', title: 'Sunset study', desc: 'Warm clouds', cover: '//i0.hdslb.com/sunset.jpg', duration_text: '05:10' } },
+              },
+            },
+          }] } });
+        }
+        return json({ code: 0, data: { has_more: true, offset: '999001', items: [
+          { id_str: '999000', type: 'DYNAMIC_TYPE_WORD', modules: { module_author: { name: 'Text only' }, module_dynamic: { desc: { text: 'No video here' } } } },
+          {
+            id_str: '999001',
+            type: 'DYNAMIC_TYPE_AV',
+            modules: {
+              module_author: { mid: 77, name: 'Painter', pub_ts: 1730000200, pub_time: '2小时前' },
+              module_dynamic: {
+                desc: { text: 'Uploaded new cloud video' },
+                major: { type: 'MAJOR_TYPE_ARCHIVE', archive: { aid: '42', bvid: video, title: 'Clouds', desc: 'Draw clouds', cover: '//i0.hdslb.com/cover.jpg', duration_text: '07:15' } },
+              },
+            },
+          },
+        ] } });
+      }
       default: throw new Error(`Unexpected request ${url.pathname}`);
     }
   }) as typeof fetch;
@@ -184,10 +215,26 @@ const xhsVideo = { capa: { duration: 77 }, media: { video: { duration: 77 }, str
 function xhsTransport() {
   const state = { loggedIn: true, failedDetail: false, differentNote: false, favorite: false, loseFavoriteResponse: false, images: ['https://sns-webpic-qc.xhscdn.com/cloud.jpg'],
     liked: false, loseLikeResponse: false, failLikeConfirmation: false, invalidLikeState: false, wrongLikeReceipt: false,
-    video: false, subtitleFailure: false };
+    video: false, subtitleFailure: false,
+    shortLinkMode: 'ok' as 'ok' | 'multihop' | 'evil' | 'private' | 'loop' | 'too-many' | 'non-note' | 'no-location' };
   const requests: { url: URL; init?: RequestInit }[] = [];
   const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input)); requests.push({ url, init });
+    if (url.hostname === 'xhslink.com' || (url.hostname === 'www.xiaohongshu.com' && url.pathname.startsWith('/redirect'))) {
+      if (state.shortLinkMode === 'evil') return new Response(null, { status: 302, headers: { location: 'https://evil.example/steal' } });
+      if (state.shortLinkMode === 'private') return new Response(null, { status: 302, headers: { location: 'http://127.0.0.1:18060/api/v1/login/status' } });
+      if (state.shortLinkMode === 'loop') return new Response(null, { status: 302, headers: { location: url.href } });
+      if (state.shortLinkMode === 'too-many') return new Response(null, { status: 302, headers: { location: `https://xhslink.com/hop/${requests.length}` } });
+      if (state.shortLinkMode === 'non-note') return new Response(null, { status: 302, headers: { location: 'https://www.xiaohongshu.com/user/profile/12345' } });
+      if (state.shortLinkMode === 'no-location') return new Response('<html>not a redirect</html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+      if (state.shortLinkMode === 'multihop' && url.pathname === '/a/abc') {
+        return new Response(null, { status: 302, headers: { location: 'https://xhslink.com/o/step2' } });
+      }
+      return new Response(null, { status: 302, headers: { location: `https://www.xiaohongshu.com/discovery/item/${note}?xsec_token=short-link-token&xsec_source=app_share` } });
+    }
+    if (url.hostname === 'www.xiaohongshu.com' && url.pathname.startsWith('/user/')) {
+      return new Response('<html>profile</html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+    }
     if (url.hostname === 'sns-subtitle-s1.xhscdn.com') return state.subtitleFailure ? new Response('', { status: 500 }) : new Response('1\r\n00:00:01,000 --> 00:00:03,000\r\n大家好\r\n\r\n2\r\n00:00:03,500 --> 00:00:05,000\r\n<i>今天画云</i>\r\n');
     switch (url.pathname) {
       case '/api/v1/login/status': return json({ success: true, data: { is_logged_in: state.loggedIn } });
@@ -849,7 +896,10 @@ test('Xiaohongshu sharing sends the note link alone in one QQ message, with the 
     loseSend = false;
 
     await assert.rejects(run('xhs_share', { id: note, group_id: 100, user_id: 7 }), /exactly one/);
-    await assert.rejects(run('xhs_share', { id: 'https://xhslink.com/a/abc', group_id: 100 }), /Short links/);
+    // A valid xhslink.com short link resolves safely and carries its resolved token + xsec_source into the shared link.
+    const shortShare = await run('xhs_share', { id: 'https://xhslink.com/a/abc', user_id: 9 });
+    assert.equal(shortShare.url, xiaohongshuShareLink(note, 'short-link-token', 'app_share'));
+    assert.equal(new Headers(transport.requests.find(r => r.url.hostname === 'xhslink.com')!.init?.headers).get('authorization'), null);
     f.cfg.adapters[0]!.tools = { allow: '*', deny: ['send_private_msg'] };
     assert.ok(tool('xhs_share'));
     await assert.rejects(run('xhs_share', { id: note, user_id: 8 }), /send_private_msg/);
@@ -861,5 +911,87 @@ test('Xiaohongshu sharing sends the note link alone in one QQ message, with the 
 
 test('the Xiaohongshu share link carries the access token and where it came from', () => {
   assert.equal(xiaohongshuShareLink(note, 'AB+c/d='), `https://www.xiaohongshu.com/discovery/item/${note}?source=webshare&xhsshare=pc_web&xsec_token=AB%2Bc%2Fd%3D&xsec_source=pc_share`);
-  assert.deepEqual(xiaohongshuReference(xiaohongshuShareLink(note, 'AB+c/d=')), { id: note, token: 'AB+c/d=' });
+  assert.deepEqual(xiaohongshuReference(xiaohongshuShareLink(note, 'AB+c/d=')), { id: note, token: 'AB+c/d=', source: 'pc_share' });
+  assert.deepEqual(xiaohongshuReference('http://xhslink.com/a/abc'), { short: 'https://xhslink.com/a/abc' });
+});
+
+test('Xiaohongshu resolves xhslink.com short links safely, caches token/source, and rejects unsafe redirects', async t => {
+  fastClock(t);
+  const transport = xhsTransport();
+  transport.state.shortLinkMode = 'multihop';
+  const h = await harness(t, 'xiaohongshu', transport.fetcher);
+  try {
+    const read = await h.run('xhs_read', { input: 'http://xhslink.com/a/abc' });
+    assert.equal(read.result.id, note);
+    assert.equal(read.result.title, 'Cloud painting');
+    const shortRequests = transport.requests.filter(r => r.url.hostname === 'xhslink.com');
+    assert.equal(shortRequests.length, 2);
+    for (const req of shortRequests) {
+      assert.equal(new Headers(req.init?.headers).get('authorization'), null, 'service token must never go to short-link host');
+      assert.equal(new Headers(req.init?.headers).get('cookie'), null);
+      assert.equal(req.init?.redirect, 'manual');
+    }
+    const detail = transport.requests.find(r => r.url.pathname.endsWith('/detail'))!;
+    assert.deepEqual(JSON.parse(String(detail.init?.body)), { feed_id: note, xsec_token: 'short-link-token', load_all_comments: false });
+    // Cached token lets a follow-up xhs_read by bare note ID succeed without exposing the token in xhs_history.
+    assert.ok(!JSON.stringify(await h.run('xhs_history')).includes('short-link-token'));
+    const reread = await h.run('xhs_read', { input: note });
+    assert.equal(reread.result.id, note);
+
+    // Unsafe redirect chains fail cleanly without forwarding requests to non-allowed/private hosts.
+    for (const [mode, pattern] of [
+      ['evil', /unsupported host/],
+      ['private', /unsupported host/],
+      ['loop', /loop/],
+      ['too-many', /redirect limit/],
+      ['non-note', /did not resolve/],
+      ['no-location', /did not resolve/],
+    ] as const) {
+      transport.state.shortLinkMode = mode;
+      await assert.rejects(h.run('xhs_read', { input: 'https://xhslink.com/a/test' }), pattern);
+    }
+    assert.ok(!transport.requests.some(r => r.url.hostname === 'evil.example'));
+    assert.ok(!transport.requests.some(r => r.url.pathname === '/api/v1/login/status' && r.url.port === '18060' && new Headers(r.init?.headers).get('authorization') === null));
+    assert.throws(() => xiaohongshuReference('https://xhslink.com/a/../secret'), /Invalid xhslink/);
+  } finally { h.store.close(); }
+});
+
+test('Bilibili bili_following reads subscriptions feed with cursor pagination and requires login', async t => {
+  fastClock(t);
+  const transport = biliTransport();
+  const h = await harness(t, 'bilibili', transport.fetcher);
+  try {
+    const first = await h.run('bili_following');
+    assert.equal(first.result.mode, 'following');
+    assert.equal(first.result.more, true);
+    assert.equal(first.result.nextOffset, '999001');
+    assert.equal(first.result.items.length, 1, 'non-video dynamic items are skipped');
+    assert.equal(first.result.items[0].id, video);
+    assert.equal(first.result.items[0].author, 'Painter');
+    assert.equal(first.result.items[0].durationSeconds, 435);
+    assert.equal(first.result.items[0].cover, 'https://i0.hdslb.com/cover.jpg');
+    assert.equal(first.result.items[0].publishedLabel, '2小时前');
+    assert.equal(h.store.event(first.sourceId)?.kind, 'plugin:bilibili:discovery');
+    assert.ok(h.thought.sources.has(first.sourceId));
+
+    // Pagination passes offset cleanly and populates local history so items can be liked/kept immediately.
+    const second = await h.run('bili_following', { offset: first.result.nextOffset });
+    assert.equal(second.result.more, false);
+    assert.equal(second.result.nextOffset, null);
+    assert.equal(second.result.items[0].id, 'BV1yy411c7mE');
+    const history = await h.run('bili_history');
+    assert.ok(history.items.some((item: any) => item.id === 'BV1yy411c7mE'));
+
+    // Expired login reports actionable -101 error.
+    transport.state.loggedIn = false;
+    await assert.rejects(h.run('bili_following'), /login required/);
+  } finally { h.store.close(); }
+
+  // Missing SESSDATA fails before issuing any network request.
+  const guestTransport = biliTransport();
+  const guest = await harness(t, 'bilibili', guestTransport.fetcher, undefined, {}, '');
+  try {
+    await assert.rejects(guest.run('bili_following'), /SESSDATA/);
+    assert.equal(guestTransport.requests.length, 0);
+  } finally { guest.store.close(); }
 });
