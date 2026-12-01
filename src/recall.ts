@@ -1,7 +1,7 @@
 import type { Config } from './config.js';
 import type { EnvironmentEvent, Memory } from './domain.js';
 import { errorText, ownEvent } from './domain.js';
-import type { Store } from './store.js';
+import type { RecallMeta, Store } from './store.js';
 import { closestLine, unit, type Embedder, type Line, type SemanticSource } from './embedding.js';
 export { EmbeddingClient, type Embedder } from './embedding.js';
 
@@ -9,6 +9,15 @@ const BATCH = 10;
 const KEPT_MESSAGES = 2000;
 const MAX_QUERY_CHARS = 1000;
 const MAX_QUOTED_CHARS = 200;
+const BURST_WINDOW_MS = 45_000;
+const MAX_BURST_MESSAGES = 4;
+const MAX_BURST_CONVERSATIONS = 500;
+const BURST_PREFIX = 'burst:';
+const DAY_MS = 86_400_000;
+const FADING_GRACE_DAYS = 3;
+const CONTEXT_CONVERSATION_BOOST = 0.015;
+const CONTEXT_ACTOR_BOOST = 0.02;
+const CONTEXT_BOOST_CAP = 0.03;
 /** Per-query MAD threshold activates once the recallable corpus is large enough to estimate its background distribution reliably. */
 const ADAPTIVE_MIN_MEMORIES = 20;
 const ADAPTIVE_Z = 2.6;
@@ -25,6 +34,64 @@ export function adaptiveThreshold(similarities: number[], baseline: number): num
   const deviations = sorted.map(value => Math.abs(value - median)).sort((a, b) => a - b);
   const mad = (deviations[Math.floor(deviations.length / 2)]! * 1.4826) || 0.04;
   return Math.max(baseline - ADAPTIVE_DROP, Math.min(baseline + ADAPTIVE_RISE, median + ADAPTIVE_Z * mad));
+}
+
+export interface RecallContext {
+  conversations: ReadonlySet<string>;
+  actors: ReadonlySet<string>;
+}
+
+/**
+ * Gentle, bounded fading penalty for spontaneous everyday recall (GLOSSARY.md, ADR-0006).
+ * Old low-importance trivia gradually recedes from spontaneous recall (remaining 100% findable via deliberate recall),
+ * while high-importance or frequently/recently recalled memories resist fading.
+ */
+export function fadingPenalty(
+  meta: Pick<RecallMeta, 'importance' | 'createdAt' | 'spontaneous' | 'deliberate' | 'lastRecalledAt'>,
+  now = Date.now(),
+): number {
+  const recalledAt = meta.lastRecalledAt !== undefined && meta.lastRecalledAt <= now ? meta.lastRecalledAt : 0;
+  const lastActiveAt = Math.max(meta.createdAt, recalledAt);
+  const ageDays = Math.max(0, (now - lastActiveAt) / DAY_MS);
+  const dormantDays = Math.max(0, ageDays - FADING_GRACE_DAYS);
+  if (dormantDays <= 0) return 0;
+  const importance = Math.max(1, Math.min(10, meta.importance));
+  const totalRecalls = Math.max(0, meta.spontaneous + meta.deliberate);
+  const baseStabilityDays = 7 * Math.pow(1.45, importance - 1);
+  const stabilityDays = baseStabilityDays * (1 + Math.log2(1 + totalRecalls));
+  const retention = Math.exp(-dormantDays / stabilityDays);
+  const maxPenalty = Math.max(0.015, 0.115 - 0.01 * importance);
+  return maxPenalty * (1 - retention);
+}
+
+/**
+ * Gentle, bounded contextual boost when a candidate memory involves the current conversation or present actors.
+ * Respects ADR-0001: never isolates memory per group, only slightly prioritizes relevant shared history.
+ */
+export function contextBoost(
+  meta: Pick<RecallMeta, 'conversations' | 'subjects'>,
+  context: RecallContext,
+): number {
+  let boost = 0;
+  if (context.conversations.size && meta.conversations.some(chat => context.conversations.has(chat))) boost += CONTEXT_CONVERSATION_BOOST;
+  if (context.actors.size && meta.subjects.some(subject => context.actors.has(subject))) boost += CONTEXT_ACTOR_BOOST;
+  return Math.min(CONTEXT_BOOST_CAP, boost);
+}
+
+/** Join recent consecutive burst messages from the same actor, keeping the newest fragments within maxChars. */
+function boundedBurstText(parts: readonly string[], maxChars: number): string {
+  const kept: string[] = [];
+  let total = 0;
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const part = parts[i]!;
+    const length = [...part].length;
+    const sep = kept.length ? 1 : 0;
+    if (kept.length && total + sep + length > maxChars) break;
+    kept.unshift(part);
+    total += sep + length;
+  }
+  const joined = kept.join(' ');
+  return [...joined].length > maxChars ? [...joined].slice(0, maxChars).join('') : joined;
 }
 
 /** A memory's lines: one diary entry often holds several unrelated things. Headers ending in a colon and very short lines say too little alone. Some entries were written with a literal \n for line breaks. */
@@ -50,6 +117,8 @@ export interface Recollection { memory: Memory; line: string; similarity: number
 export class SemanticRecall implements SemanticSource {
   private lines = new Map<string, Line[]>();
   private messages = new Map<string, Float32Array>();
+  private burstVectors = new Map<string, Float32Array>();
+  private bursts = new Map<string, { actor: string; lastAt: number; parts: string[]; ids: Set<string> }>();
   private waiting = new Map<string, string>();
   private embedding?: Promise<void>;
   private indexing?: Promise<void>;
@@ -64,6 +133,8 @@ export class SemanticRecall implements SemanticSource {
   get model() { return this.embedder.model; }
   async embed(texts: string[], signal?: AbortSignal): Promise<Float32Array[]> { return (await this.embedder.embed(texts, signal)).map(unit); }
   queries(events: EnvironmentEvent[]): Float32Array[] { return events.map(event => this.messages.get(event.id)).filter((vector): vector is Float32Array => vector !== undefined); }
+  /** Clear pending burst aggregation buffers (used by historical replay between independent cases). */
+  resetBursts() { this.bursts.clear(); }
   start() {
     this.store.dropOtherVectors(this.embedder.model);
     for (const { memoryId, line, vector } of this.store.memoryVectors(this.embedder.model)) this.lines.set(memoryId, [...this.lines.get(memoryId) ?? [], { line, vector }]);
@@ -77,10 +148,33 @@ export class SemanticRecall implements SemanticSource {
   async stop() { this.unsubscribe?.(); clearTimeout(this.retry); this.controller.abort(); await Promise.allSettled([this.embedding, this.indexing]); }
   /** Settles once arrived messages and written memories are embedded. */
   async idle() { while (this.embedding || this.indexing) await Promise.allSettled([this.embedding, this.indexing]); }
-  /** The memories the messages of a thought most call to mind: at most embedding.limit, gated by a per-query adaptive MAD threshold around embedding.threshold, capping diary/fiction entries so they do not crowd out experiences. Revised versions and development never come up this way. */
-  recall(events: EnvironmentEvent[]): Recollection[] {
-    const queries = this.queries(events);
-    return queries.length ? this.spontaneous(queries, this.store.recallableIds(), this.config.embedding.threshold, this.config.embedding.limit) : [];
+  /** The memories the messages of a thought most call to mind: at most embedding.limit, gated by a per-query adaptive MAD threshold around embedding.threshold, with gentle fading and contextual boosting, capping diary/fiction entries so they do not crowd out experiences. Revised versions and development never come up this way. */
+  recall(events: EnvironmentEvent[], now = Date.now()): Recollection[] {
+    const queries = this.recallQueries(events);
+    return queries.length ? this.spontaneous(queries, this.store.recallableMeta(), this.config.embedding.threshold, this.config.embedding.limit, this.buildContext(events), now) : [];
+  }
+  private recallQueries(events: EnvironmentEvent[]): Float32Array[] {
+    const out: Float32Array[] = [];
+    for (const event of events) {
+      const own = this.messages.get(event.id);
+      if (own) out.push(own);
+      const burst = this.burstVectors.get(event.id);
+      if (burst) out.push(burst);
+    }
+    return out;
+  }
+  private buildContext(events: EnvironmentEvent[]): RecallContext {
+    const conversations = new Set<string>();
+    const actors = new Set<string>();
+    for (const event of events) {
+      if (event.source?.conversation) conversations.add(event.source.conversation);
+      if (!ownEvent(event) && event.source?.actor) {
+        let linked: string[];
+        try { linked = this.store.linkedPersons(event.source.actor); } catch { linked = [event.source.actor]; }
+        for (const ref of linked) actors.add(ref);
+      }
+    }
+    return { conversations, actors };
   }
   /**
    * A deliberate search: memories alike in meaning, fused by rank with those sharing the query's exact words, such as names and QQ numbers,
@@ -101,25 +195,39 @@ export class SemanticRecall implements SemanticSource {
     const found = new Map<string, Memory & { matchedLine?: string }>([...lexical.map(memory => [memory.id, memory] as const), ...semantic.map(({ memory, line }) => [memory.id, { ...memory, matchedLine: line }] as const)]);
     return [...scores].sort((a, b) => b[1] - a[1]).slice(0, limit).map(([id]) => found.get(id)!);
   }
-  /** Spontaneous recall: per-query adaptive threshold around config.threshold, ranked by margin above that threshold, with at most MAX_SPONTANEOUS_NOTES diary/fiction slots. */
-  private spontaneous(queries: Float32Array[], ids: Set<string>, threshold: number, limit: number): Recollection[] {
-    const candidates: [string, Line[]][] = [];
-    for (const [id, lines] of this.lines) if (ids.has(id)) candidates.push([id, lines]);
+  /** Spontaneous recall: per-query adaptive threshold around config.threshold with bounded fading and contextual boost, ranked by margin above that threshold, with at most MAX_SPONTANEOUS_NOTES diary/fiction slots. */
+  private spontaneous(
+    queries: Float32Array[],
+    metadata: Map<string, RecallMeta>,
+    threshold: number,
+    limit: number,
+    context: RecallContext,
+    now: number,
+  ): Recollection[] {
+    const candidates: [string, Line[], RecallMeta][] = [];
+    for (const [id, lines] of this.lines) {
+      const meta = metadata.get(id);
+      if (meta) candidates.push([id, lines, meta]);
+    }
     if (!candidates.length) return [];
     const adaptive = candidates.length >= ADAPTIVE_MIN_MEMORIES;
     const picked = new Map<string, { id: string; line: string; similarity: number; margin: number }>();
     for (const query of queries) {
-      const scored = candidates.map(([id, lines]) => ({ id, ...closestLine([query], lines) }));
+      const scored = candidates.map(([id, lines, meta]) => {
+        const best = closestLine([query], lines);
+        const adjusted = best.similarity - fadingPenalty(meta, now) + contextBoost(meta, context);
+        return { id, ...best, adjusted };
+      });
       const dynThreshold = adaptive ? adaptiveThreshold(scored.map(item => item.similarity), threshold) : threshold;
       let top1 = -1;
-      for (const item of scored) if (item.similarity > top1) top1 = item.similarity;
+      for (const item of scored) if (item.adjusted > top1) top1 = item.adjusted;
       for (const item of scored) {
-        if (item.similarity < dynThreshold) continue;
-        if (adaptive && top1 - item.similarity > ADAPTIVE_TOP_GAP) continue;
-        const margin = item.similarity - dynThreshold;
+        if (item.adjusted < dynThreshold) continue;
+        if (adaptive && top1 - item.adjusted > ADAPTIVE_TOP_GAP) continue;
+        const margin = item.adjusted - dynThreshold;
         const previous = picked.get(item.id);
         if (!previous || margin > previous.margin || (margin === previous.margin && item.similarity > previous.similarity)) {
-          picked.set(item.id, { ...item, margin });
+          picked.set(item.id, { id: item.id, line: item.line, similarity: item.similarity, margin });
         }
       }
     }
@@ -164,18 +272,76 @@ export class SemanticRecall implements SemanticSource {
     return queryText(target.text, targetFaces, this.config.embedding.selfNames).slice(0, MAX_QUOTED_CHARS);
   }
   private observe(event: EnvironmentEvent) {
-    if (event.kind !== 'message' || !event.source?.actor || ownEvent(event) || this.messages.has(event.id) || this.waiting.has(event.id) || Date.now() < this.pausedUntil) return;
+    if (event.kind !== 'message') return;
+    const conversation = event.source?.conversation;
+    if (conversation) {
+      const existing = this.bursts.get(conversation);
+      // Once a thought finishes observing a burst, clear its buffer so the next turn starts cleanly.
+      if (event.status === 'processed' && existing?.ids.has(event.id)) {
+        this.bursts.delete(conversation);
+        return;
+      }
+      // Status updates (e.g. pending -> processing) for an event already seen in the active burst are no-ops.
+      if (existing?.ids.has(event.id)) return;
+      // Any message from self or without an actor breaks the prior actor's consecutive burst.
+      if (ownEvent(event) || !event.source?.actor) {
+        this.bursts.delete(conversation);
+        return;
+      }
+    }
+    if (!event.source?.actor || ownEvent(event) || this.messages.has(event.id) || this.waiting.has(event.id)) return;
     const faces = event.text.includes('[face ') ? this.emojiNames() : {};
     const own = queryText(event.text, faces, this.config.embedding.selfNames);
+    let burstText = '';
+    if (conversation) {
+      const actor = event.source.actor;
+      const prev = this.bursts.get(conversation);
+      const gap = prev ? event.at - prev.lastAt : Number.POSITIVE_INFINITY;
+      const continuing = prev !== undefined && prev.actor === actor && gap >= -5_000 && gap <= BURST_WINDOW_MS;
+      if (continuing) {
+        if (own) {
+          const nextParts = [...prev.parts, own].slice(-MAX_BURST_MESSAGES);
+          if (prev.parts.length && [...own].length < MAX_QUERY_CHARS) {
+            const combined = boundedBurstText(nextParts, MAX_QUERY_CHARS);
+            if (combined !== own && [...combined].length >= 2) burstText = combined;
+          }
+          prev.parts = nextParts;
+        }
+        prev.lastAt = Math.max(prev.lastAt, event.at);
+        prev.ids.add(event.id);
+      } else {
+        this.bursts.delete(conversation);
+        this.bursts.set(conversation, { actor, lastAt: event.at, parts: own ? [own] : [], ids: new Set([event.id]) });
+        this.trimMap(this.bursts, MAX_BURST_CONVERSATIONS);
+      }
+    }
+    if (Date.now() < this.pausedUntil) return;
     const quoted = own ? this.quotedText(event, faces) : '';
     const text = (quoted ? `${quoted} ${own}` : own).slice(0, MAX_QUERY_CHARS);
-    if ([...text].length < 2) return;
-    this.waiting.set(event.id, text);
-    this.drain();
+    let queued = false;
+    if ([...text].length >= 2) {
+      this.waiting.set(event.id, text);
+      queued = true;
+    }
+    if (burstText && burstText !== text) {
+      this.waiting.set(`${BURST_PREFIX}${event.id}`, burstText);
+      queued = true;
+    }
+    if (queued) this.drain();
   }
-  private trimMessages() {
-    for (const id of this.messages.keys()) { if (this.messages.size <= KEPT_MESSAGES) break; this.messages.delete(id); }
+  private trimMap<K, V>(map: Map<K, V>, max: number) {
+    for (const key of map.keys()) { if (map.size <= max) break; map.delete(key); }
   }
+  private storeQueryVector(key: string, vector: Float32Array) {
+    if (key.startsWith(BURST_PREFIX)) {
+      this.burstVectors.set(key.slice(BURST_PREFIX.length), vector);
+      this.trimMap(this.burstVectors, KEPT_MESSAGES);
+    } else {
+      this.messages.set(key, vector);
+      this.trimMap(this.messages, KEPT_MESSAGES);
+    }
+  }
+  private eventIdFromKey(key: string) { return key.startsWith(BURST_PREFIX) ? key.slice(BURST_PREFIX.length) : key; }
   private drain() {
     this.embedding ??= this.embedWaiting().finally(() => { this.embedding = undefined; if (this.waiting.size) this.drain(); });
   }
@@ -185,8 +351,7 @@ export class SemanticRecall implements SemanticSource {
       for (const [id] of batch) this.waiting.delete(id);
       try {
         const vectors = await this.embedder.embed(batch.map(([, text]) => text), this.controller.signal);
-        batch.forEach(([id], index) => this.messages.set(id, unit(vectors[index]!)));
-        this.trimMessages();
+        batch.forEach(([id], index) => this.storeQueryVector(id, unit(vectors[index]!)));
       } catch (error) {
         if (this.rejects(error)) {
           if (batch.length > 1) {
@@ -194,15 +359,14 @@ export class SemanticRecall implements SemanticSource {
               if (this.controller.signal.aborted) return;
               try {
                 const [vector] = await this.embedder.embed([text], this.controller.signal);
-                this.messages.set(id, unit(vector!));
-                this.trimMessages();
+                this.storeQueryVector(id, unit(vector!));
               } catch (itemError) {
-                if (this.rejects(itemError)) { this.store.log('recall_error', { stage: 'message', eventId: id, message: errorText(itemError) }); continue; }
+                if (this.rejects(itemError)) { this.store.log('recall_error', { stage: 'message', eventId: this.eventIdFromKey(id), message: errorText(itemError) }); continue; }
                 this.waiting.clear(); this.fail(itemError, { stage: 'message' }); return;
               }
             }
           } else {
-            this.store.log('recall_error', { stage: 'message', eventId: batch[0]![0], message: errorText(error) });
+            this.store.log('recall_error', { stage: 'message', eventId: this.eventIdFromKey(batch[0]![0]), message: errorText(error) });
           }
           continue;
         }
@@ -247,26 +411,43 @@ export class SemanticRecall implements SemanticSource {
 
 /**
  * The memories a thought has in view. What is said calls memories to mind, not merely where it is said (ADR-0009); development
- * comes by scope, for the chats and people of the observations, and never by chance (ADR-0012). A review looks at the chats it
- * lists, so their groups and the people who spoke there count as present. Of what is kept about a person, the entries that
+ * comes by scope, for the chats and people of the observations, and never by chance (ADR-0012). Cross-platform person links
+ * unify impressions across a person's linked accounts under one logical person budget (ADR-0001). A review looks at the chats
+ * it lists, so their groups and the people who spoke there count as present. Of what is kept about a person, the entries that
  * matter most come whole, as far as development.personChars reaches, and the others are listed for the thought to read when
  * it needs them (ADR-0026). A replay asks the same of a past moment.
  */
-export function memoriesInView(config: Config, store: Store, recall: Pick<SemanticRecall, 'recall'> | undefined, observations: EnvironmentEvent[]): { recalled: Recollection[]; development: Memory[]; listed: Memory[] } {
-  const recalled = recall?.recall(observations) ?? [];
+export function memoriesInView(
+  config: Config,
+  store: Store,
+  recall: Pick<SemanticRecall, 'recall'> | undefined,
+  observations: EnvironmentEvent[],
+  now = Date.now(),
+): { recalled: Recollection[]; development: Memory[]; listed: Memory[] } {
+  const recalled = recall?.recall(observations, now) ?? [];
   const chats = observations.filter(event => event.kind === 'memory_maintenance').flatMap(event => (event.payload.backlog ?? []) as { conversation: string; since: number; until?: number }[]);
   const present = observations.filter(event => !ownEvent(event)).flatMap(event => event.source?.actor ? [event.source.actor] : []).reverse();
-  // The limit is on impressions supplied, so those present who have none do not take a place from someone who has.
+  // The limit is on logical people with impressions supplied; linked cross-platform accounts share one logical person slot and budget (ADR-0001).
   const candidates = [...new Set([...present, ...store.impressionsIn(chats, config.development.people)])];
-  const known = new Set(store.development(candidates.map(person => `person:${person}`)).map(memory => memory.scope));
-  const people = candidates.filter(person => known.has(`person:${person}`)).slice(0, config.development.people);
+  const groups: string[][] = [];
+  const seen = new Set<string>();
+  for (const person of candidates) {
+    if (seen.has(person)) continue;
+    let linked: string[];
+    try { linked = store.linkedPersons(person); } catch { linked = [person]; }
+    for (const ref of linked) seen.add(ref);
+    groups.push(linked);
+  }
+  const known = new Set(store.development(groups.flatMap(group => group.map(ref => `person:${ref}`))).map(memory => memory.scope));
+  const people = groups.filter(group => group.some(ref => known.has(`person:${ref}`))).slice(0, config.development.people);
   const conversations = [...new Set([...observations.flatMap(event => event.source?.conversation ? [event.source.conversation] : []), ...chats.map(chat => chat.conversation)])];
-  const held = store.development(['global', ...conversations.map(chat => `conversation:${chat}`), ...people.map(person => `person:${person}`)]);
+  const held = store.development(['global', ...conversations.map(chat => `conversation:${chat}`), ...people.flatMap(group => group.map(ref => `person:${ref}`))]);
   const whole = new Set<string>();
-  for (const person of people) {
+  for (const group of people) {
+    const scopes = new Set(group.map(ref => `person:${ref}`));
     let used = 0;
     // By the importance she gave each, the newer first among equals; the first always comes, however long.
-    for (const entry of held.filter(memory => memory.scope === `person:${person}`).sort((a, b) => b.importance - a.importance || b.createdAt - a.createdAt)) {
+    for (const entry of held.filter(memory => memory.scope !== undefined && scopes.has(memory.scope)).sort((a, b) => b.importance - a.importance || b.createdAt - a.createdAt)) {
       const length = [...entry.content].length;
       if (used && used + length > config.development.personChars) continue;
       used += length; whole.add(entry.id);

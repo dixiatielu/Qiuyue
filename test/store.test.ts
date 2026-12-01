@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { Store } from '../src/store.js';
+import { tokenizeSearchQuery } from '../src/store/memory.js';
 import { handleControl, requestControl } from '../src/control.js';
 import { config } from './helpers.js';
 import { event } from './helpers.js';
@@ -319,4 +320,42 @@ test('shared read-only store queries serve both Store and read-only LifeReader c
     assert.equal(reader.development()[0]?.scopeName, 'Book Club');
     assert.equal(reader.memory(updated.id)?.versions[0]?.id, habit.id);
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('multilingual Intl.Segmenter tokenizer improves Chinese lexical recall for names, slang, phrases, and 4+ char terms', () => {
+  // Pure punctuation/whitespace filtered out.
+  assert.deepEqual(tokenizeSearchQuery('，。！？、   '), []);
+  // Chinese multi-word phrases segmented cleanly without particle noise.
+  assert.deepEqual(tokenizeSearchQuery('昨天说的那家小笼包店'), ['昨天', '说的', '小笼包']);
+  assert.deepEqual(tokenizeSearchQuery('小明说喜欢乌龙茶'), ['小明', '喜欢', '乌龙茶']);
+  // Over-segmented Chinese names/slang recombined cleanly alongside ASCII/numeric tokens.
+  const slang = tokenizeSearchQuery('绝绝子 yyds 666');
+  assert.ok(slang.includes('绝绝子') && slang.includes('yyds') && slang.includes('666'));
+  const xhs = tokenizeSearchQuery('小红书笔记');
+  assert.ok(xhs.includes('小红书') && xhs.includes('笔记'));
+  // 4+ char unsegmented CJK terms include CJK bigram fallback.
+  const longTerm = tokenizeSearchQuery('乌鲁木齐');
+  assert.ok(longTerm.includes('乌鲁木齐') && longTerm.includes('乌鲁') && longTerm.includes('鲁木') && longTerm.includes('木齐'));
+  // Single-character standalone CJK queries still work.
+  assert.deepEqual(tokenizeSearchQuery('茶'), ['茶']);
+  assert.deepEqual(tokenizeSearchQuery('小明 茶'), ['小明', '茶']);
+
+  const store = new Store(':memory:');
+  try {
+    const src = event(store, 'chat');
+    const bun = store.writeMemory({ kind: 'experience', title: '春熙路探店', content: '寒火推荐了春熙路一家老字号小笼包', importance: 6, subjects: ['qq:user:7'], sources: [src.id] }, false);
+    const note = store.writeMemory({ kind: 'note', title: '小红书攻略', content: '在小红书刷到乌鲁木齐大巴扎攻略，绝绝子 yyds', importance: 5, sources: [src.id] }, false);
+    const friend = store.writeMemory({ kind: 'experience', title: '新朋友', content: '群里新来的张伟喜欢打羽毛球', importance: 5, sources: [src.id] }, false);
+
+    // Unspaced multi-word Chinese queries now hit cleanly via Intl.Segmenter.
+    assert.equal(store.search('老字号小笼包')[0]?.id, bun.id);
+    assert.equal(store.search('小红书旅游攻略')[0]?.id, note.id);
+    assert.equal(store.search('绝绝子攻略')[0]?.id, note.id);
+    assert.equal(store.search('我的朋友叫张伟')[0]?.id, friend.id);
+    // 4+ char bigram fallback finds partial matches.
+    assert.equal(store.search('乌鲁木齐市')[0]?.id, note.id);
+    // ASCII/numeric/ref tokens preserved.
+    assert.equal(store.search('yyds')[0]?.id, note.id);
+    assert.equal(store.search('qq:user:7')[0]?.id, bun.id);
+  } finally { store.close(); }
 });

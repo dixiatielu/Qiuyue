@@ -33,6 +33,93 @@ export interface StoreMemoryHost {
   pursuits(): Pursuit[];
 }
 
+export interface RecallMeta {
+  id: string;
+  importance: number;
+  createdAt: number;
+  subjects: string[];
+  conversations: string[];
+  spontaneous: number;
+  deliberate: number;
+  lastRecalledAt?: number;
+}
+
+const wordSegmenter = new Intl.Segmenter('zh-CN', { granularity: 'word' });
+/** High-frequency Chinese single-char particles/pronouns that pollute substring matching when left alone. */
+const cjkParticles = new Set([...'的了着过地得之吗呢吧啊呀哦嗯嘛啦呗哈是在我你他她它这那就都也和与或把被让给']);
+const isPureHan = (value: string) => /^\p{Script=Han}+$/u.test(value);
+const hasWordChar = (value: string) => /[\p{L}\p{N}]/u.test(value);
+
+export interface SearchToken { term: string; weight: number }
+
+/**
+ * Multilingual lexical tokenizer using Node's built-in Intl.Segmenter('zh-CN', { granularity: 'word' }).
+ * Filters pure punctuation/whitespace, preserves ASCII/numeric tokens and CJK word segments, combines
+ * over-segmented adjacent single-Han runs (names, nicknames, slang), and adds CJK bigram fallbacks
+ * for 4+ character unsegmented terms.
+ */
+export function tokenizeSearchTerms(query: string): SearchToken[] {
+  const normalized = query.normalize('NFKC').toLowerCase().trim();
+  if (!normalized) return [];
+  const weighted = new Map<string, number>();
+  const add = (term: string, weight: number) => {
+    if (!term) return;
+    const prev = weighted.get(term);
+    if (prev === undefined || weight > prev) weighted.set(term, weight);
+  };
+  const fallbackSingle: string[] = [];
+  const fallbackAny: string[] = [];
+  let hanRun: { char: string; start: number; end: number }[] = [];
+  const isHanAt = (index: number) => index >= 0 && index < normalized.length && /\p{Script=Han}/u.test(normalized[index]!);
+  const flushHanRun = () => {
+    if (hanRun.length >= 2) {
+      const joined = hanRun.map(item => item.char).join('');
+      add(joined, 5);
+      if (hanRun.length >= 3) {
+        for (let i = 0; i < hanRun.length - 1; i++) add(hanRun[i]!.char + hanRun[i + 1]!.char, 2);
+      }
+    } else if (hanRun.length === 1) {
+      const lone = hanRun[0]!;
+      // Keep a standalone single Han char when explicitly separated from other Han characters (e.g. "小明 茶").
+      if (!isHanAt(lone.start - 1) && !isHanAt(lone.end)) add(lone.char, 5);
+      else fallbackSingle.push(lone.char);
+    }
+    hanRun = [];
+  };
+  for (const part of wordSegmenter.segment(normalized)) {
+    const seg = part.segment;
+    if (!part.isWordLike || !hasWordChar(seg)) { flushHanRun(); continue; }
+    if (isPureHan(seg)) {
+      const chars = [...seg];
+      if (chars.length === 1) {
+        if (!cjkParticles.has(seg)) hanRun.push({ char: seg, start: part.index, end: part.index + seg.length });
+        else { flushHanRun(); fallbackAny.push(seg); }
+      } else {
+        flushHanRun();
+        add(seg, 5);
+        // CJK bigram fallback for 4+ char unsegmented terms (idioms, long proper nouns, compound phrases).
+        if (chars.length >= 4) {
+          for (let i = 0; i < chars.length - 1; i++) add(chars[i]! + chars[i + 1]!, 2);
+        }
+      }
+    } else {
+      flushHanRun();
+      const cleaned = seg.replace(/^_+|_+$/g, '') || seg;
+      if (/^\d+$/.test(cleaned) || [...cleaned].length >= 2) add(cleaned, 5);
+      else fallbackSingle.push(cleaned);
+    }
+  }
+  flushHanRun();
+  if (!weighted.size) {
+    for (const term of fallbackSingle.length ? fallbackSingle : fallbackAny) add(term, 5);
+  }
+  return [...weighted.entries()].slice(0, 30).map(([term, weight]) => ({ term, weight }));
+}
+
+export function tokenizeSearchQuery(query: string): string[] {
+  return tokenizeSearchTerms(query).map(item => item.term);
+}
+
 /** Memory writes, development scopes, recall vectors, forgetting cascades (ADR-0003), and review revisits. */
 export class MemoryStore {
   constructor(private readonly host: StoreMemoryHost) {}
@@ -220,24 +307,30 @@ export class MemoryStore {
   }
 
   search(query: string, limit = 8, subjects: string[] = [], historical = false): Memory[] {
-    const terms = [...new Set(query.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [])].slice(0, 30);
+    const tokens = tokenizeSearchTerms(query);
+    const normalizedQuery = query.normalize('NFKC').toLowerCase().trim();
     const candidates = new Map<string, Record<string, any>>();
     const active = historical ? '' : ' AND active=1';
     for (const row of this.db.prepare(`SELECT * FROM memories WHERE 1=1${active} ORDER BY importance DESC,created_at DESC LIMIT 200`).all()) candidates.set(String(row.id), row);
-    for (const term of terms) {
+    for (const { term } of tokens) {
       for (const row of this.db.prepare(`SELECT * FROM memories WHERE (instr(lower(title),?)>0 OR instr(lower(content),?)>0)${active} LIMIT 100`).all(term, term)) candidates.set(String(row.id), row);
       for (const row of this.db.prepare(`SELECT * FROM memories WHERE EXISTS (SELECT 1 FROM json_each(subjects) WHERE instr(lower(value),?)>0)${active} LIMIT 100`).all(term)) candidates.set(String(row.id), row);
-      if (term.length >= 3) for (const row of this.db.prepare(`SELECT m.* FROM memories m JOIN memories_fts f ON f.id=m.id WHERE memories_fts MATCH ?${active} LIMIT 100`).all(`"${term.replaceAll('"', '""')}"`)) candidates.set(String(row.id), row);
+      if ([...term].length >= 3) for (const row of this.db.prepare(`SELECT m.* FROM memories m JOIN memories_fts f ON f.id=m.id WHERE memories_fts MATCH ?${active} LIMIT 100`).all(`"${term.replaceAll('"', '""')}"`)) candidates.set(String(row.id), row);
     }
     for (const subject of subjects) for (const row of this.db.prepare(`SELECT * FROM memories WHERE EXISTS (SELECT 1 FROM json_each(subjects) WHERE value=?)${active}`).all(subject)) candidates.set(String(row.id), row);
     const now = Date.now();
     return [...candidates.values()].map(row => {
       const memory = readMemoryRow(this.db, row);
-      const text = `${memory.title} ${memory.content}`.toLowerCase();
-      const matches = terms.filter(term => text.includes(term) || memory.subjects.some(subject => subject.toLowerCase().includes(term))).length;
+      const text = `${memory.title} ${memory.content}`.normalize('NFKC').toLowerCase();
+      const normSubjects = memory.subjects.map(subject => subject.normalize('NFKC').toLowerCase());
+      let lexical = 0;
+      for (const { term, weight } of tokens) {
+        if (text.includes(term) || normSubjects.some(subject => subject.includes(term))) lexical += weight;
+      }
+      if (lexical > 0 && normalizedQuery.length >= 2 && (text.includes(normalizedQuery) || normSubjects.some(subject => subject.includes(normalizedQuery)))) lexical += 3;
       const person = memory.subjects.some(x => subjects.includes(x)) ? 8 : 0;
       const recency = Math.exp(-(now - memory.createdAt) / (30 * 86_400_000));
-      return { memory, score: matches * 5 + person + memory.importance / 3 + recency, relevant: !query.trim() || matches > 0 || person > 0 };
+      return { memory, score: lexical + person + memory.importance / 3 + recency, relevant: !normalizedQuery || lexical > 0 || person > 0 };
     }).filter(x => x.relevant).sort((a, b) => b.score - a.score).slice(0, limit).map(x => x.memory);
   }
 
@@ -258,6 +351,24 @@ export class MemoryStore {
   }
 
   recallableIds(): Set<string> { return new Set(this.db.prepare(`SELECT id FROM memories WHERE ${recallableSql}`).all().map(row => String(row.id))); }
+  /** Metadata used by spontaneous recall for fading and gentle contextual boosting in a single query. */
+  recallableMeta(): Map<string, RecallMeta> {
+    const out = new Map<string, RecallMeta>();
+    for (const row of this.db.prepare(`SELECT m.id, m.importance, m.created_at, m.subjects, m.conversations_json, coalesce(r.spontaneous,0) AS spontaneous, coalesce(r.deliberate,0) AS deliberate, r.last_at FROM memories m LEFT JOIN memory_recalls r ON r.memory_id=m.id WHERE ${recallableSql}`).all()) {
+      const id = String(row.id);
+      out.set(id, {
+        id,
+        importance: Number(row.importance),
+        createdAt: Number(row.created_at),
+        subjects: parse<string[]>(row.subjects),
+        conversations: parse<string[]>(row.conversations_json),
+        spontaneous: Number(row.spontaneous),
+        deliberate: Number(row.deliberate),
+        ...(row.last_at == null ? {} : { lastRecalledAt: Number(row.last_at) }),
+      });
+    }
+    return out;
+  }
   searchableIds(historical: boolean): Set<string> { return new Set(this.db.prepare(`SELECT id FROM memories${historical ? '' : ' WHERE active=1'}`).all().map(row => String(row.id))); }
   dropOtherVectors(model: string) { this.db.prepare('DELETE FROM memory_vectors WHERE model!=?').run(model); }
   memoryVectors(model: string): { memoryId: string; line: string; vector: Float32Array }[] {
