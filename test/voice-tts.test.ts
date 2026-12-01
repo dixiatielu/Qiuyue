@@ -23,6 +23,7 @@ import {
   detectAudioFormat,
   measureAudioSeconds,
   parseBaseUrl,
+  setup as setupVoiceTts,
 } from '../packages/voice-tts/index.js';
 import { installPackagedPlugin } from './packaged-plugins.js';
 import { config } from './helpers.js';
@@ -159,12 +160,18 @@ test('SSRF validation blocks private/local hosts by default and always blocks me
   const ok = await assertSafeEndpointUrl('https://tts.example/v1', false, undefined, async () => [{ address: '8.8.8.8', family: 4 }]);
   assert.equal(ok.href, 'https://tts.example/v1');
 
-  // allowLocalBaseUrl=true allows loopback/RFC1918 gateways, while still blocking metadata/unspecified/link-local.
+  // allowLocalBaseUrl=true allows loopback/RFC1918 gateways, while still blocking metadata/unspecified/link-local
+  // including IPv4-mapped IPv6 (which Node URL normalizes to hex ::ffff:a9fe:a9fe) and NAT64 forms.
   const localOk = await assertSafeEndpointUrl('http://127.0.0.1:8080/v1', true);
   assert.equal(localOk.href, 'http://127.0.0.1:8080/v1');
   await assert.rejects(assertSafeEndpointUrl('http://169.254.169.254/latest', true), /link-local, metadata/);
   await assert.rejects(assertSafeEndpointUrl('http://0.0.0.0:8080/v1', true), /link-local, metadata/);
   await assert.rejects(assertSafeEndpointUrl('http://[fe80::1]:8080/v1', true), /link-local, metadata/);
+  await assert.rejects(assertSafeEndpointUrl('http://[::ffff:169.254.169.254]/v1', true), /link-local, metadata/);
+  await assert.rejects(assertSafeEndpointUrl('http://[::ffff:a9fe:a9fe]/v1', true), /link-local, metadata/);
+  await assert.rejects(assertSafeEndpointUrl('http://[::ffff:0.0.0.0]/v1', true), /link-local, metadata/);
+  await assert.rejects(assertSafeEndpointUrl('http://[64:ff9b::169.254.169.254]/v1', true), /link-local, metadata/);
+  await assert.rejects(assertSafeEndpointUrl('http://[0:0:0:0:0:0:0:0]:8080/v1', true), /link-local, metadata/);
 });
 
 test('voice_speak synthesizes asynchronously, supports ctx.media playback, enforces daily budget, and never leaks credentials or follows redirects', async t => {
@@ -361,8 +368,8 @@ test('restart recovery reports interrupted jobs and recovers clips whose audio f
   const thought: ThoughtContext = { generation: store.settings().generation, sources: new Set(), triggers: new Set(), lifeOnly: false };
   const tools = createTools(cfg, store, () => thought, undefined, host);
 
-  // Wait briefly for the post-activation recovery timer to reconcile underWay automatically without any tool call.
-  await new Promise(resolve => setTimeout(resolve, 180));
+  // Wait for the post-activation 1000ms recovery timer to reconcile underWay automatically without any tool call.
+  await new Promise(resolve => setTimeout(resolve, 1150));
   await loaded.plugin.idle!();
   assert.deepEqual(store.setting('plugin:voice-tts:underWay'), {});
 
@@ -384,6 +391,32 @@ test('restart recovery reports interrupted jobs and recovers clips whose audio f
   const played = await tools.current().find(tool => tool.name === 'view_event_media')!.execute('play', { id: okEv.id });
   assert.equal(played.content[1]?.type, 'media');
   assert.equal((played.content[1] as any).data, mp3(100).toString('base64'));
+
+  // Clean startup with empty underWay registers zero background polling timers.
+  const intervals: number[] = [];
+  const noopCtx = (underWay: Record<string, unknown>) => ({
+    id: 'voice-tts',
+    settings: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini-tts', voice: 'alloy', format: 'mp3', speed: 1, apiKeyEnv: 'VOICE_TTS_API_KEY', timeoutMs: 60_000, requestsPerDay: 60, allowLocalBaseUrl: false },
+    directory: dir,
+    dataDirectory: dir,
+    signal: new AbortController().signal,
+    credential: () => undefined,
+    tool: () => {},
+    adapter: () => {},
+    observe: () => {},
+    media: () => {},
+    activity: () => {},
+    every: (ms: number) => { intervals.push(ms); },
+    background: () => {},
+    publish: () => {},
+    storage: { get: <T>(key: string, fallback?: T) => (key === 'underWay' ? underWay : fallback) as T, set: () => {} },
+    log: () => {},
+    onDispose: () => {},
+  });
+  setupVoiceTts(noopCtx({}) as never);
+  assert.deepEqual(intervals, [], 'clean startup schedules no polling timer');
+  setupVoiceTts(noopCtx({ [cutShortId]: { id: cutShortId, text: 'x', voice: 'alloy', model: 'm', format: 'mp3', speed: 1, startedAt: 1 } }) as never);
+  assert.deepEqual(intervals, [1000], 'pending recovery schedules one 1000ms recovery timer');
 });
 
 test('voice_send delivers to QQ group/private and Telegram multipart sendVoice, obeys permissions/chatTarget/stale/endsThought, and preserves ADR-0008 unknown outcomes', async t => {

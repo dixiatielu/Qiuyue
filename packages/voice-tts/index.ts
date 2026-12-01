@@ -81,6 +81,61 @@ const AUDIO_EXTS: Record<string, { format: string; mimeType: string }> = {
   flac: { format: 'flac', mimeType: 'audio/flac' },
 };
 
+function parseIpv6Groups(address: string): number[] | undefined {
+  const clean = address.split('%', 1)[0]!.toLowerCase();
+  const doubleColon = clean.indexOf('::');
+  if (doubleColon !== -1 && clean.indexOf('::', doubleColon + 2) !== -1) return;
+
+  const expandHalf = (part: string): number[] | undefined => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]!;
+      if (token.includes('.')) {
+        if (i !== tokens.length - 1 || isIP(token) !== 4) return;
+        const [a = 0, b = 0, c = 0, d = 0] = token.split('.').map(Number);
+        out.push((a << 8) | b, (c << 8) | d);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(token)) return;
+        out.push(Number.parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+
+  if (doubleColon === -1) {
+    const groups = expandHalf(clean);
+    return groups && groups.length === 8 ? groups : undefined;
+  }
+  const left = expandHalf(clean.slice(0, doubleColon));
+  const right = expandHalf(clean.slice(doubleColon + 2));
+  if (!left || !right || left.length + right.length >= 8) return;
+  const fill = 8 - left.length - right.length;
+  return [...left, ...Array<number>(fill).fill(0), ...right];
+}
+
+function embeddedIpv4(groups: readonly number[]): string | undefined {
+  const toV4 = (hi: number, lo: number) => `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+  // ::ffff:0:0/96 (IPv4-mapped, both dotted-quad and Node URL hex normalized forms)
+  if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff) {
+    return toV4(groups[6]!, groups[7]!);
+  }
+  // ::ffff:0:0:0/96 (IPv4-translated)
+  if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0xffff && groups[5] === 0) {
+    return toV4(groups[6]!, groups[7]!);
+  }
+  // 64:ff9b::/96 (NAT64 well-known prefix)
+  if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0) {
+    return toV4(groups[6]!, groups[7]!);
+  }
+  // ::/96 deprecated IPv4-compatible (excluding :: and ::1)
+  if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0 && (groups[6]! !== 0 || groups[7]! > 1)) {
+    return toV4(groups[6]!, groups[7]!);
+  }
+  return undefined;
+}
+
 function isLinkLocalOrBlockedAlways(address: string): boolean {
   if (isIP(address) === 4) {
     const [a = 0, b = 0] = address.split('.').map(Number);
@@ -88,11 +143,13 @@ function isLinkLocalOrBlockedAlways(address: string): boolean {
     return a === 0 || (a === 169 && b === 254) || a >= 224;
   }
   if (isIP(address) === 6) {
-    const lower = address.toLowerCase();
+    const groups = parseIpv6Groups(address);
+    if (!groups) return true;
+    const allZero = groups.every(g => g === 0);
     // Always block unspecified (::), link-local (fe80::/10), and multicast (ff00::/8).
-    if (lower === '::' || /^fe[89ab]/.test(lower) || lower.startsWith('ff')) return true;
-    const v4Mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(lower)?.[1];
-    if (v4Mapped) return isLinkLocalOrBlockedAlways(v4Mapped);
+    if (allZero || (groups[0]! & 0xffc0) === 0xfe80 || (groups[0]! & 0xff00) === 0xff00) return true;
+    const v4 = embeddedIpv4(groups);
+    if (v4) return isLinkLocalOrBlockedAlways(v4);
     return false;
   }
   return true;
@@ -458,6 +515,11 @@ export class VoiceTtsService {
         error,
       },
     });
+  }
+
+  /** Whether any unfinished synthesis jobs are waiting to be reconciled after startup. */
+  hasPendingRecovery(): boolean {
+    return Object.keys(this.getUnderWay()).length > 0;
   }
 
   /** Reconcile any synthesis jobs interrupted by a restart or reload (mirrors ADR-0018). */
@@ -833,10 +895,13 @@ export function setup(ctx: PluginContext) {
   parseBaseUrl(settings.baseUrl);
   const service = new VoiceTtsService(ctx, settings);
 
-  // Run one-time restart recovery shortly after activation without blocking setup.
-  ctx.every(100, () => {
-    service.recoverPending();
-  });
+  // Only register a startup recovery timer when unfinished jobs actually exist in storage;
+  // normal clean startups schedule no background polling timer at all.
+  if (service.hasPendingRecovery()) {
+    ctx.every(1000, () => {
+      service.recoverPending();
+    });
+  }
 
   ctx.media(event => service.eventMedia(event));
 
