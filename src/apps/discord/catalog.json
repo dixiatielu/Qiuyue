@@ -1,0 +1,2252 @@
+{
+  "source": {
+    "name": "Discord REST API",
+    "version": "discord-rest-v10",
+    "license": "MIT"
+  },
+  "frequent": [
+    "createMessage",
+    "getChannelMessages",
+    "getChannelMessage",
+    "editMessage",
+    "deleteMessage",
+    "createReaction",
+    "deleteOwnReaction",
+    "getReactions",
+    "triggerTypingIndicator",
+    "getChannel",
+    "getUser",
+    "getCurrentUser",
+    "getGuild",
+    "getGuildChannels",
+    "createDm",
+    "createThreadFromMessage"
+  ],
+  "actions": [
+    {
+      "name": "createMessage",
+      "category": "messages",
+      "summary": "Post a message to a guild text channel, thread, or DM channel. Supports text content, embeds, replies (message_reference), sticker_ids, and multipart file/drawing uploads (files).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "content": {
+            "type": "string",
+            "maxLength": 2000,
+            "description": "Message contents (up to 2000 characters)"
+          },
+          "nonce": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 25
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "tts": {
+            "type": "boolean"
+          },
+          "embeds": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "description": {
+                  "type": "string",
+                  "maxLength": 4096
+                },
+                "url": {
+                  "type": "string",
+                  "maxLength": 2000
+                },
+                "timestamp": {
+                  "type": "string",
+                  "maxLength": 64
+                },
+                "color": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 16777215
+                },
+                "footer": {
+                  "type": "object",
+                  "properties": {
+                    "text": {
+                      "type": "string",
+                      "maxLength": 2048
+                    },
+                    "icon_url": {
+                      "type": "string",
+                      "maxLength": 2000
+                    }
+                  },
+                  "required": [
+                    "text"
+                  ],
+                  "additionalProperties": true
+                },
+                "image": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string",
+                      "maxLength": 2000
+                    }
+                  },
+                  "required": [
+                    "url"
+                  ],
+                  "additionalProperties": true
+                },
+                "thumbnail": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string",
+                      "maxLength": 2000
+                    }
+                  },
+                  "required": [
+                    "url"
+                  ],
+                  "additionalProperties": true
+                },
+                "author": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "maxLength": 256
+                    },
+                    "url": {
+                      "type": "string",
+                      "maxLength": 2000
+                    },
+                    "icon_url": {
+                      "type": "string",
+                      "maxLength": 2000
+                    }
+                  },
+                  "required": [
+                    "name"
+                  ],
+                  "additionalProperties": true
+                },
+                "fields": {
+                  "type": "array",
+                  "maxItems": 25,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "maxLength": 256
+                      },
+                      "value": {
+                        "type": "string",
+                        "maxLength": 1024
+                      },
+                      "inline": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "value"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "additionalProperties": true
+            },
+            "maxItems": 10
+          },
+          "allowed_mentions": {
+            "type": "object",
+            "properties": {
+              "parse": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "roles",
+                    "users",
+                    "everyone"
+                  ]
+                }
+              },
+              "roles": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^\\d{1,20}$",
+                  "description": "Discord Snowflake ID"
+                },
+                "maxItems": 100
+              },
+              "users": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^\\d{1,20}$",
+                  "description": "Discord Snowflake ID"
+                },
+                "maxItems": 100
+              },
+              "replied_user": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
+          "message_reference": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "integer",
+                "enum": [
+                  0,
+                  1
+                ]
+              },
+              "message_id": {
+                "type": "string",
+                "pattern": "^\\d{1,20}$",
+                "description": "Discord Snowflake ID"
+              },
+              "channel_id": {
+                "type": "string",
+                "pattern": "^\\d{1,20}$",
+                "description": "Discord Snowflake ID"
+              },
+              "guild_id": {
+                "type": "string",
+                "pattern": "^\\d{1,20}$",
+                "description": "Discord Snowflake ID"
+              },
+              "fail_if_not_exists": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "message_id"
+            ],
+            "additionalProperties": false
+          },
+          "components": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "sticker_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^\\d{1,20}$",
+              "description": "Discord Snowflake ID"
+            },
+            "maxItems": 3
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 32
+                    }
+                  ]
+                },
+                "filename": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 255
+                },
+                "description": {
+                  "type": "string",
+                  "maxLength": 1024
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "additionalProperties": true
+            },
+            "maxItems": 10
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200,
+                  "description": "Gallery drawing reference (drawing:<uuid>) resolved automatically to a multipart upload"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "file": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 1000,
+                      "description": "Absolute local file path on this host"
+                    },
+                    "filename": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255,
+                      "description": "Filename reported to Discord"
+                    },
+                    "contentType": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128,
+                      "description": "MIME content type"
+                    },
+                    "description": {
+                      "type": "string",
+                      "maxLength": 1024,
+                      "description": "Alt text description for this attachment"
+                    }
+                  },
+                  "required": [
+                    "file"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "dataBase64": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Base64-encoded file bytes (used for in-memory media assets)"
+                    },
+                    "filename": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255
+                    },
+                    "contentType": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "description": {
+                      "type": "string",
+                      "maxLength": 1024
+                    }
+                  },
+                  "required": [
+                    "dataBase64"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "maxItems": 10,
+            "description": "Files or drawing:<uuid> references to upload as multipart attachments"
+          },
+          "flags": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "enforce_nonce": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "channel_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false,
+      "invariants": [
+        "Provide at least one of content, embeds, sticker_ids, components, or files.",
+        "Pass a drawing:<uuid> ID inside files to upload a generated image."
+      ]
+    },
+    {
+      "name": "getChannelMessages",
+      "category": "messages",
+      "summary": "Retrieve messages in a Discord channel or thread (newest first, up to 100).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "around": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "before": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "after": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "channel_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "getChannelMessage",
+      "category": "messages",
+      "summary": "Retrieve a specific message in a channel by ID.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "message_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "channel_id",
+          "message_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "editMessage",
+      "category": "messages",
+      "summary": "Edit a previously sent message authored by this bot.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "message_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "embeds": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "title": {
+                      "type": "string",
+                      "maxLength": 256
+                    },
+                    "description": {
+                      "type": "string",
+                      "maxLength": 4096
+                    },
+                    "url": {
+                      "type": "string",
+                      "maxLength": 2000
+                    },
+                    "timestamp": {
+                      "type": "string",
+                      "maxLength": 64
+                    },
+                    "color": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 16777215
+                    },
+                    "footer": {
+                      "type": "object",
+                      "properties": {
+                        "text": {
+                          "type": "string",
+                          "maxLength": 2048
+                        },
+                        "icon_url": {
+                          "type": "string",
+                          "maxLength": 2000
+                        }
+                      },
+                      "required": [
+                        "text"
+                      ],
+                      "additionalProperties": true
+                    },
+                    "image": {
+                      "type": "object",
+                      "properties": {
+                        "url": {
+                          "type": "string",
+                          "maxLength": 2000
+                        }
+                      },
+                      "required": [
+                        "url"
+                      ],
+                      "additionalProperties": true
+                    },
+                    "thumbnail": {
+                      "type": "object",
+                      "properties": {
+                        "url": {
+                          "type": "string",
+                          "maxLength": 2000
+                        }
+                      },
+                      "required": [
+                        "url"
+                      ],
+                      "additionalProperties": true
+                    },
+                    "author": {
+                      "type": "object",
+                      "properties": {
+                        "name": {
+                          "type": "string",
+                          "maxLength": 256
+                        },
+                        "url": {
+                          "type": "string",
+                          "maxLength": 2000
+                        },
+                        "icon_url": {
+                          "type": "string",
+                          "maxLength": 2000
+                        }
+                      },
+                      "required": [
+                        "name"
+                      ],
+                      "additionalProperties": true
+                    },
+                    "fields": {
+                      "type": "array",
+                      "maxItems": 25,
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string",
+                            "maxLength": 256
+                          },
+                          "value": {
+                            "type": "string",
+                            "maxLength": 1024
+                          },
+                          "inline": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "value"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "additionalProperties": true
+                },
+                "maxItems": 10
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "flags": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "allowed_mentions": {
+            "type": "object",
+            "properties": {
+              "parse": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "roles",
+                    "users",
+                    "everyone"
+                  ]
+                }
+              },
+              "roles": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^\\d{1,20}$",
+                  "description": "Discord Snowflake ID"
+                },
+                "maxItems": 100
+              },
+              "users": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^\\d{1,20}$",
+                  "description": "Discord Snowflake ID"
+                },
+                "maxItems": 100
+              },
+              "replied_user": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
+          "components": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "attachments": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 32
+                        }
+                      ]
+                    },
+                    "filename": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255
+                    },
+                    "description": {
+                      "type": "string",
+                      "maxLength": 1024
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ],
+                  "additionalProperties": true
+                },
+                "maxItems": 10
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200,
+                  "description": "Gallery drawing reference (drawing:<uuid>) resolved automatically to a multipart upload"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "file": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 1000,
+                      "description": "Absolute local file path on this host"
+                    },
+                    "filename": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255,
+                      "description": "Filename reported to Discord"
+                    },
+                    "contentType": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128,
+                      "description": "MIME content type"
+                    },
+                    "description": {
+                      "type": "string",
+                      "maxLength": 1024,
+                      "description": "Alt text description for this attachment"
+                    }
+                  },
+                  "required": [
+                    "file"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "dataBase64": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Base64-encoded file bytes (used for in-memory media assets)"
+                    },
+                    "filename": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255
+                    },
+                    "contentType": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "description": {
+                      "type": "string",
+                      "maxLength": 1024
+                    }
+                  },
+                  "required": [
+                    "dataBase64"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "maxItems": 10
+          }
+        },
+        "required": [
+          "channel_id",
+          "message_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "deleteMessage",
+      "category": "messages",
+      "summary": "Delete a message in a channel.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "message_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "audit_log_reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Optional X-Audit-Log-Reason header"
+          }
+        },
+        "required": [
+          "channel_id",
+          "message_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "createReaction",
+      "category": "reactions",
+      "summary": "Add a reaction from this bot to a message. Pass a Unicode emoji (e.g. \"🔥\") or custom emoji \"name:id\".",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "message_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "emoji": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Unicode emoji or custom emoji formatted as name:id"
+          }
+        },
+        "required": [
+          "channel_id",
+          "message_id",
+          "emoji"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "deleteOwnReaction",
+      "category": "reactions",
+      "summary": "Remove this bot’s own reaction from a message.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "message_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "emoji": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "channel_id",
+          "message_id",
+          "emoji"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "getReactions",
+      "category": "reactions",
+      "summary": "List users who reacted to a message with a given emoji.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "message_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "emoji": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "type": {
+            "type": "integer",
+            "enum": [
+              0,
+              1
+            ]
+          },
+          "after": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "channel_id",
+          "message_id",
+          "emoji"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "triggerTypingIndicator",
+      "category": "channels",
+      "summary": "Post a typing indicator to a channel (lasts ~10 seconds or until a message is sent).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "channel_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "getChannel",
+      "category": "channels",
+      "summary": "Get a Discord channel or thread object by ID.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "channel_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "getUser",
+      "category": "users",
+      "summary": "Get a Discord user object by Snowflake ID.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "user_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "getCurrentUser",
+      "category": "users",
+      "summary": "Get the authenticated bot user object (@me).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "getGuild",
+      "category": "guilds",
+      "summary": "Get a Discord guild (server) object by ID.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "guild_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "with_counts": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "guild_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "getGuildChannels",
+      "category": "guilds",
+      "summary": "List all non-thread channels in a guild.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "guild_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "guild_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "createDm",
+      "category": "channels",
+      "summary": "Open or retrieve a direct message (DM) channel with a user.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "recipient_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "recipient_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "createThreadFromMessage",
+      "category": "threads",
+      "summary": "Start a public thread attached to an existing message in a guild channel.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "message_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "auto_archive_duration": {
+            "type": "integer",
+            "enum": [
+              60,
+              1440,
+              4320,
+              10080
+            ]
+          },
+          "rate_limit_per_user": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 21600
+          },
+          "audit_log_reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Optional X-Audit-Log-Reason header"
+          }
+        },
+        "required": [
+          "channel_id",
+          "message_id",
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "crosspostMessage",
+      "category": "messages",
+      "summary": "Crosspost a message in an announcement channel to following channels.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "message_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "channel_id",
+          "message_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "deleteUserReaction",
+      "category": "reactions",
+      "summary": "Remove another user’s reaction from a message (requires Manage Messages).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "message_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "emoji": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "user_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "channel_id",
+          "message_id",
+          "emoji",
+          "user_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "deleteAllReactions",
+      "category": "reactions",
+      "summary": "Remove all reactions on a message (requires Manage Messages).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "message_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "channel_id",
+          "message_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "deleteAllReactionsForEmoji",
+      "category": "reactions",
+      "summary": "Remove all reactions for a single emoji on a message (requires Manage Messages).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "message_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "emoji": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "channel_id",
+          "message_id",
+          "emoji"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "bulkDeleteMessages",
+      "category": "messages",
+      "summary": "Delete 2–100 recent messages (under 2 weeks old) in a single request.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^\\d{1,20}$",
+              "description": "Discord Snowflake ID"
+            },
+            "minItems": 2,
+            "maxItems": 100
+          },
+          "audit_log_reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Optional X-Audit-Log-Reason header"
+          }
+        },
+        "required": [
+          "channel_id",
+          "messages"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "getPinnedMessages",
+      "category": "messages",
+      "summary": "List all pinned messages in a channel.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "channel_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "pinMessage",
+      "category": "messages",
+      "summary": "Pin a message in a channel.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "message_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "audit_log_reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Optional X-Audit-Log-Reason header"
+          }
+        },
+        "required": [
+          "channel_id",
+          "message_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "unpinMessage",
+      "category": "messages",
+      "summary": "Unpin a message in a channel.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "message_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "audit_log_reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Optional X-Audit-Log-Reason header"
+          }
+        },
+        "required": [
+          "channel_id",
+          "message_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "startThreadWithoutMessage",
+      "category": "threads",
+      "summary": "Start a new thread in a channel without attaching it to an existing message.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "auto_archive_duration": {
+            "type": "integer",
+            "enum": [
+              60,
+              1440,
+              4320,
+              10080
+            ]
+          },
+          "type": {
+            "type": "integer",
+            "enum": [
+              10,
+              11,
+              12
+            ]
+          },
+          "invitable": {
+            "type": "boolean"
+          },
+          "rate_limit_per_user": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 21600
+          },
+          "audit_log_reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Optional X-Audit-Log-Reason header"
+          }
+        },
+        "required": [
+          "channel_id",
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "joinThread",
+      "category": "threads",
+      "summary": "Add the current bot user to a thread.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "channel_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "leaveThread",
+      "category": "threads",
+      "summary": "Remove the current bot user from a thread.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "channel_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "addThreadMember",
+      "category": "threads",
+      "summary": "Add a user to a thread.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "user_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "channel_id",
+          "user_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "removeThreadMember",
+      "category": "threads",
+      "summary": "Remove a user from a thread.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "user_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "channel_id",
+          "user_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "listThreadMembers",
+      "category": "threads",
+      "summary": "List members in a thread.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "with_member": {
+            "type": "boolean"
+          },
+          "after": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "channel_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "listPublicArchivedThreads",
+      "category": "threads",
+      "summary": "List public archived threads in a channel.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "before": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "channel_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "listActiveGuildThreads",
+      "category": "threads",
+      "summary": "List all active threads in a guild.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "guild_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "guild_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "modifyChannel",
+      "category": "channels",
+      "summary": "Update a channel or thread’s settings (name, topic, archived, locked, etc.).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "topic": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1024
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "archived": {
+            "type": "boolean"
+          },
+          "locked": {
+            "type": "boolean"
+          },
+          "auto_archive_duration": {
+            "type": "integer",
+            "enum": [
+              60,
+              1440,
+              4320,
+              10080
+            ]
+          },
+          "rate_limit_per_user": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 21600
+          },
+          "audit_log_reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Optional X-Audit-Log-Reason header"
+          }
+        },
+        "required": [
+          "channel_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "getCurrentUserGuilds",
+      "category": "users",
+      "summary": "List guilds the bot user is a member of.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "before": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "after": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          },
+          "with_counts": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "getGuildMember",
+      "category": "guilds",
+      "summary": "Get a guild member object by guild ID and user ID.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "guild_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "user_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "guild_id",
+          "user_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "listGuildMembers",
+      "category": "guilds",
+      "summary": "List members in a guild (requires Server Members intent for full lists).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "guild_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          },
+          "after": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "guild_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "searchGuildMembers",
+      "category": "guilds",
+      "summary": "Search guild members whose username or nickname starts with a query string.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "guild_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          }
+        },
+        "required": [
+          "guild_id",
+          "query"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "listGuildEmojis",
+      "category": "guilds",
+      "summary": "List custom emojis available in a guild.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "guild_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "guild_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "listGuildStickers",
+      "category": "guilds",
+      "summary": "List custom stickers available in a guild.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "guild_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "guild_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "getGuildRoles",
+      "category": "guilds",
+      "summary": "List roles in a guild.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "guild_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "guild_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "getChannelWebhooks",
+      "category": "webhooks",
+      "summary": "List webhooks configured on a channel.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "channel_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "getGuildWebhooks",
+      "category": "webhooks",
+      "summary": "List all webhooks in a guild.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "guild_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          }
+        },
+        "required": [
+          "guild_id"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": true
+    },
+    {
+      "name": "createWebhook",
+      "category": "webhooks",
+      "summary": "Create a webhook in a channel.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "channel_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "avatar": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "audit_log_reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Optional X-Audit-Log-Reason header"
+          }
+        },
+        "required": [
+          "channel_id",
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    },
+    {
+      "name": "executeWebhook",
+      "category": "webhooks",
+      "summary": "Post a message through an existing webhook.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "webhook_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "webhook_token": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "wait": {
+            "type": "boolean"
+          },
+          "thread_id": {
+            "type": "string",
+            "pattern": "^\\d{1,20}$",
+            "description": "Discord Snowflake ID"
+          },
+          "content": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "username": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "avatar_url": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "tts": {
+            "type": "boolean"
+          },
+          "embeds": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "description": {
+                  "type": "string",
+                  "maxLength": 4096
+                },
+                "url": {
+                  "type": "string",
+                  "maxLength": 2000
+                },
+                "timestamp": {
+                  "type": "string",
+                  "maxLength": 64
+                },
+                "color": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 16777215
+                },
+                "footer": {
+                  "type": "object",
+                  "properties": {
+                    "text": {
+                      "type": "string",
+                      "maxLength": 2048
+                    },
+                    "icon_url": {
+                      "type": "string",
+                      "maxLength": 2000
+                    }
+                  },
+                  "required": [
+                    "text"
+                  ],
+                  "additionalProperties": true
+                },
+                "image": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string",
+                      "maxLength": 2000
+                    }
+                  },
+                  "required": [
+                    "url"
+                  ],
+                  "additionalProperties": true
+                },
+                "thumbnail": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string",
+                      "maxLength": 2000
+                    }
+                  },
+                  "required": [
+                    "url"
+                  ],
+                  "additionalProperties": true
+                },
+                "author": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "maxLength": 256
+                    },
+                    "url": {
+                      "type": "string",
+                      "maxLength": 2000
+                    },
+                    "icon_url": {
+                      "type": "string",
+                      "maxLength": 2000
+                    }
+                  },
+                  "required": [
+                    "name"
+                  ],
+                  "additionalProperties": true
+                },
+                "fields": {
+                  "type": "array",
+                  "maxItems": 25,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "maxLength": 256
+                      },
+                      "value": {
+                        "type": "string",
+                        "maxLength": 1024
+                      },
+                      "inline": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "value"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "additionalProperties": true
+            },
+            "maxItems": 10
+          },
+          "allowed_mentions": {
+            "type": "object",
+            "properties": {
+              "parse": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "roles",
+                    "users",
+                    "everyone"
+                  ]
+                }
+              },
+              "roles": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^\\d{1,20}$",
+                  "description": "Discord Snowflake ID"
+                },
+                "maxItems": 100
+              },
+              "users": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^\\d{1,20}$",
+                  "description": "Discord Snowflake ID"
+                },
+                "maxItems": 100
+              },
+              "replied_user": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 32
+                    }
+                  ]
+                },
+                "filename": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 255
+                },
+                "description": {
+                  "type": "string",
+                  "maxLength": 1024
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "additionalProperties": true
+            },
+            "maxItems": 10
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200,
+                  "description": "Gallery drawing reference (drawing:<uuid>) resolved automatically to a multipart upload"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "file": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 1000,
+                      "description": "Absolute local file path on this host"
+                    },
+                    "filename": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255,
+                      "description": "Filename reported to Discord"
+                    },
+                    "contentType": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128,
+                      "description": "MIME content type"
+                    },
+                    "description": {
+                      "type": "string",
+                      "maxLength": 1024,
+                      "description": "Alt text description for this attachment"
+                    }
+                  },
+                  "required": [
+                    "file"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "dataBase64": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Base64-encoded file bytes (used for in-memory media assets)"
+                    },
+                    "filename": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255
+                    },
+                    "contentType": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "description": {
+                      "type": "string",
+                      "maxLength": 1024
+                    }
+                  },
+                  "required": [
+                    "dataBase64"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            "maxItems": 10
+          },
+          "flags": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "webhook_id",
+          "webhook_token"
+        ],
+        "additionalProperties": false
+      },
+      "readOnly": false
+    }
+  ]
+}
