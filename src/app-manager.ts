@@ -201,7 +201,7 @@ export class AppManager {
     }
 
     const traits = entry.traits;
-    const enabled = isBool ? raw : (obj.enabled ?? entry.manifest.defaultEnabled ?? true);
+    const enabled = isBool ? raw : (obj.enabled ?? true);
     const essential = obj.essential ?? traits.essential;
 
     try {

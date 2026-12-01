@@ -2054,3 +2054,109 @@ test('call.attachImageData appends image blocks cleanly without leaking base64 i
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('explicitly configured instances default to enabled while defaultEnabled governs unconfigured singletons', async () => {
+  const dir = makeTempDir();
+  const store = new Store(':memory:');
+  try {
+    const started: string[] = [];
+
+    const chatApp: BuiltinAppRegistration = {
+      manifest: {
+        id: 'discord',
+        apiVersion: 3,
+        defaultEnabled: false,
+        traits: {
+          multiInstance: true,
+          reload: 'restart',
+          account: { platform: 'discord', required: true },
+        },
+      },
+      definition: defineApp({
+        id: 'discord',
+        apiVersion: 3,
+        defaultEnabled: false,
+        traits: {
+          multiInstance: true,
+          reload: 'restart',
+          account: { platform: 'discord', required: true },
+        },
+        setup(ctx) {
+          ctx.onStart(() => { started.push(ctx.instanceId); });
+        },
+      }),
+    };
+
+    const optOutSingleton: BuiltinAppRegistration = {
+      manifest: {
+        id: 'drawing',
+        apiVersion: 3,
+        defaultEnabled: false,
+        traits: { multiInstance: false, reload: 'hot' },
+      },
+      definition: defineApp({
+        id: 'drawing',
+        apiVersion: 3,
+        defaultEnabled: false,
+        traits: { multiInstance: false, reload: 'hot' },
+        setup(ctx) {
+          ctx.onStart(() => { started.push(ctx.instanceId); });
+        },
+      }),
+    };
+
+    const optInSingleton: BuiltinAppRegistration = {
+      manifest: {
+        id: 'gallery',
+        apiVersion: 3,
+        defaultEnabled: true,
+        traits: { multiInstance: false, reload: 'hot' },
+      },
+      definition: defineApp({
+        id: 'gallery',
+        apiVersion: 3,
+        defaultEnabled: true,
+        traits: { multiInstance: false, reload: 'hot' },
+        setup(ctx) {
+          ctx.onStart(() => { started.push(ctx.instanceId); });
+        },
+      }),
+    };
+
+    const registry = new AppRegistry({ builtins: [chatApp, optOutSingleton, optInSingleton] });
+    const host = new AppHost();
+    const manager = new AppManager({
+      config: {
+        appsDirectory: join(dir, 'apps'),
+        appsDataDirectory: join(dir, 'data'),
+        appReloadTimeoutMs: 5000,
+        apps: {
+          // Explicitly configured defaultEnabled:false multi-instance omitting enabled -> enabled: true
+          discord_main: { app: 'discord', accountId: '111' },
+          // Explicitly configured with enabled: false -> disabled
+          discord_off: { app: 'discord', accountId: '222', enabled: false },
+          // drawing (defaultEnabled: false) omitted -> must NOT auto-enable
+          // gallery (defaultEnabled: true) omitted -> MUST auto-enable
+        },
+      },
+      registry,
+      host,
+      store,
+    });
+
+    try {
+      await manager.start();
+      const byId = new Map(manager.list().map(item => [item.instanceId, item]));
+      assert.equal(byId.get('discord_main')?.state, 'running');
+      assert.equal(byId.get('discord_off')?.state, 'disabled');
+      assert.equal(byId.get('drawing'), undefined);
+      assert.equal(byId.get('gallery')?.state, 'running');
+      assert.deepEqual(started.sort(), ['discord_main', 'gallery']);
+    } finally {
+      await manager.stop();
+    }
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
