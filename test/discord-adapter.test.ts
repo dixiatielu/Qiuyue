@@ -593,6 +593,31 @@ test('packaged Discord plugin builds cleanly with packages/build.mjs, exposes ma
     assert.equal(reply.outcome.status, 'success');
     assert.equal(loaded.plugin.nativeActions?.accounts?.[0]?.platform, 'discord');
     assert.equal(DISCORD_API_VERSION, 'discord-rest-v10');
+
+    // Bundled plugin ADR-0008 classification across esbuild realm boundary:
+    // pre-dispatch failure and 4xx rejection map to 'failed', while 5xx and dropped connections remain 'unknown'.
+    const countBeforeMissing = mock.restRequests.length;
+    const pkgMissing = await h.run('discord_main__createMessage', { channel_id: '6001', files: [{ file: join(dir, 'missing.png') }] });
+    assert.equal(pkgMissing.outcome.status, 'failed');
+    assert.equal(mock.restRequests.length, countBeforeMissing);
+
+    mock.state.restOverride = () => ({ status: 403, body: { code: 50013, message: `Missing Permissions (${BOT_TOKEN})` } });
+    const pkg403 = await h.run('discord_main__createMessage', { channel_id: '6001', content: 'bundled-403' });
+    assert.equal(pkg403.outcome.status, 'failed');
+    assert.equal((pkg403.outcome.result as { status?: number })?.status, 403);
+    assert.ok(!JSON.stringify(pkg403).includes(BOT_TOKEN));
+
+    mock.state.restOverride = () => ({ status: 503, body: { message: 'Upstream Down' } });
+    const countBefore503 = mock.restRequests.length;
+    const pkg503 = await h.run('discord_main__createMessage', { channel_id: '6001', content: 'bundled-503' });
+    assert.equal(pkg503.outcome.status, 'unknown');
+    const pkg503Retry = await h.run('discord_main__createMessage', { channel_id: '6001', content: 'bundled-503' });
+    assert.equal(pkg503Retry.reused, true);
+    assert.equal(mock.restRequests.length, countBefore503 + 1);
+
+    mock.state.restOverride = () => ({ status: 0, drop: true });
+    const pkgDropped = await h.run('discord_main__createMessage', { channel_id: '6001', content: 'bundled-drop' });
+    assert.equal(pkgDropped.outcome.status, 'unknown');
   } finally {
     await host.stop();
     store.close();

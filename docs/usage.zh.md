@@ -20,7 +20,7 @@
 
 ## 凭据与界面语言
 
-在 `credentials.json` 的 `credentials` 对象中填写 `MODEL_API_KEY`、SnowLuma 所需的 `SNOWLUMA_TOKEN`，以及联网搜索用的 `DEEPSEEK_API_KEY`、管理网页用的 `WEBUI_TOKEN`；保留示例中的 `version` 和 `changes`。`credentialsFile` 默认指向配置旁的 `credentials.json`，可设为绝对路径放在仓库外。文件仍是明文，以 `0600` 权限保护。读取顺序为：外部环境变量 → 凭据文件；空的外部变量或文件中的 `null` 会停用该凭据。`apiKeyEnv`、`tokenEnv`、`searchKeyEnv` 字段是凭据名称。程序不再读取 `.env`。中文界面请在 `config.json` 设置 `uiLanguage: "zh"`，修改后重启常驻进程和查看界面。
+在 `credentials.json` 的 `credentials` 对象中填写 `MODEL_API_KEY`、SnowLuma 所需的 `SNOWLUMA_TOKEN`，以及联网搜索用的 `DEEPSEEK_API_KEY`、管理网页用的 `WEBUI_TOKEN`；保留示例中的 `version` 和 `changes`。`credentialsFile` 默认指向配置旁的 `credentials.json`，可设为绝对路径放在仓库外。文件仍是明文，以 `0600` 权限保护。读取顺序为：外部环境变量 → 凭据文件；空的外部变量或文件中的 `null` 会停用该凭据。`apiKeyEnv`、`tokenEnv`、`searchKeyEnv` 字段是凭据名称。程序不再读取 `.env`。中文界面请在 `config.json` 设置 `uiLanguage: "zh"`，`timeZone` 可设为任意 IANA 时区（默认 `"Asia/Shanghai"`），用于观察时间戳、每日调用预算与生活日历提示；修改后重启常驻进程和查看界面。
 
 ## 模型
 
@@ -34,7 +34,7 @@
 
 管理页支持模型列表、连接测试与自动能力探测。可以运行 `npm run dev -- models probe [main|review|compaction] --config config.json` 或在管理页「模型」点击 **探测能力**，一次性检测基础连通、关闭思考压缩、连续用户消息、图像理解、多轮工具调用回放、严格 Schema 及对话中增量工具声明，并可一键应用建议的 `compat` 与参数。
 
-切换模型前后，还可以运行 `npm run dev -- models eval [main|review] --config config.json`（支持 `--case <id1,id2>` 筛选或 `--cases <cases.json>` 自定义用例集），在完全隔离的内存数据库与模拟适配器下离线评测行为回归（不产生真实外发消息或数据库写入），覆盖群聊沉默克制、直呼回应与单条消息风格、记忆来源卫生、ADR-0008 未知结果查证、ADR-0023 按需加载工具以及 ADR-0003 运行控制边界。
+切换模型前后，还可以运行 `npm run dev -- models eval [main|review] --config config.json`（支持 `--case <id1,id2>` 筛选或 `--cases <cases.json>` 自定义用例集），在完全隔离的内存数据库与模拟适配器下离线评测行为回归（不产生真实外发消息或数据库写入）：`main` 套件覆盖群聊沉默克制、直呼回应、接梗玩闹而不泄露看图解说腔、单条消息风格、记忆来源卫生、ADR-0008 未知结果查证、ADR-0023 按需加载工具以及 ADR-0003 运行控制边界；`review` 套件覆盖外部证据约束、不因单次调侃臆造个人习惯、来源卫生与停用被证伪条目。
 
 使用 Pi 内置的 Gemini 模型时，供应商填 `google`，从 `npm run dev -- models google` 选择模型 ID，无需填写 `api`。Gemini 原生自定义端点的完整模型配置示例如下，请将 ID 和 token 上限替换为实际模型的值：
 
@@ -59,7 +59,7 @@
 
 模型能直接听音频、看视频或读 PDF 时，在 `input` 中声明：在 `"text"`、`"image"` 之外加上 `"audio"`、`"video"` 或 `"pdf"`（[ADR-0029](adr/0029-let-a-model-hear-and-watch-what-it-can-and-fold-it-like-an-image.md)）。这些媒体只通过 `google-generative-ai`、`google-vertex` 和 `google-interactions` 发送，其他 API 上这样配置会被拒绝。Pi 的内置目录给所有模型都只标了 text 和 image，因此内置 Gemini 模型也可以填写 `input`，它会替换目录中的列表。只声明在自己的线路上验证过的能力，因为网关可能丢掉模型本身支持的内容。不具备该能力的模型（包括独立的复盘或压缩模型）会在媒体的位置读到一行文字，例如 `(12s audio omitted: model does not support audio)`。
 
-QQ 和 Telegram 的语音消息会随观察一起送给支持音频的模型直接听。视频、音频文件和 PDF 在消息行里带编号（如 `[video 0]`、`[file paper.pdf, document 0]`），由数字生命通过 `view_event_media` 按需观看、收听或阅读；PDF 需要 `input` 里有 `"pdf"`。以文件形式发送的图片会像普通图片一样被看到，超过 5 MB 的改为通过 `view_event_image` 按需查看。QQ 文件按文件名判断类型，下载地址通过 `get_group_file_url` 或 `get_private_file_url` 获取；压缩包、Office 和文本文档等其他文件仍只显示文件名。会占用超过 `limits.contextTokens` 四分之一的文档会被拒绝。QQ 图片和视频消息自带的地址一天内就会失效，回看较早的图片或视频时会通过 `get_msg` 重新读取该消息以取得新地址，因此该操作需要保持启用。QQ 语音由 SnowLuma 服务端通过 `get_record` 转成 MP3，因此该操作需要保持启用，且服务端要装有音频转换工具；转换失败时，该行会注明语音无法读取。Telegram 需要启用 `getFile`。`limits.maxMedia`（默认 4）是一次观察自动附带的语音条数，设为 0 则全部改为按需播放；超过 `limits.maxMediaBytes`（默认 12000000）或长于 `limits.maxMediaSeconds`（默认 300）的媒体不会取给模型；例外是插件能给出地址的视频（如 B 站、小红书视频），会在这两个上限内分段观看：每段注明在哪里结束，`view_event_media` 带上 `from` 即可接着看。分段由 `ffmpeg` 剪出，常驻进程的 `PATH` 里需要有它；没有时，这类视频只有能整段放下才能看。如果当前思考用的模型不收视频（例如用 Claude 模型的复盘），改为看这一段的静帧：最多 `limits.maxImages` 张（不超过 10 张），没有动态和声音。模型不收的音频和文档不会去取。媒体字节不会写入数据库。
+QQ 和 Telegram 的语音消息会随观察一起送给支持音频的模型直接听（在 QQ 上，不收音频的模型在启用 `fetch_ptt_text` 时仍可查看语音转写）。视频、音频文件和 PDF 在消息行里带编号（如 `[video 0]`、`[file paper.pdf, document 0]`），由数字生命通过 `view_event_media` 按需观看、收听或阅读；PDF 需要 `input` 里有 `"pdf"`。以文件形式发送的图片会像普通图片一样被看到，超过 5 MB 的改为通过 `view_event_image` 按需查看；动图 GIF 与动态 WebP 会自动采样为多帧拼图，让视觉模型看到动态过程。QQ Ark/JSON 卡片会在聊天记录中展开标题、摘要与链接，封面可通过 `view_event_image` 按需查看；QQ 合并转发（`get_forward_msg`）会按 `timeZone` 展开为可读记录。纯 UTF-8 文本与代码文件（`[file notes.txt, text]`）可通过只读、复盘可用的 `read_chat_file` 工具按需阅读（上限 256 KB）；QQ 文件下载地址通过 `get_group_file_url` 或 `get_private_file_url` 获取，而压缩包、Office 文档等其他二进制文件仍只显示文件名。会占用超过 `limits.contextTokens` 四分之一的文档会被拒绝。QQ 图片和视频消息自带的地址一天内就会失效，回看较早的图片或视频时会通过 `get_msg` 重新读取该消息以取得新地址，因此该操作需要保持启用。QQ 语音由 SnowLuma 服务端通过 `get_record` 转成 MP3，因此该操作需要保持启用，且服务端要装有音频转换工具；转换失败时，该行会注明语音无法读取。Telegram 需要启用 `getFile`。`limits.maxMedia`（默认 4）是一次观察自动附带的语音条数，设为 0 则全部改为按需播放；超过 `limits.maxMediaBytes`（默认 12000000）或长于 `limits.maxMediaSeconds`（默认 300）的媒体不会取给模型；例外是插件能给出地址的视频（如 B 站、小红书视频），会在这两个上限内分段观看：每段注明在哪里结束，`view_event_media` 带上 `from` 即可接着看。分段由 `ffmpeg` 剪出，常驻进程的 `PATH` 里需要有它；没有时，这类视频只有能整段放下才能看。如果当前思考用的模型不收视频（例如用 Claude 模型的复盘），改为看这一段的静帧：最多 `limits.maxImages` 张（不超过 10 张），没有动态和声音。模型不收的音频和文档不会去取。媒体字节不会写入数据库。
 
 ### 按需加载工具
 
@@ -81,15 +81,17 @@ QQ 和 Telegram 的语音消息会随观察一起送给支持音频的模型直�
 
 ### 语义记忆 (`embedding`)
 
-如需让数字生命按大家正在聊的内容想起记忆，将 `enabled` 设为 `true`，并把 `baseUrl` 和 `model` 指向兼容 OpenAI 的 embeddings 接口。各个阈值都取决于模型：`threshold`（消息让它想起什么）、`searchThreshold`（主动 `recall` 时的几个关键词，得分通常更低）和 `stickerThreshold`（描述与大家所说相符的已存表情，最多 `stickerLimit` 个）分别按 `qwen3-vl-embedding` 校准为 `0.65`、`0.55` 和 `0.65`，其他模型需要自行校准。在 `selfNames` 中列出别人对数字生命的称呼，避免一条消息因为提到它就匹配上所有提到它的记忆。不启用时，思考不会自动想起记忆，主动调用 `recall` 只按原词检索。
+如需让数字生命按大家正在聊的内容想起记忆，将 `enabled` 设为 `true`，并把 `baseUrl` 和 `model` 指向兼容 OpenAI 的 embeddings 接口。自动回忆结合了语义相似度、淡忘加权、当前会话/参与者上下文增强与 45 秒短连发聚合。各个阈值都取决于模型：`threshold`（消息让它想起什么）、`searchThreshold`（主动 `recall` 时的几个关键词，得分通常更低）和 `stickerThreshold`（描述与大家所说相符的已存表情，最多 `stickerLimit` 个，配合自适应阈值、防复读冷却以及主动检索工具 `search_stickers`）分别按 `qwen3-vl-embedding` 校准为 `0.65`、`0.55` 和 `0.65`，其他模型需要自行校准。在 `selfNames` 中列出别人对数字生命的称呼，避免一条消息因为提到它就匹配上所有提到它的记忆。不启用时，思考不会自动想起记忆，而主动调用 `recall` 仍支持基于 `Intl.Segmenter` 的中文与分词检索。
+
+记忆复盘在累计达到 `memory.reflectionEveryEvents` 条实质性已处理事件（排除环境/连接类事件），或距上次复盘超过 `memory.reflectionMaxHours`（默认 `24` 小时）且存在未读实质聊天记录时触发，并对每个会话采用有界的 7 天回看窗口，避免暂停期间静默漏掉复盘范围。
 
 ### 图像生成 (`drawing`)
 
-如需让数字生命通过 `imagen` 生成或基于参考图修改、再创作图片（包括写实照片、插画、表情包和示意图，支持最多 5 张作品库或聊天/动态事件里的参考图，以及可选透明背景），将 `enabled` 设为 `true`，并把 `baseUrl` 和 `model` 指向兼容 OpenAI 的 `/images/generations` 与 `/images/edits` 接口，凭据名称由 `apiKeyEnv` 指定。生成一张图要半分钟以上，完成后会作为一条观察回到数字生命那里；请求超过 `timeoutMs` 即放弃。生成的图片保存在 `dir`（默认是配置文件旁的 `data/drawings`），由作品库长期保存，不随聊天记忆过期清理。生成次数不设上限，请自行留意接口额度。
+如需让数字生命通过 `imagen` 生成或基于参考图修改、再创作图片（包括写实照片、插画、表情包和示意图，支持可选 `aspect_ratio` / `size`、最多 5 张作品库或聊天/动态事件里的参考图，以及可选透明背景），将 `enabled` 设为 `true`，并把 `baseUrl` 和 `model` 指向兼容 OpenAI 的 `/images/generations` 与 `/images/edits` 接口，凭据名称由 `apiKeyEnv` 指定。生成一张图要半分钟以上，完成后会作为一条观察回到数字生命那里；请求超过 `timeoutMs` 即放弃。生成的图片保存在 `dir`（默认是配置文件旁的 `data/drawings`），由作品库长期保存，不随聊天记忆过期清理。生成次数不设上限，请自行留意接口额度。
 
 ### 自主生活 (`life`)
 
-`enabled` 决定首次启动时是否开启自主生活，`allowFiction` 允许虚构日常。自主生活开启时，`freeTime` 会在聊天安静一段时间（每次在 `quietMinMs` 到 `quietMaxMs` 之间随机）后提供一次 life wake，与其他 life wake 至少相隔 `gapMs`，每天最多 `perDay` 次。数字生命在安排醒来要做的活动时标记 rest，就能让它在那之前不来。
+`enabled` 决定首次启动时是否开启自主生活，`allowFiction` 允许虚构日常。自主生活开启时，`freeTime` 会在聊天安静一段时间（每次在 `quietMinMs` 到 `quietMaxMs` 之间随机）后提供一次 life wake，与其他 life wake 至少相隔 `gapMs`，每天最多 `perDay` 次。按配置的 `timeZone` 每天首次生活唤醒会附带轻量、非强制性的日历提示（日期、星期、节气/节假日提示，以及未来 48 小时内到期的未完成承诺）。数字生命可在 `schedule_activity` 上标记 `rest: true` 暂缓空闲唤醒和未点名群聊，并可附带条件唤醒 `watch`（`people`、`conversations`、`keywords`），收到匹配事件时携休息期间的群聊记录提前醒来（[ADR-0016](adr/0016-hold-group-chat-while-resting.md)）。
 
 ### 限额 (`limits`)
 
@@ -97,12 +99,19 @@ QQ 和 Telegram 的语音消息会随观察一起送给支持音频的模型直�
 
 | 键 | 启用后 |
 | --- | --- |
-| `modelCallsPerDay` | 当天（按 +08:00 的 0 点起算）模型调用达到该次数后停止思考，压缩与记忆复盘的调用也计入；事件照常接收并等待。 |
+| `modelCallsPerDay` | 当天（按配置的 `timeZone` 自然日 0 点起算，默认 `Asia/Shanghai`）模型调用达到该次数后停止思考，压缩与记忆复盘的调用也计入；事件照常接收并等待。 |
 | `actionsPerHour` | 一小时内超出的对外行动会被拒绝，并告知数字生命。 |
 | `runTimeoutMs` | 一轮思考超过该时长即中止。 |
 | `maxTurnsPerRun` | 一轮思考达到该模型调用次数后结束。 |
 
-`debounceMs`（默认 1200）是聊天安静多久后才开始思考，0 表示立即开始。`maxPreemptions`（默认 2）是连续几次允许新的、对她说的消息让她重新决定，0 表示关闭。
+`debounceMs`（默认 1200）和 `maxDelayMs`（默认 4000）控制聊天安静多久后才开始思考（0 表示立即开始）。可选的 `groupDebounceMs` 和 `groupMaxDelayMs` 省略时默认沿用 `debounceMs` / `maxDelayMs`；设大一些（如 `8000` / `20000`）可合并未点名的普通群聊，同时保持私聊与直接点名快速响应。`maxPreemptions`（默认 2）是连续几次允许新的、对她说的消息让她重新决定，0 表示关闭。
+
+### 会话策略 (`policies`)
+
+可选的 `policies` 允许运营者按会话粒度限制思考与外发动作，同时完整保留感知（[ADR-0011](adr/0011-perceive-all-snowluma-push-events.md)、[ADR-0030](adr/0030-conversation-action-policies-and-ignored-actors.md)）：
+
+- `policies.conversations` 将规范会话标识、四段通配符（如 `qq:123:group:*`）、会话类型（`group`、`private`、`channel`、`thread`）或 `*` 映射为 `"normal"`、`"addressed-only"` 或 `"observe-only"`（按精确度优先匹配）。受限会话的事件照常感知与存储；未点名消息不会唤醒思考，而 `observe-only` 会话中的外发社交动作会被清晰拦截，不修改核心人格。
+- `policies.ignoredActors` 列出规范人物标识（如刷屏机器人 `"qq:user:2854196310"`），其消息按环境事件静默留存，不触发思考。
 
 ## 人设与系统提示词
 
@@ -116,11 +125,13 @@ QQ 和 Telegram 的语音消息会随观察一起送给支持音频的模型直�
 
 | 命令 | 用途 |
 | --- | --- |
-| `status` / `logs` | 查看持续状态或运行记录 |
+| `status` / `logs` / `health` | 查看持续状态、运行记录或运行/记忆健康诊断 |
+| `backup [--out <目录>] [--keep <N>]` | 创建基于 SQLite `VACUUM INTO` 的在线热备份（含作品库、配置与提示词，严格排除凭据文件） |
 | `pause` / `resume` | 暂停或恢复数字生命 |
 | `life on` / `life off` | 开启或关闭自主生活 |
 | `memory search <查询>` | 搜索记忆和个人笔记 |
 | `memory show <ID>` | 查看记忆及其来源 |
+| `person link\|unlink\|list` | 管理由运营者确认的跨平台人物标识关联 |
 
 执行 `npm start -- help` 可查看全部命令，包括记忆修正和删除。修改核心配置后需重启常驻进程。
 
@@ -154,7 +165,7 @@ npm start -- tui --config config.json
 npm start -- webui --config config.json
 ```
 
-用网页完成同样的管理：实时状态和时间线、暂停与自主生活开关、配置、插件与 QQ 接口权限、人格文件与数字生命自己的发展、系统提示词、模型供应商，以及单独存储的凭据。它独立于常驻进程运行，常驻进程重启时网页不断开；配置无法加载时也能打开网页修复。
+用网页完成同样的管理：实时状态和时间线、健康诊断与热备份、暂停与自主生活开关、配置与会话策略、插件与各平台原生权限、记忆/日记/人物（含跨平台人物关联）、人格文件与数字生命自己的发展、系统提示词、模型供应商与费用/用量分析、离线评测与记忆回放，以及单独存储的凭据。它独立于常驻进程运行，常驻进程重启时网页不断开；配置无法加载时也能打开网页修复。
 
 - **访问：** 监听 `webui.host`:`webui.port`（默认 `127.0.0.1:8848`）；从其他机器访问请用 SSH 隧道，例如 `ssh -L 8848:127.0.0.1:8848 <服务器>`。将 `webui.tokenEnv` 指定的凭据值（默认名称 `WEBUI_TOKEN`）粘贴到登录框；凭据名称本身不是令牌。如果未配置令牌，每次启动会在终端或服务日志中打印临时令牌，将它粘贴到登录框即可。URL 查询参数中的令牌不再用于登录。
 - **外观：** 七个分区分别管理状态总览、作品库、运行配置、能力与插件、人格与成长、系统提示词、模型与连接。右上角「主题色」提供六组预设、自定义 HEX 颜色，以及浅色、深色、跟随系统三种显示模式；偏好保存在当前浏览器，立即生效，无需重启。时长字段可切换毫秒、秒、分钟、小时输入，保存时统一换算为毫秒。
@@ -167,10 +178,10 @@ npm start -- webui --config config.json
 
 ## 作品库
 
-管理页面的「作品库」展示自己生成的图片，支持搜索、日期/来源/标签筛选、收藏、归档、下载和删除。生成成功即保存原图和创作信息，不依赖发送成功；关闭绘画接口后仍可使用旧作。`gallery` 是默认开启、可单独重载的内置插件。模型使用 `search_drawings` 查找、`view_drawing` 看图、`update_drawing` 整理，再把原来的 `drawing:<uuid>` 交给发送、空间或表情工具。提示词与实际画面描述分开记录，语义检索复用 embedding，接口不可用时回退关键词。
+管理页面的「作品库」展示自己生成的图片，支持搜索、日期/来源/标签筛选、收藏、归档、下载和删除。生成成功即保存原图和创作信息，不依赖发送成功；关闭绘画接口后仍可使用旧作。`gallery` 是默认开启、可单独重载的内置插件。模型使用 `search_drawings` 查找、`view_drawing` 看图、`update_drawing` 整理（含 `reference: true` 标记可复用的设定图或风格参考锚点），再把原来的 `drawing:<uuid>` 交给发送、空间或表情工具。提示词与实际画面描述分开记录，语义检索复用 embedding，接口不可用时回退关键词。
 
 图库条目以目录记录为准。启动时恢复已跟踪的中断生成任务和未完成的删除操作，不再导入旧事件或未登记的图片文件；已有目录记录和原图继续可用。归档可恢复；删除会永久清除图片、缩略图和搜索索引，并在历史中保留已删除状态。服务停止时仍可浏览和下载，修改需要服务和 `gallery` 插件运行。`plugins.gallery: false` 停用图库工具和索引，不删除作品。新增内置代码需要重新构建并重启一次，之后可用 `plugins reload gallery` 应用插件开关。
 
 ## 插件
 
-插件开关、安装、重载与 SDK 见[插件说明](plugins.md)；QQ、Telegram 的接入与停机迁移见[平台适配器](platform-adapters.md)。B 站、小红书的安装和使用见[外部线上生活](online-life.md)。
+插件开关、安装、重载与 SDK 见[插件说明](plugins.md)；QQ、Telegram、Discord 的接入与停机迁移见[平台适配器](platform-adapters.md)。B 站、小红书、音乐与歌词、开放联网搜索及语音合成的安装和使用见[外部线上生活](online-life.md)。
