@@ -1,4 +1,5 @@
 const FATAL_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014]);
+const RESET_SESSION_CLOSE_CODES = new Set([1000, 1001, 4003, 4005, 4007, 4009]);
 const DISCORD_GATEWAY_HOSTS = /(^|\.)(discord\.gg|discord\.com)$/;
 
 export function validateGatewayUrl(raw: string): string {
@@ -208,7 +209,9 @@ export class DiscordGatewayClient {
               this.closed = true;
               this.clearHeartbeat();
               try { ws.close(1000, 'Account mismatch'); } catch { /* ignore */ }
-              onFail?.(new Error(`Discord Gateway READY user (${botId || 'unknown'}) does not match configured accountId (${this.options.accountId}).`));
+              const message = `Discord Gateway READY user (${botId || 'unknown'}) does not match configured accountId (${this.options.accountId}).`;
+              this.options.onLog?.('error', message);
+              onFail?.(new Error(message));
               return;
             }
             if (typeof payload.d?.session_id === 'string') this.sessionId = payload.d.session_id;
@@ -271,7 +274,7 @@ export class DiscordGatewayClient {
         return;
       }
 
-      if (code === 1000 || code === 1001) {
+      if (RESET_SESSION_CLOSE_CODES.has(code)) {
         this.sessionId = undefined;
         this.resumeUrl = undefined;
         this.seq = null;

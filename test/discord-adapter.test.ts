@@ -301,6 +301,15 @@ test('Discord gateway lifecycle: HELLO, IDENTIFY, HEARTBEAT, RECONNECT/RESUME, I
     mock.sendOp(9, false);
     await waitFor(() => mock.wsReceived.filter(frame => frame.op === 2).length > identifiesBefore);
     await waitFor(() => allEvents(store).some(ev => ev.kind === 'perception_gap' && ev.text.includes('reconnected')));
+
+    // Non-resumable close codes 4007 (invalid seq) and 4009 (session timed out) must reset session and re-IDENTIFY rather than looping RESUME.
+    for (const closeCode of [4007, 4009]) {
+      const identifiesBeforeClose = mock.wsReceived.filter(frame => frame.op === 2).length;
+      const resumesBeforeClose = mock.wsReceived.filter(frame => frame.op === 6).length;
+      for (const socket of mock.sockets) socket.close(closeCode, 'Session reset');
+      await waitFor(() => mock.wsReceived.filter(frame => frame.op === 2).length > identifiesBeforeClose);
+      assert.equal(mock.wsReceived.filter(frame => frame.op === 6).length, resumesBeforeClose, `close code ${closeCode} must not send RESUME`);
+    }
   } finally {
     await host.stop();
     await waitFor(() => mock.sockets.size === 0);
