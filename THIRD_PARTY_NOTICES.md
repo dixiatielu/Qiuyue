@@ -18,6 +18,10 @@ Redistributing SDK code, modified catalogs, bundled dependencies, or historical 
 
 `src/adapters/telegram/catalog.json` is generated from all API methods in `@grammyjs/types` 5.0.0, published by the [grammY types project](https://github.com/grammyjs/types) under MIT. Its copyright and full license are included at [`src/adapters/telegram/LICENSE`](src/adapters/telegram/LICENSE) and copied into builds. Generator inputs replace the generic upload type with a local upload descriptor and retain native parameter structure. This is a fixed type-package coverage statement, not an assertion of parity with future Telegram releases.
 
+## Web content extraction
+
+`src/plugins/web-reader.ts` uses `@mozilla/readability` 0.6.0 (Apache-2.0), `linkedom` 0.18.15 (ISC), and `turndown` 7.2.5 (MIT) as standard npm dependencies to extract main article content and convert HTML to Markdown. Their transitive dependencies use MIT, ISC, Apache-2.0, and BSD-2-Clause licenses.
+
 ## Other dependencies
 
 `package-lock.json` records the installed dependency versions. Their own license and notice files remain authoritative. Apart from the attributed generated Telegram catalog, the project does not vendor dependency source or build a bundled JavaScript release.

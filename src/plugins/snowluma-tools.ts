@@ -1,4 +1,5 @@
 import { fromCQString } from '@snowluma/sdk';
+import { Type } from 'typebox';
 import type { AdapterConfig, Config } from '../config.js';
 import type { LifePlugin, OnlineActivity, PluginMedia, PluginTool } from '../plugins.js';
 import { nativeToolName, type SocialAdapter } from '../platform.js';
@@ -8,10 +9,38 @@ import { eventRef } from '../store.js';
 import { fetchImage, preferJpeg, publicFetch } from '../web.js';
 import { sanitizeToolSchema } from '../schema.js';
 import { allowedSnowLumaAction, findSnowLumaAction, nativeToolDescription, getSnowLumaCatalog, snowlumaChat, type SnowLumaActionDefinition } from '../adapters/snowluma/catalog.js';
-import { snowlumaDisplayProjector } from '../adapters/snowluma/display.js';
-import { snowlumaChatRecordFormatter } from '../adapters/snowluma/record.js';
+import { parseQqJsonCard, snowlumaDisplayProjector } from '../adapters/snowluma/display.js';
+import { formatForwardMessages, snowlumaChatRecordFormatter } from '../adapters/snowluma/record.js';
 import { qqFileKind, qqFileName } from '../adapters/snowluma/files.js';
 import type { EnvironmentEvent } from '../domain.js';
+
+export const MAX_CHAT_TEXT_FILE_BYTES = 256 * 1024;
+export const CHAT_TEXT_FILE_CHUNK_CHARS = 8000;
+
+const utf8Strict = new TextDecoder('utf-8', { fatal: true });
+
+/** Decode raw bytes as strict UTF-8 text, rejecting NUL bytes and binary control payloads. */
+function decodeUtf8TextFile(bytes: Buffer, fileName: string): string {
+  if (bytes.includes(0)) {
+    throw new Error(`File ${fileName} appears to be binary (contains NUL bytes) and cannot be read as text.`);
+  }
+  let text: string;
+  try {
+    text = utf8Strict.decode(bytes);
+  } catch {
+    throw new Error(`File ${fileName} is not valid UTF-8 text.`);
+  }
+  if (text.startsWith('\uFEFF')) text = text.slice(1);
+  let controlChars = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if ((code >= 1 && code <= 8) || (code >= 14 && code <= 31)) controlChars++;
+  }
+  if (controlChars > 0 && (controlChars >= 8 || controlChars / Math.max(1, text.length) > 0.02)) {
+    throw new Error(`File ${fileName} appears to be binary (contains non-text control bytes) and cannot be read as text.`);
+  }
+  return text;
+}
 
 const oneBotSegment = {
   type: 'object',
@@ -141,7 +170,7 @@ export function snowlumaToolsPlugin(config: Config, account: AdapterConfig, adap
       // The chat the message is in says which lookup applies and with whom; in a private chat that is the other person, whoever sent the file.
       const chat = event.source?.conversation ? parseConversationRef(event.source.conversation) : undefined;
       try {
-        const current = await (chat?.type === 'group' ? adapter.execute('get_group_file_url', { group_id: Number(chat.id), file_id: fileId }, signal)
+        const current = await (chat?.type === 'group' ? adapter.execute('get_group_file_url', { group_id: Number(chat.id), file_id: fileId, ...(data.busid != null ? { busid: data.busid } : {}) }, signal)
           : chat?.type === 'private' ? adapter.execute('get_private_file_url', { user_id: Number(chat.id), file_id: fileId, file_hash: String(data.file_hash ?? '') }, signal)
           : undefined) as { url?: unknown } | undefined;
         if (typeof current?.url === 'string' && current.url) url = current.url;
@@ -185,13 +214,15 @@ export function snowlumaToolsPlugin(config: Config, account: AdapterConfig, adap
   };
   const snowlumaCatalog = getSnowLumaCatalog().actions;
   for (const name of [...(account.tools.allow === '*' ? [] : account.tools.allow), ...account.tools.deny]) findSnowLumaAction(name);
+  const pttTextAllowed = () => allowedSnowLumaAction(findSnowLumaAction('fetch_ptt_text'), account.tools);
   return {
     nativeActions: { accounts: [{ platform: 'qq', accountId: String(account.accountId) }], definition: name => snowlumaCatalog.find(action => action.name === name), allowed: name => allowedSnowLumaAction(findSnowLumaAction(name), account.tools) },
     id: 'snowluma-tools', enabled: () => config.plugins['snowluma-tools'] !== false,
+    reviewTools: ['read_chat_file'],
     tools: runtime => {
       const allowed = (action: SnowLumaActionDefinition) => runtime.allowed(action.name);
       const common = new Set([
-        'send_group_msg', 'send_private_msg', 'set_group_reaction', 'group_poke', 'get_msg',
+        'send_group_msg', 'send_private_msg', 'set_group_reaction', 'group_poke', 'get_msg', 'get_forward_msg',
         'fetch_custom_face_detail', 'send_custom_face', 'add_custom_face', 'modify_custom_face', 'delete_msg',
         'get_qzone_feeds', 'get_qzone_msg_detail', 'send_qzone_msg', 'like_qzone', 'comment_qzone',
         'get_ai_characters', 'send_group_ai_record',
@@ -202,6 +233,7 @@ export function snowlumaToolsPlugin(config: Config, account: AdapterConfig, adap
         set_diy_online_status: 'Keep wording brief, for example 听歌中. If QQ returns "set status fail", it rejected the status; choose shorter, simpler wording before another attempt. QQ does not report the specific reason for this rejection.',
         send_group_msg: quote,
         send_private_msg: quote,
+        get_forward_msg: 'Pass the forward resource id shown in [forwarded chat <id>] (or forward_id in a card), not a regular numeric message_id. Returns native forwarded message data together with a compact readable transcript.',
         set_group_reaction: 'code is a QQ system face ID, or the code point of a Unicode emoji. Use view_face to see what a system face looks like before choosing one you do not know.',
         fetch_custom_face_detail: 'Returns saved emoji_id values, image URLs, and possibly empty descriptions. Choose based on actual content; do not guess image meanings.',
         send_custom_face: 'Use an emoji_id from an actual fetch_custom_face_detail result, add_custom_face receipt, or saved sticker an observation names. For a group pass group_id=<actual group ID> and emoji_id=<saved ID>; for a private chat use user_id instead. Specify only one target.',
@@ -267,18 +299,122 @@ export function snowlumaToolsPlugin(config: Config, account: AdapterConfig, adap
             const serialized = JSON.stringify(value) ?? 'null';
             const truncated = serialized.length > 12000;
             const metadata = { sourceId: experience.sourceId, ...(actionId ? { actionId, outcome: 'success', reused } : {}), truncated };
+            let transcript: string | undefined;
+            if (action.name === 'get_forward_msg') {
+              const storedFaces = runtime.store.setting<Record<string, unknown>>('faces', {});
+              const faceNames: Record<string, string> = {};
+              for (const [id, entry] of Object.entries(storedFaces)) {
+                const name = typeof entry === 'string'
+                  ? entry
+                  : entry && typeof entry === 'object' && typeof (entry as { name?: unknown }).name === 'string'
+                    ? (entry as { name: string }).name
+                    : undefined;
+                if (name) faceNames[id] = name;
+              }
+              transcript = formatForwardMessages(value, faceNames, runtime.config.timeZone);
+            }
             return {
-              content: [{ type: 'text', text: truncated ? serialized.slice(0, 12000) + '\n[Result truncated; the full result is stored in the source event payload.result and can be read in chunks using read_event]' : serialized }, { type: 'text', text: `Local execution information: ${JSON.stringify(metadata)}` }],
+              content: [
+                { type: 'text', text: truncated ? serialized.slice(0, 12000) + '\n[Result truncated; the full result is stored in the source event payload.result and can be read in chunks using read_event]' : serialized },
+                ...(transcript ? [{ type: 'text' as const, text: transcript }] : []),
+                { type: 'text', text: `Local execution information: ${JSON.stringify(metadata)}` },
+              ],
               details: metadata,
             };
           },
         };
       }
-      return snowlumaCatalog.map(toolFor);
+      const readChatFile: PluginTool = runtime.jsonTool(
+        'read_chat_file',
+        'Read a UTF-8 text or code file attached to a QQ group or private message (marked [file <name>, text] in observations or chat records). Fetches within a 256 KB limit, rejects binary files, returns text in chunks via offset, and records source provenance.',
+        Type.Object({
+          id: Type.String({ description: 'Event ID or #xxxxxxxx ref containing the file attachment', minLength: 1, maxLength: 100 }),
+          name: Type.Optional(Type.String({ description: 'Filename to read when the message contains multiple files', minLength: 1, maxLength: 260 })),
+          index: Type.Optional(Type.Integer({ minimum: 0, description: 'Text file index (starting at 0) in the event when name is omitted' })),
+          offset: Type.Optional(Type.Integer({ minimum: 0, description: 'Character offset for reading subsequent chunks' })),
+        }),
+        async (args: { id: string; name?: string; index?: number; offset?: number }, signal) => {
+          const event = runtime.store.event(runtime.store.resolve(args.id));
+          if (!event) throw new Error('The experience does not exist or has been deleted.');
+          if (event.source?.instance && event.source.instance !== account.id) {
+            throw new Error('That event belongs to another platform account.');
+          }
+          const files = segmentsOf(event).filter(segment => segment.type === 'file');
+          if (!files.length) throw new Error('That event does not contain a file attachment.');
+
+          let chosen: Segment | undefined;
+          if (args.name !== undefined) {
+            const want = args.name.trim();
+            chosen = files.find(segment => qqFileName(segment.data) === want)
+              ?? files.find(segment => qqFileName(segment.data).toLowerCase() === want.toLowerCase());
+            if (!chosen) throw new Error(`File "${want}" does not appear in that event.`);
+          } else {
+            const textFiles = files.filter(segment => qqFileKind(qqFileName(segment.data))?.kind === 'text');
+            if (!textFiles.length) {
+              const firstName = qqFileName(files[0]!.data) || 'this file';
+              const firstKind = qqFileKind(firstName)?.kind;
+              if (firstKind === 'image') throw new Error(`File ${firstName} is an image; use view_event_image instead.`);
+              if (firstKind) throw new Error(`File ${firstName} is a ${firstKind}; use view_event_media instead.`);
+              throw new Error(`File ${firstName} is not a supported UTF-8 text or code file.`);
+            }
+            const idx = args.index ?? 0;
+            chosen = textFiles[idx];
+            if (!chosen) throw new Error('That event has no readable text file at this index.');
+          }
+
+          const data = chosen.data ?? {};
+          const fileName = qqFileName(data) || 'file';
+          const kind = qqFileKind(fileName);
+          if (!kind || kind.kind !== 'text') {
+            if (kind?.kind === 'image') throw new Error(`File ${fileName} is an image; use view_event_image instead.`);
+            if (kind) throw new Error(`File ${fileName} is a ${kind.kind}; use view_event_media instead.`);
+            throw new Error(`File ${fileName} is not a supported UTF-8 text or code file.`);
+          }
+
+          const declaredSize = Number(data.file_size ?? data.size);
+          if (Number.isFinite(declaredSize) && declaredSize > MAX_CHAT_TEXT_FILE_BYTES) {
+            throw new Error(`File ${fileName} is ${declaredSize} bytes; at most ${MAX_CHAT_TEXT_FILE_BYTES} bytes (256 KB) can be read as text.`);
+          }
+
+          const bytes = await fileBytes(event, data, MAX_CHAT_TEXT_FILE_BYTES, signal);
+          runtime.check(signal);
+          if (bytes.byteLength > MAX_CHAT_TEXT_FILE_BYTES) {
+            throw new Error(`File ${fileName} exceeds the ${MAX_CHAT_TEXT_FILE_BYTES}-byte (256 KB) text file limit.`);
+          }
+          const fullText = decodeUtf8TextFile(bytes, fileName);
+          const offset = args.offset ?? 0;
+          const chunk = fullText.slice(offset, offset + CHAT_TEXT_FILE_CHUNK_CHARS);
+          const nextOffset = offset + CHAT_TEXT_FILE_CHUNK_CHARS < fullText.length ? offset + CHAT_TEXT_FILE_CHUNK_CHARS : null;
+
+          runtime.context().sources.add(event.id);
+          const payload = {
+            eventId: event.id,
+            name: fileName,
+            mimeType: kind.mimeType,
+            bytes: bytes.byteLength,
+            totalChars: fullText.length,
+            offset,
+            nextOffset,
+            text: chunk,
+          };
+          const recorded = runtime.record(`adapter:${account.id}:read_chat_file`, payload, event.source?.own ? 'self' : 'external');
+          return { sourceId: recorded.sourceId, ...payload };
+        },
+      );
+      return [...snowlumaCatalog.map(toolFor), readChatFile];
     },
     activities: activities.map(activity => ({ ...activity, insertBefore: 'Write or reread your diary' })),
-    promptNotes: ['SnowLuma file paths belong to its server; preserve them as provided rather than treating them as local host paths.'],
-    experienceKinds: Object.fromEntries(snowlumaCatalog.map(action => [action.name, `adapter:${account.id}:${action.name}`])),
+    promptNotes: [
+      'SnowLuma file paths belong to its server; preserve them as provided rather than treating them as local host paths.',
+      ...(pttTextAllowed() ? [`When your current model cannot hear audio directly, ${nativeToolName(account.id, 'fetch_ptt_text')} (load via find_tools) provides QQ platform auto-transcription for voice messages; treat it as machine transcription that may contain errors and never claim you heard the audio directly.`] : []),
+    ],
+    observation: events => pttTextAllowed() && events.some(event => !event.source?.own && segmentsOf(event).some(segment => segment.type === 'record'))
+      ? ['When your current model cannot hear voice messages directly, fetch_ptt_text (load via find_tools, passing message_id) provides QQ platform auto-transcription. Machine transcripts may have recognition errors—never claim you heard the voice directly.']
+      : [],
+    experienceKinds: {
+      ...Object.fromEntries(snowlumaCatalog.map(action => [action.name, `adapter:${account.id}:${action.name}`])),
+      read_chat_file: `adapter:${account.id}:read_chat_file`,
+    },
     chatActions: [...socialActions], staleActions: [...socialActions],
     chatTarget: (_tool, args) => snowlumaChat(args, account.accountId),
     trackedConversations: () => account.groups.map(groupId => conversationRef({ platform: 'qq', accountId: account.accountId }, 'group', String(groupId))),
@@ -310,16 +446,35 @@ export function snowlumaToolsPlugin(config: Config, account: AdapterConfig, adap
         },
       }];
       const sent = segment.type === 'file' ? qqFileKind(qqFileName(data)) : undefined;
-      if (!sent || sent.kind === 'image') return [];
+      if (!sent || sent.kind === 'image' || sent.kind === 'text') return [];
       const size = Number(data.file_size ?? data.size);
       return [{ kind: sent.kind, ...(Number.isFinite(size) && size > 0 ? { bytes: size } : {}), load: async (maxBytes, signal) => ({ data: await fileBytes(event, data, maxBytes, signal), mimeType: sent.mimeType }) }];
     }),
     images: (event, helpers) => {
       const ref = eventRef(event.id);
       return segmentsOf(event)
-        // An image sent as a file is numbered with the images, in the order the record numbers them.
-        .filter(segment => segment.type === 'image' || segment.type === 'file' && qqFileKind(qqFileName(segment.data))?.kind === 'image')
+        // Images, image files, and QQ card previews are numbered in the exact order the record numbers them.
+        .filter(segment =>
+          segment.type === 'image'
+          || (segment.type === 'file' && qqFileKind(qqFileName(segment.data))?.kind === 'image')
+          || (segment.type === 'json' && Boolean(parseQqJsonCard(segment.data?.data)?.previewUrl)))
         .map((segment, index) => {
+          if (segment.type === 'json') {
+            const previewUrl = parseQqJsonCard(segment.data?.data)!.previewUrl!;
+            return {
+              priority: 'message' as const,
+              label: `The following is image ${index} from ${ref} (card preview); url: ${previewUrl}`,
+              viewLabel: `Image ${index} (card preview) from event ${event.id}`,
+              deferred: `Image ${index} (card preview) from ${ref} was not loaded; use view_event_image to view it; url: ${previewUrl}`,
+              unavailable: `Image ${index} (card preview) in ${ref} could not be read; url: ${previewUrl}`,
+              // Card covers/icons are inspected on demand via view_event_image rather than auto-loaded on every shared link.
+              autoView: false,
+              load: async signal => {
+                const image = await fetchImage(previewUrl, signal, fetchUrl);
+                return { data: image.data, mimeType: image.type };
+              },
+            };
+          }
           if (segment.type === 'file') {
             const data = segment.data ?? {}; const name = qqFileName(data); const size = Number(data.file_size ?? data.size);
             const as = `, sent as the file ${name}`;

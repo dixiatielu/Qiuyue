@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import sharp from 'sharp';
 import { Store } from '../src/store.js';
-import { DrawingLibrary } from '../src/plugins/gallery-store.js';
+import { DrawingLibrary, isReferenceAnchor } from '../src/plugins/gallery-store.js';
 import { galleryPlugin, GalleryRecall } from '../src/plugins/gallery.js';
 import { Drawings, drawingPlugin } from '../src/plugins/drawing.js';
 import { LifeReader } from '../src/webui/reader.js';
@@ -205,5 +205,52 @@ test('gallery remains available with generation disabled, while disabling galler
     f.cfg.plugins.gallery = false; assert.ok(!f.tools.current().some(tool => tool.name === 'view_drawing'));
     await assert.rejects(tool.execute('stale', { id: key }), /disabled/);
     assert.equal(h.library.search({}).total, 1);
+  } finally { await f.plugins.stop(); h.close(); }
+});
+
+test('gallery supports first-class reference anchor marking, tag recognition, and filtering', async () => {
+  const h = setup();
+  const f = fixture(undefined, h.store, undefined, (store, cfg) => { cfg.drawing.dir = h.library.dir; return [galleryPlugin(cfg, store)]; });
+  try {
+    await f.plugins.start(); f.brain.thought.lifeOnly = false;
+    const sheet = await h.save('Qiuyue front/side/back character sheet');
+    const tagOnly = await h.save('Alternate winter outfit sheet');
+    const casual = await h.save('Sunset coffee cup');
+    const run = (name: string, args: any) => f.tools.current().find(tool => tool.name === name)!.execute('test', args);
+
+    // Mark explicit reference flag + tags through update_drawing.
+    await run('update_drawing', { id: sheet, title: 'Qiuyue main sheet', tags: ['character-sheet', 'qiuyue'], reference: true });
+    // Tag-only work with canonical tag is also recognized as a reference anchor.
+    await run('update_drawing', { id: tagOnly, title: 'Winter outfit', tags: ['reference', 'winter'] });
+    await run('update_drawing', { id: casual, title: 'Coffee cup', tags: ['still-life'] });
+
+    assert.equal(isReferenceAnchor(h.library.get(sheet)!), true);
+    assert.equal(isReferenceAnchor(h.library.get(tagOnly)!), true);
+    assert.equal(isReferenceAnchor(h.library.get(casual)!), false);
+    assert.equal(h.library.stats().references, 2);
+
+    const refs = json(await run('search_drawings', { reference: true }));
+    assert.equal(refs.total, 2);
+    assert.deepEqual(refs.items.map((item: any) => item.id).sort(), [sheet, tagOnly].sort());
+    assert.ok(refs.items.every((item: any) => item.reference === true));
+
+    const nonRefs = json(await run('search_drawings', { reference: false }));
+    assert.equal(nonRefs.total, 1);
+    assert.equal(nonRefs.items[0].id, casual);
+    assert.equal(nonRefs.items[0].reference, false);
+
+    // Explicitly unmarking a tagged work overrides tag inference cleanly.
+    await run('update_drawing', { id: tagOnly, reference: false });
+    assert.equal(isReferenceAnchor(h.library.get(tagOnly)!), false);
+    assert.equal(h.library.detail(tagOnly)?.reference, false);
+    assert.equal(json(await run('search_drawings', { reference: true })).total, 1);
+    assert.equal(h.library.stats().references, 1);
+
+    // Invalid reference filter is rejected.
+    await assert.rejects(run('search_drawings', { reference: 'yes' }), /Invalid reference/);
+
+    // Drawing observation mentions reference anchor organization guidance.
+    const note = f.plugins.observation([{ id: 'e:d', key: 'drawing:1', kind: 'drawing', at: Date.now(), text: 'done', payload: { drawingId: sheet }, status: 'pending' }], f.brain.thought).join('\n');
+    assert.match(note, /reference:true.*character-sheet/);
   } finally { await f.plugins.stop(); h.close(); }
 });

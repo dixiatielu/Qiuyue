@@ -1,8 +1,13 @@
+import { isIP } from 'node:net';
 import type { MediaLocation, PluginContext, PluginDefinition, PluginCall } from '../../src/plugin-sdk.js';
 import metadata from './plugin.json' with { type: 'json' };
 import { registerOnlineReading, PlatformNetwork, ReadingHistory, canShareInQq, qqShareChat, qqShareParameters, qqShareTarget, type PluginStorage, type NetworkSettings, type OnlineReader, type QqShareArgs, type ReadingEntry, type ReadingItem } from '../online-reading/index.js';
 const text = (value: unknown, max = 1000) => String(value ?? '').slice(0, max);
 const idPattern = /^[a-f\d]{24}$/i;
+const shortLinkPath = /^\/[A-Za-z0-9/_-]{1,128}$/;
+const allowedPublicHosts = new Set(['xhslink.com', 'www.xiaohongshu.com', 'xiaohongshu.com', 'm.xiaohongshu.com']);
+const noteHosts = new Set(['www.xiaohongshu.com', 'xiaohongshu.com', 'm.xiaohongshu.com']);
+const MAX_SHORT_LINK_HOPS = 4;
 function picture(image: any): string | undefined {
   const value = image?.urlDefault || image?.infoList?.find((entry: any) => entry.imageScene === 'WB_DFT')?.url || image?.url || image?.urlPre;
   if (typeof value !== 'string') return;
@@ -36,15 +41,38 @@ export function subRipLines(srt: string): { from: number; text: string }[] {
  * error 300031, on the desktop site), as did a link with the token alone in QQ's mobile browser, where this link opened
  * the note without a login; the desktop site asked to log in first.
  */
-export const xiaohongshuShareLink = (id: string, token: string) =>
-  `https://www.xiaohongshu.com/discovery/item/${id}?source=webshare&xhsshare=pc_web&xsec_token=${encodeURIComponent(token)}&xsec_source=pc_share`;
-export function xiaohongshuReference(input: string): { id: string; token?: string } {
+export const xiaohongshuShareLink = (id: string, token: string, source = 'pc_share') =>
+  `https://www.xiaohongshu.com/discovery/item/${id}?source=webshare&xhsshare=pc_web&xsec_token=${encodeURIComponent(token)}&xsec_source=${encodeURIComponent(source)}`;
+
+function isPublicXiaohongshuUrl(url: URL): boolean {
+  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return ['https:', 'http:'].includes(url.protocol)
+    && !url.username && !url.password && !url.port
+    && !isIP(host) && allowedPublicHosts.has(host);
+}
+
+export interface XiaohongshuReference {
+  id?: string;
+  token?: string;
+  source?: string;
+  short?: string;
+}
+
+export function xiaohongshuReference(input: string): XiaohongshuReference {
   if (idPattern.test(input)) return { id: input };
-  let url: URL; try { url = new URL(input); } catch { throw new Error('Use a Xiaohongshu note ID or full note URL.'); }
-  if (!['https:', 'http:'].includes(url.protocol) || !['www.xiaohongshu.com', 'xiaohongshu.com'].includes(url.hostname) || url.username || url.password || url.port) throw new Error('Use a full xiaohongshu.com note URL. Short links are not supported.');
+  let url: URL; try { url = new URL(input); } catch { throw new Error('Use a Xiaohongshu note ID, note URL, or xhslink.com short link.'); }
+  if (!isPublicXiaohongshuUrl(url)) throw new Error('Use a Xiaohongshu note URL or xhslink.com short link.');
+  const host = url.hostname.toLowerCase();
+  if (host === 'xhslink.com') {
+    if (/(?:^|\/)\.\.(?:\/|$)|%2e%2e/i.test(input) || !shortLinkPath.test(url.pathname)) throw new Error('Invalid xhslink.com short link.');
+    return { short: `https://xhslink.com${url.pathname}${url.search}` };
+  }
+  if (!noteHosts.has(host)) throw new Error('Use a Xiaohongshu note URL or xhslink.com short link.');
   const match = /^\/(?:explore|discovery\/item)\/([a-f\d]{24})\/?$/i.exec(url.pathname);
   if (!match) throw new Error('Use a Xiaohongshu note URL.');
-  return { id: match[1]!, token: url.searchParams.get('xsec_token') ?? undefined };
+  const token = url.searchParams.get('xsec_token') || undefined;
+  const source = url.searchParams.get('xsec_source') || undefined;
+  return { id: match[1]!, ...(token ? { token } : {}), ...(source ? { source } : {}) };
 }
 
 /** The operator owns this service endpoint; note URLs never determine where credentials are sent. */
@@ -56,6 +84,36 @@ export class XiaohongshuReader implements OnlineReader {
     const url = new URL(baseUrl);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('xiaohongshu.baseUrl must be an HTTP/HTTPS service URL without credentials, query or fragment.');
     this.base = url.href.replace(/\/$/, ''); this.history = new ReadingHistory(storage);
+  }
+  private async resolveReference(input: string, signal?: AbortSignal): Promise<{ id: string; token?: string; source?: string }> {
+    const parsed = xiaohongshuReference(input);
+    if (parsed.id) return { id: parsed.id, ...(parsed.token ? { token: parsed.token } : {}), ...(parsed.source ? { source: parsed.source } : {}) };
+    if (!parsed.short) throw new Error('Use a Xiaohongshu note ID, note URL, or xhslink.com short link.');
+    let current = parsed.short;
+    const visited = new Set<string>([current]);
+    for (let hop = 0; hop < MAX_SHORT_LINK_HOPS; hop++) {
+      // Never send service Authorization tokens or cookies to public short-link hosts.
+      const response = await this.network.request(current, { headers: { 'User-Agent': agent } }, signal, true);
+      const location = response.headers.get('location');
+      if (!location) throw new Error('Xiaohongshu short link did not resolve to a note.');
+      let next: URL;
+      try { next = new URL(location, current); } catch { throw new Error('Xiaohongshu short link returned an invalid redirect URL.'); }
+      if (!isPublicXiaohongshuUrl(next)) throw new Error('Xiaohongshu short link redirected to an unsupported host.');
+      const nextHost = next.hostname.toLowerCase();
+      if (noteHosts.has(nextHost)) {
+        const match = /^\/(?:explore|discovery\/item)\/([a-f\d]{24})\/?$/i.exec(next.pathname);
+        if (match) {
+          const token = next.searchParams.get('xsec_token') || undefined;
+          const source = next.searchParams.get('xsec_source') || undefined;
+          return { id: match[1]!, ...(token ? { token } : {}), ...(source ? { source } : {}) };
+        }
+      }
+      const nextHref = next.href;
+      if (visited.has(nextHref)) throw new Error('Xiaohongshu short link redirected in a loop.');
+      visited.add(nextHref);
+      current = nextHref;
+    }
+    throw new Error('Xiaohongshu short link exceeded the redirect limit.');
   }
   private async request(path: string, signal?: AbortSignal, body?: unknown, write = false) {
     const token = this.token();
@@ -77,13 +135,14 @@ export class XiaohongshuReader implements OnlineReader {
     if (status.is_logged_in !== true) throw new Error('Xiaohongshu is not logged in. Log into the configured xiaohongshu-mcp service first.');
     this.loggedInUntil = Date.now() + 60_000;
   }
-  private item(id: string, note: any, token?: string): ReadingItem {
+  private item(id: string, note: any, token?: string, source?: string): ReadingItem {
     if (!idPattern.test(id)) throw new Error('Xiaohongshu returned an invalid note ID.');
     const noteType = text(note.type, 50) || undefined;
+    const locator = token ? { token, ...(source ? { source } : {}) } : undefined;
     return { id, title: text(note.title ?? note.displayTitle, 300), author: text(note.user?.nickname ?? note.user?.nickName, 100),
       url: `https://www.xiaohongshu.com/explore/${id}`, description: text(note.desc, 2000), cover: picture(note.cover ?? note.imageList?.[0]),
       ...(noteType ? { noteType } : {}),
-      ...(token ? { locator: { token } } : {}),
+      ...(locator ? { locator } : {}),
     };
   }
   async browse(query: string | undefined, page: number, signal?: AbortSignal) {
@@ -133,11 +192,12 @@ export class XiaohongshuReader implements OnlineReader {
    */
   async share(args: { id: string } & QqShareArgs, call: PluginCall) {
     const { instance, operation, target, chat } = qqShareTarget(call.adapters, args);
-    const reference = xiaohongshuReference(args.id);
+    const reference = await this.resolveReference(args.id, call.signal);
     const entry = this.history.get(reference.id);
     const token = reference.token || entry?.locator?.token;
     if (!token) throw new Error('This note needs a current access token to open for others. Find it again with xhs_browse before sharing.');
-    const url = xiaohongshuShareLink(reference.id, token);
+    const source = reference.source || entry?.locator?.source || 'pc_share';
+    const url = xiaohongshuShareLink(reference.id, token, source);
     const { outcome, reused } = await call.adapters.perform('share', { instance, ...target, id: reference.id }, async dispatch => {
       const receipt = await dispatch(instance, operation, { ...target, message: [{ type: 'text', data: { text: url } }] }) as Record<string, unknown> | null;
       const messageId = typeof receipt?.message_id === 'number' ? receipt.message_id : undefined;
@@ -194,10 +254,11 @@ export class XiaohongshuReader implements OnlineReader {
     return { status: 'available', language, lines, total: all.length, truncated: lines.length < all.length };
   }
   async read(input: string, previous: ReadingEntry | undefined, _restart: boolean, signal?: AbortSignal) {
-    const reference = xiaohongshuReference(input);
+    const reference = await this.resolveReference(input, signal);
     previous ??= this.history.get(reference.id);
     const token = reference.token || previous?.locator?.token;
-    if (!token) throw new Error('This note needs a current access token. Discover it with xhs_browse first, or supply its full URL including xsec_token.');
+    const source = reference.source || previous?.locator?.source;
+    if (!token) throw new Error('This note needs a current access token. Discover it with xhs_browse first, or supply its full URL or xhslink.com short link including xsec_token.');
     await this.login(signal);
     const result = await this.request('feeds/detail', signal, { feed_id: reference.id, xsec_token: token, load_all_comments: false });
     const data = result.data;
@@ -213,7 +274,7 @@ export class XiaohongshuReader implements OnlineReader {
       id: text(entry.id, 100), author: text(entry.userInfo?.nickname, 100), text: text(entry.content, 1000),
       replies: (Array.isArray(entry.subComments) ? entry.subComments : []).slice(0, 2).map((reply: any) => ({ author: text(reply.userInfo?.nickname, 100), text: text(reply.content, 600) })),
     })) : null;
-    return { item: this.item(reference.id, data.note, token), imageUrls: images.slice(0, 20), content: {
+    return { item: this.item(reference.id, data.note, token, source), imageUrls: images.slice(0, 20), content: {
       perception: isVideo
         ? 'Note text, its subtitle text where the platform has one, and a sample of comments, with its cover attached in this same tool response where there is one. The video itself has not been watched: view_event_media with this sourceId (index 0) plays it for you to see and hear, in parts when it is long.'
         : 'Note text and a sample of comments, with available images attached in this same tool response. Only URLs listed in imageDelivery.attached were delivered as images; failed or omitted images have not been perceived. Use view_event_image for those only if needed. Live Photos have not been played or heard.',
@@ -231,7 +292,7 @@ export function setup(ctx: PluginContext) {
   const reader = new XiaohongshuReader(new PlatformNetwork(ctx.id, ctx.storage, options), ctx.storage, options.baseUrl, () => ctx.credential(options.tokenEnv));
   registerOnlineReading(ctx, 'xhs', reader, {
     browse: 'Browse Xiaohongshu recommendations or search for a topic. This service returns one bounded batch; only page 1 is supported. Each item may include noteType ("normal" image/text notes deliver text and actual pictures in xhs_read; "video" notes deliver text, subtitles where there are some, comments and the cover, and the video can then be watched).',
-    read: 'Read a discovered Xiaohongshu note ID or full URL: text, sampled comments and actual images together in one response. imageDelivery identifies attached, failed and omitted images; no extra viewing call is needed for attached images. Reading a video note is not watching it; to watch and hear it yourself, call view_event_media with the returned sourceId.',
+    read: 'Read a discovered Xiaohongshu note ID, full note URL, or xhslink.com short link: text, sampled comments and actual images together in one response. imageDelivery identifies attached, failed and omitted images; no extra viewing call is needed for attached images. Reading a video note is not watching it; to watch and hear it yourself, call view_event_media with the returned sourceId.',
     activity: 'Browse Xiaohongshu pictures and notes that interest you, or revisit something kept in xhs_history; stop, keep it to yourself, or share a genuine find',
     browseGuidance: 'Search by topics you genuinely enjoy, or occasionally browse recommendations without a query.',
   });
@@ -241,11 +302,11 @@ export function setup(ctx: PluginContext) {
     stale: true,
     available: adapters => canShareInQq(adapters),
     chatTarget: (args, adapters) => qqShareChat(adapters, args),
-    description: 'Share a Xiaohongshu note into a QQ group or private chat: its share link is sent alone as one message, the way a note arrives when someone shares it. The note URL in browse and read results does not open for anyone else; this link does. Pass the note ID or URL, and specify exactly one of group_id or user_id; omit instance when only one QQ adapter can send. Anything you want to say about the note is a separate chat message, before or after this one, or nothing.',
+    description: 'Share a Xiaohongshu note into a QQ group or private chat: its share link is sent alone as one message, the way a note arrives when someone shares it. The note URL in browse and read results does not open for anyone else; this link does. Pass the note ID, note URL, or xhslink.com short link, and specify exactly one of group_id or user_id; omit instance when only one QQ adapter can send. Anything you want to say about the note is a separate chat message, before or after this one, or nothing.',
     parameters: {
       type: 'object',
       properties: {
-        id: { type: 'string', minLength: 1, maxLength: 2000, description: 'Xiaohongshu note ID or note URL' },
+        id: { type: 'string', minLength: 1, maxLength: 2000, description: 'Xiaohongshu note ID, note URL, or xhslink.com short link' },
         ...qqShareParameters,
       },
       required: ['id'],

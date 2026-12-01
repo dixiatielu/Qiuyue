@@ -142,6 +142,8 @@ export function initStoreSchema(db: DatabaseSync, lifeEnabled: boolean) {
     CREATE TRIGGER IF NOT EXISTS memory_recalls_delete AFTER DELETE ON memories BEGIN DELETE FROM memory_recalls WHERE memory_id=old.id; END;
     CREATE TABLE IF NOT EXISTS memory_revisits(memory_id TEXT PRIMARY KEY, at INTEGER NOT NULL);
     CREATE TRIGGER IF NOT EXISTS memory_revisits_delete AFTER DELETE ON memories BEGIN DELETE FROM memory_revisits WHERE memory_id=old.id; END;
+    CREATE TABLE IF NOT EXISTS person_links(person_a TEXT NOT NULL, person_b TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(person_a,person_b), CHECK(person_a < person_b));
+    CREATE INDEX IF NOT EXISTS person_links_b ON person_links(person_b);
     CREATE TABLE IF NOT EXISTS tombstones(source_key TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS wakes(id TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL, due_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', rest INTEGER NOT NULL DEFAULT 0, watch TEXT);
     CREATE TABLE IF NOT EXISTS pursuits(id TEXT PRIMARY KEY, title TEXT NOT NULL, progress TEXT NOT NULL, fictional INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active', started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);

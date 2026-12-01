@@ -3,6 +3,7 @@ import { createServer, createConnection, type Server, type Socket } from 'node:n
 import { chmodSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { Store } from './store.js';
+import { canonicalLinkPair, normalizePersonRef } from './store/person-links.js';
 import type { Config } from './config.js';
 import type { LifeRuntime } from './runtime.js';
 import { errorText, isDevelopment } from './domain.js';
@@ -13,7 +14,7 @@ import { inspectHealth } from './health.js';
 export interface ControlRequest { args: string[]; yes?: boolean; cursor?: DisplayCursor }
 export interface ControlContext { config?: Config; configPath?: string }
 /** The management commands the daemon, or the store without one, answers. */
-export const controlCommands = ['status', 'logs', 'pause', 'resume', 'life', 'memory', 'plugins', 'backup', 'health'];
+export const controlCommands = ['status', 'logs', 'pause', 'resume', 'life', 'memory', 'person', 'plugins', 'backup', 'health'];
 export type ControlServer = Server & { closeClients(): void };
 
 function parseBackupArgs(args: string[]): { out?: string; keep?: number } {
@@ -58,7 +59,7 @@ export function handleControl(store: Store, request: ControlRequest, runtime?: L
     if (command === 'life' && !['on', 'off'].includes(sub ?? '')) throw new Error('Usage: life on|off');
     if (runtime) return runtime.control(command, sub === 'on');
     store.transaction(() => { store.setSetting(command === 'life' ? 'lifeEnabled' : 'paused', command === 'life' ? sub === 'on' : command === 'pause'); store.bumpGeneration(true); });
-    return store.status();
+    return store.status(context?.config?.timeZone);
   }
   if (command === 'memory') {
     if (sub === 'search') return store.search(rest.join(' '), 30);
@@ -93,6 +94,38 @@ export function handleControl(store: Store, request: ControlRequest, runtime?: L
       store.noticeRevisions([{ memory: corrected, reach }]);
       store.bumpGeneration(); return corrected;
     }
+  }
+  if (command === 'person') {
+    if (sub === 'list') {
+      if (rest.length > 1) throw new Error('Usage: person list [ref]');
+      if (rest[0]) return { person: normalizePersonRef(rest[0]), linked: store.linkedPersons(rest[0]) };
+      return store.listPersonLinks();
+    }
+    if (sub === 'link') {
+      const [refA, refB] = rest;
+      if (!refA || !refB || rest.length > 2) throw new Error('Usage: person link <refA> <refB>');
+      const [a, b] = canonicalLinkPair(refA, refB);
+      const exists = store.listPersonLinks().links.some(link => link.personA === a && link.personB === b);
+      if (!exists) runtime?.abort();
+      return store.transaction(() => {
+        const result = store.linkPersons(a, b);
+        if (result.created) store.bumpGeneration();
+        return result;
+      });
+    }
+    if (sub === 'unlink') {
+      const [refA, refB] = rest;
+      if (!refA || !refB || rest.length > 2) throw new Error('Usage: person unlink <refA> <refB>');
+      const [a, b] = canonicalLinkPair(refA, refB);
+      const exists = store.listPersonLinks().links.some(link => link.personA === a && link.personB === b);
+      if (exists) runtime?.abort();
+      return store.transaction(() => {
+        const result = store.unlinkPersons(a, b);
+        if (result.removed) store.bumpGeneration();
+        return result;
+      });
+    }
+    throw new Error('Usage: person link <refA> <refB> | person unlink <refA> <refB> | person list [ref]');
   }
   throw new Error('Unknown command. Use help to view management commands.');
 }

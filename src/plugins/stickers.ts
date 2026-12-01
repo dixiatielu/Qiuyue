@@ -1,4 +1,4 @@
-import type { TSchema } from 'typebox';
+import { Type, type TSchema } from 'typebox';
 import type { Config } from '../config.js';
 import { errorText } from '../domain.js';
 import type { LifePlugin } from '../plugins.js';
@@ -24,7 +24,25 @@ export function stickersPlugin(config: Config, saved: StickerStore, recall?: Sti
   const shown = new WeakMap<ThoughtContext, Set<string>>();
   return {
     id: 'qq-stickers', enabled: () => config.plugins['qq-stickers'] !== false,
-    tools: () => [],
+    reviewTools: ['search_stickers'],
+    tools: runtime => [
+      runtime.jsonTool(
+        'search_stickers',
+        'Search your saved QQ stickers by mood, expression, appearance, or conversational use; omit query to browse saved stickers. Returns emoji_id and description for use with send_custom_face.',
+        Type.Object({
+          query: Type.Optional(Type.String({ maxLength: 300, description: 'Mood, expression, scene, or keyword to look for; omit to browse saved stickers' })),
+          limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, description: 'Maximum stickers to return (default 8)' })),
+        }),
+        async (args, signal) => {
+          const limit = args.limit ?? 8;
+          const result = recall
+            ? await recall.search(args.query, limit, signal)
+            : { ...saved.searchStickers(args.query, limit), retrieval: args.query?.trim() ? 'keywords' as const : 'recent' as const };
+          runtime.check(signal);
+          return result;
+        },
+      ),
+    ],
     decorateTool: (tool, runtime) => {
       if (tool.name !== 'add_custom_face') return tool;
       const describes = runtime.allowed('modify_custom_face');

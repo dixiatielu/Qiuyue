@@ -67,10 +67,10 @@ export function galleryPlugin(config: Config, store: Store, semantics?: Semantic
     id: 'gallery', enabled: () => config.plugins.gallery !== false,
     reviewTools: ['search_drawings', 'view_drawing'],
     tools: runtime => [
-      runtime.jsonTool('search_drawings', 'Find your saved images by subject, style, colors, creation prompt, or origin. Search before recreating an old image someone asks for. With no query, browse recent works. Results contain permanent IDs and text, not pictures; use view_drawing to inspect a candidate. Preserve the original social context when deciding where to share it.', Type.Object({
+      runtime.jsonTool('search_drawings', 'Find your saved images by subject, style, colors, creation prompt, or origin. Search before recreating an old image someone asks for, and pass reference:true (or tags such as reference / character-sheet) to find reusable character sheets or style anchors for reference-guided imagen calls. With no query, browse recent works. Results contain permanent IDs and text, not pictures; use view_drawing to inspect a candidate. Preserve the original social context when deciding where to share it.', Type.Object({
         query: Type.Optional(Type.String({ maxLength: 500 })), from: Type.Optional(Type.String({ description: 'Inclusive ISO time with timezone' })), to: Type.Optional(Type.String({ description: 'Inclusive ISO time with timezone' })),
         person: Type.Optional(Type.String({ description: 'Canonical person reference involved in the creation' })), conversation: Type.Optional(Type.String({ description: 'Canonical conversation reference of the creation' })),
-        tags: Type.Optional(tags), favorite: Type.Optional(Type.Boolean()), includeArchived: Type.Optional(Type.Boolean()), needsDescription: Type.Optional(Type.Boolean()),
+        tags: Type.Optional(tags), favorite: Type.Optional(Type.Boolean()), reference: Type.Optional(Type.Boolean({ description: 'Filter for reusable reference anchor images such as character sheets (reference: true) or ordinary works (reference: false)' })), includeArchived: Type.Optional(Type.Boolean()), needsDescription: Type.Optional(Type.Boolean()),
         limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })), offset: Type.Optional(Type.Integer({ minimum: 0 })),
       }), async (args, signal) => {
         const result = recall ? await recall.search(args, signal) : { ...library.search(args), retrieval: 'keywords' };
@@ -84,13 +84,13 @@ export function galleryPlugin(config: Config, store: Store, semantics?: Semantic
         library.markSeen(args.id);
         return { content: [{ type: 'text', text: `Your saved image ${args.id}\n${JSON.stringify(detail)}` }, { type: 'image', data: picture.data.toString('base64'), mimeType: picture.mimeType }], details: {} };
       }),
-      runtime.jsonTool('update_drawing', 'Organize one of your images: title it, describe what you actually saw, add tags or a personal note, favorite it, or archive it out of default searches. View it before writing a visual description; do not infer the result from its prompt. This never changes the image or its original prompt. Archived works can be restored with archived:false.', Type.Object({
+      runtime.jsonTool('update_drawing', 'Organize one of your images: title it, describe what you actually saw, add tags or a personal note, favorite it, mark it as a reusable reference anchor (reference:true, and tags like reference or character-sheet for consistent characters/styles), or archive it out of default searches. View it before writing a visual description; do not infer the result from its prompt. This never changes the image or its original prompt. Archived works can be restored with archived:false.', Type.Object({
         id, title: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })), description: Type.Optional(Type.String({ maxLength: 2000 })), tags: Type.Optional(tags), note: Type.Optional(Type.String({ maxLength: 2000 })),
-        favorite: Type.Optional(Type.Boolean()), archived: Type.Optional(Type.Boolean()),
+        favorite: Type.Optional(Type.Boolean()), reference: Type.Optional(Type.Boolean({ description: 'Mark true for reusable reference anchors (e.g. your character sheet, outfit reference, or recurring style anchor); set false to unmark' })), archived: Type.Optional(Type.Boolean()),
       }), ({ id, ...changes }) => { const item = library.update(id, changes, undefined, true); changed(id); return { id, revision: item.revision }; }),
     ],
     observation: events => events.some(event => event.kind === 'drawing' && event.payload.error === undefined)
-      ? ['Your completed images are saved in your gallery. After seeing the actual picture, you may use update_drawing to give it a title, description and tags for finding it later.'] : [],
+      ? ['Your completed images are saved in your gallery. After seeing the actual picture, you may use update_drawing to give it a title, description, and tags for finding it later (set reference:true and tags like character-sheet or reference for reusable character/style anchors).'] : [],
     // The generator supplies the completion picture while enabled; the gallery can still show old events when it is off.
     images: event => {
       if (event.kind !== 'drawing' || (config.drawing.enabled && config.plugins.drawing !== false)) return [];
