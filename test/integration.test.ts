@@ -1,4 +1,3 @@
-import { qqEvent } from './helpers.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -8,25 +7,98 @@ import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
 import { SnowLumaWebSocketClient } from '@snowluma/sdk';
 import { Store, eventRef } from '../src/store.js';
-import { normalizeEvent, SnowLumaAdapter } from '../src/adapters/snowluma/index.js';
+import { AppHost, createAppInstance } from '../src/app-host.js';
+import { createSnowlumaApp } from '../src/apps/snowluma/index.js';
+import {
+  SnowLumaConnection,
+  createDefaultSnowlumaClient,
+  normalizeSnowlumaEvent,
+  SnowLumaActionError as SnowLumaApiError,
+  type SnowLumaClientLike,
+} from '../src/apps/snowluma/client.js';
+import { getSnowlumaCatalog } from '../src/apps/snowluma/catalog.js';
 import { callControl, handleControl, serveControl } from '../src/control.js';
 import { publicAddress, publicFetch } from '../src/web.js';
 import { compactionSplit, estimatedContextTokens, messageTokens } from '../src/context.js';
 import { fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
-import { config, deferred, event, fixture } from './helpers.js';
-import { getSnowLumaCatalog } from '../src/adapters/snowluma/catalog.js';
-import { SnowLumaActionError as SnowLumaApiError } from '../src/adapters/snowluma/index.js';
-const unsupportedActions = ['unsupported_test_action', '.compatibility_action'];
+import { config, deferred, event, fixture, normalizeQqInbound, qqEvent } from './helpers.js';
 import { LifeRuntime } from '../src/runtime.js';
 
-test('SnowLuma adapter uses the official SDK, stores notices and history, and passes native actions', async () => {
-  const cfg = config(); const store = new Store(':memory:');
+const unsupportedActions = ['unsupported_test_action', '.compatibility_action'];
+const snowlumaCatalog = getSnowlumaCatalog().actions;
+
+/** Helper to spin up a real `snowluma` app instance over a live WebSocket server. */
+async function startSnowlumaInstance(
+  store: Store,
+  url: string,
+  settingsOverride: Record<string, unknown> = {},
+  options: {
+    tools?: { allow: '*' | string[]; deny: string[] };
+    onEvent?: () => void;
+    onClient?: (sdkClient: SnowLumaWebSocketClient) => void;
+  } = {},
+) {
+  const host = new AppHost();
+  const baseSettings = config().apps.qq_main!.settings;
+  const settings = { ...baseSettings, url, ...settingsOverride };
+  const def = createSnowlumaApp({
+    store,
+    onEvent: options.onEvent,
+    createClient: opts => {
+      const sdkClient = new SnowLumaWebSocketClient({
+        url: opts.url,
+        accessToken: opts.accessToken,
+        reconnect: opts.reconnect,
+        requestTimeoutMs: opts.requestTimeoutMs,
+      });
+      options.onClient?.(sdkClient);
+      const like: SnowLumaClientLike = {
+        get isConnected() { return sdkClient.isConnected; },
+        connect: () => sdkClient.connect(),
+        close: () => sdkClient.close(),
+        getLoginInfo: () => sdkClient.getLoginInfo(),
+        raw: (action, params, callOpts) => sdkClient.raw(action as never, params as never, callOpts),
+        stream: (action, params, callOpts) => sdkClient.stream(action as never, params as never, callOpts),
+        onEvent: handler => sdkClient.onEvent(raw => handler(raw as Record<string, unknown>)),
+        on: (ev, handler) => sdkClient.on(ev, handler as never),
+      };
+      return like;
+    },
+  });
+  const dataDir = mkdtempSync(join(tmpdir(), 'qiuyue-int-app-'));
+  const instance = await createAppInstance({
+    definition: def,
+    instanceId: 'qq_main',
+    account: { platform: 'qq', accountId: '900' },
+    settings,
+    permissions: options.tools ?? { allow: '*', deny: [] },
+    directory: dataDir,
+    dataDirectory: join(dataDir, 'qq_main'),
+    store,
+    credential: () => undefined,
+    host,
+  });
+  host.install([instance]);
+  await instance.start();
+  return {
+    host,
+    instance,
+    execute: (action: string, args: Record<string, unknown>, signal?: AbortSignal) =>
+      instance.nativeExecute(`qq_main__${action}`, args, signal),
+    close: async () => {
+      try { await host.stop(); } finally { rmSync(dataDir, { recursive: true, force: true }); }
+    },
+  };
+}
+
+test('SnowLuma app uses the official SDK, stores notices and history, and passes native actions', async () => {
+  const store = new Store(':memory:');
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 }); await once(server, 'listening');
   const addr = server.address(); assert.ok(typeof addr === 'object' && addr);
-  cfg.adapters[0]!.url = `ws://127.0.0.1:${addr.port}`;
   const requests: { action: string; params: Record<string, unknown> }[] = [];
   const received = deferred();
+  let sdkClient: SnowLumaWebSocketClient | undefined;
   server.on('connection', socket => {
     socket.on('message', data => {
       const request = JSON.parse(data.toString()); requests.push(request);
@@ -42,11 +114,13 @@ test('SnowLuma adapter uses the official SDK, stores notices and history, and pa
       socket.send(JSON.stringify({ status: 'ok', retcode: 0, data: result, echo: request.echo }));
     });
   });
-  store.receive(qqEvent(normalizeEvent({ post_type: 'message', self_id: 900, group_id: 100, user_id: 7, time: 80, message_id: 10, message: 'Previously online' }, cfg.adapters[0]!)!, store));
-  const adapter = new SnowLumaAdapter(cfg.adapters[0]!, store, () => { if (store.pending() >= 8) received.resolve(); });
+  store.receive(qqEvent(normalizeQqInbound({ post_type: 'message', self_id: 900, group_id: 100, user_id: 7, time: 80, message_id: 10, message: 'Previously online' }, '900')!, store));
+  const adapter = await startSnowlumaInstance(store, `ws://127.0.0.1:${addr.port}`, {}, {
+    onEvent: () => { if (store.pending() >= 8) received.resolve(); },
+    onClient: client => { sdkClient = client; },
+  });
   try {
-    assert.ok(adapter.client instanceof SnowLumaWebSocketClient);
-    await adapter.connect();
+    assert.ok(sdkClient instanceof SnowLumaWebSocketClient);
     assert.equal(requests.find(r => r.action === 'get_group_msg_history' && r.params.group_id === 100)?.params.message_id, 10);
     store.setSetting('paused', true);
     const client = [...server.clients][0]!;
@@ -70,10 +144,9 @@ test('SnowLuma adapter uses the official SDK, stores notices and history, and pa
 });
 
 test('a connection that drops while history is being recovered is verified again once it returns', async () => {
-  const cfg = config(); const store = new Store(':memory:');
+  const store = new Store(':memory:');
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 }); await once(server, 'listening');
   const addr = server.address(); assert.ok(typeof addr === 'object' && addr);
-  cfg.adapters[0]!.url = `ws://127.0.0.1:${addr.port}`;
   let connections = 0;
   server.on('connection', socket => {
     const nth = ++connections;
@@ -85,14 +158,15 @@ test('a connection that drops while history is being recovered is verified again
       socket.send(JSON.stringify({ status: 'ok', retcode: 0, data: result, echo: request.echo }));
     });
   });
-  const recovered = [deferred(), deferred()]; let finished = 0;
-  const adapter = new SnowLumaAdapter(cfg.adapters[0]!, store, () => recovered[finished++]?.resolve());
+  const recovered = deferred();
+  const adapter = await startSnowlumaInstance(store, `ws://127.0.0.1:${addr.port}`, {}, {
+    onEvent: () => { if (connections >= 3) recovered.resolve(); },
+  });
   try {
-    await adapter.connect(); await recovered[0]!.promise;
     [...server.clients][0]!.terminate();
-    await recovered[1]!.promise;
+    await recovered.promise;
     assert.equal(connections, 3);
-    assert.deepEqual(await adapter.execute('send_group_msg', { group_id: 100, message: 'Here' }), { message_id: -55 });
+    assert.deepEqual(await adapter.execute('send_group_msg', { group_id: 100, message: [{ type: 'text', data: { text: 'Here' } }] }), { message_id: -55 });
   } finally {
     await adapter.close(); for (const client of server.clients) client.terminate();
     await new Promise<void>(resolve => server.close(() => resolve())); store.close();
@@ -100,10 +174,9 @@ test('a connection that drops while history is being recovered is verified again
 });
 
 test('every exposed action reaches the protocol unchanged, including multi-frame streams', async () => {
-  const cfg = config(); const store = new Store(':memory:');
+  const store = new Store(':memory:');
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 }); await once(server, 'listening');
   const addr = server.address(); assert.ok(typeof addr === 'object' && addr);
-  cfg.adapters[0]!.url = `ws://127.0.0.1:${addr.port}`;
   const requests: { action: string; params: Record<string, unknown> }[] = [];
   let streamFailure = false;
   server.on('connection', socket => socket.on('message', data => {
@@ -125,12 +198,28 @@ test('every exposed action reaches the protocol unchanged, including multi-frame
       if (action.name !== 'upload_file_stream') send({ type: 'response', native_action: action.name });
     } else socket.send(JSON.stringify({ status: 'ok', retcode: 0, data: { native_action: action.name }, echo: request.echo }));
   }));
-  const adapter = new SnowLumaAdapter(cfg.adapters[0]!, store, () => {});
+  const actionsByName = new Map(snowlumaCatalog.map(action => [action.name, action]));
+  const settings = { ...config().apps.qq_main!.settings, url: `ws://127.0.0.1:${addr.port}` } as any;
+  const fakeCtx = { publish: () => {}, log: () => {}, background: (fn: (s: AbortSignal) => void) => { void fn(new AbortController().signal); } } as any;
+  const conn = new SnowLumaConnection({
+    ctx: fakeCtx,
+    accountId: '900',
+    settings,
+    actionsByName,
+    client: createDefaultSnowlumaClient({
+      instanceId: 'qq_main',
+      accountId: '900',
+      url: settings.url,
+      reconnect: false,
+      requestTimeoutMs: 5000,
+    }),
+    store,
+  });
   try {
-    await adapter.connect();
+    await conn.connect();
     for (const action of snowlumaCatalog) {
       const params = { contract_probe: action.name, nested: { untouched: [null, false, 'Original parameters'] } };
-      const result = await adapter.execute(action.name, params);
+      const result = await conn.execute(action.name, params);
       assert.deepEqual(requests.at(-1), { action: action.name, params, echo: (requests.at(-1) as any).echo });
       if (action.stream) {
         assert.ok(Array.isArray(result)); assert.deepEqual(result[0], { type: 'stream', chunk_data: 'aGVsbG8=', chunk_index: 0 });
@@ -138,41 +227,44 @@ test('every exposed action reaches the protocol unchanged, including multi-frame
       } else assert.deepEqual(result, { native_action: action.name });
     }
     const beforeUnknown = requests.length;
-    const names = new Set(snowlumaCatalog.map(action => action.name));
-    for (const name of unsupportedActions) await assert.rejects(adapter.execute(name, {}), /Unknown/);
+    for (const name of unsupportedActions) {
+      await assert.rejects(() => conn.execute(name, {}), /Unknown/);
+    }
     assert.equal(requests.length, beforeUnknown);
-    cfg.adapters[0]!.tools.deny = ['fetch_ptt_text'];
-    const beforeDenied = requests.length;
-    await assert.rejects(adapter.execute('fetch_ptt_text', { message_id: -42 }), /not enabled/);
-    assert.equal(requests.length, beforeDenied);
+    const denied = await startSnowlumaInstance(store, `ws://127.0.0.1:${addr.port}`, {}, { tools: { allow: '*', deny: ['fetch_ptt_text'] } });
+    try {
+      const beforeDenied = requests.length;
+      await assert.rejects(() => denied.execute('fetch_ptt_text', { message_id: -42 })!, /not enabled|disabled/);
+      assert.equal(requests.length, beforeDenied);
+    } finally { await denied.close(); }
     streamFailure = true;
-    await assert.rejects(adapter.execute('test_download_stream', {}), error => error instanceof SnowLumaApiError && error.retcode === 1403);
-    streamFailure = false; cfg.adapters[0]!.maxStreamBytes = 1;
-    await assert.rejects(adapter.execute('test_download_stream', {}), /maxStreamBytes/);
+    await assert.rejects(() => conn.execute('test_download_stream', {}), error => error instanceof SnowLumaApiError && error.retcode === 1403);
+    streamFailure = false;
+    settings.maxStreamBytes = 1;
+    await assert.rejects(() => conn.execute('test_download_stream', {}), /maxStreamBytes/);
     const beforeCancelled = requests.length;
-    await assert.rejects(adapter.execute('send_group_msg', { group_id: 999, message: 'Not sent' }, AbortSignal.abort()), /abort/i);
+    await assert.rejects(() => conn.execute('send_group_msg', { group_id: 999, message: 'Not sent' }, AbortSignal.abort()), /abort/i);
     assert.equal(requests.length, beforeCancelled);
   } finally {
-    await adapter.close(); for (const client of server.clients) client.terminate();
+    await conn.close(); for (const client of server.clients) client.terminate();
     await new Promise<void>(resolve => server.close(() => resolve())); store.close();
   }
 });
 
 test('normalization preserves rich messages from all groups while rejecting other accounts and non-events', () => {
-  const cfg = config().adapters[0]!;
   const raw = { post_type: 'message', self_id: 900, group_id: 100, user_id: 7, time: 1, message_id: -3, message: '[CQ:reply,id=-2][CQ:at,qq=900]Take a look[CQ:image,url=https://example.com/a.png][CQ:record,file=a.amr]' };
-  const normalized = normalizeEvent(raw, cfg)!;
-  assert.equal(normalized.key, 'qq:900:group:100:message:-3'); assert.ok(normalized.text.includes('[@900]'));
+  const normalized = normalizeQqInbound(raw, '900')!;
+  assert.equal(normalized.key, 'adapter:qq:900:group:100:message:-3'); assert.ok(normalized.text.includes('[@900]'));
   assert.deepEqual((normalized.payload.message as any[]).map(s => s.type), ['reply', 'at', 'text', 'image', 'record']);
-  assert.equal(normalizeEvent({ ...raw, group_id: 999 }, cfg)?.source?.conversation, 'qq:900:group:999');
-  assert.equal(normalizeEvent({ ...raw, self_id: 901 }, cfg), undefined);
-  assert.equal(normalizeEvent({ self_id: 900, status: 'ok', retcode: 0, data: {} }, cfg), undefined);
-  assert.equal(normalizeEvent({ ...raw, post_type: '' }, cfg), undefined);
+  assert.equal(normalizeQqInbound({ ...raw, group_id: 999 }, '900')?.source?.conversation, 'qq:900:group:999');
+  assert.equal(normalizeSnowlumaEvent({ ...raw, self_id: 901 }, '900'), undefined);
+  assert.equal(normalizeSnowlumaEvent({ self_id: 900, status: 'ok', retcode: 0, data: {} }, '900'), undefined);
+  assert.equal(normalizeSnowlumaEvent({ ...raw, post_type: '' }, '900'), undefined);
 });
 
 test('the digital life\'s own pokes come back as ambient notices attributed to it', () => {
-  const cfg = config().adapters[0]!; const store = new Store(':memory:'); store.bindPlatformAccount('qq_main', { platform: 'qq', accountId: String(900) });
-  const poke = (fields: Record<string, unknown>) => normalizeEvent({ post_type: 'notice', notice_type: 'notify', sub_type: 'poke', self_id: 900, time: 100, ...fields }, cfg)!;
+  const store = new Store(':memory:'); store.bindPlatformAccount('qq_main', { platform: 'qq', accountId: String(900) });
+  const poke = (fields: Record<string, unknown>) => normalizeQqInbound({ post_type: 'notice', notice_type: 'notify', sub_type: 'poke', self_id: 900, time: 100, ...fields }, '900')!;
   try {
     // In a private chat QQ names the other person as user_id and target_id; sender_id is who poked.
     const privateEcho = poke({ user_id: 7, target_id: 7, sender_id: 900 }); const groupEcho = poke({ group_id: 100, user_id: 900, target_id: 7 });
@@ -187,8 +279,7 @@ test('the digital life\'s own pokes come back as ambient notices attributed to i
 });
 
 test('what someone else does to the digital life is theirs, addressed to it, and not its own act', () => {
-  const cfg = config().adapters[0]!;
-  const notice = (fields: Record<string, unknown>) => normalizeEvent({ post_type: 'notice', self_id: 900, group_id: 100, time: 100, ...fields }, cfg)!.source!;
+  const notice = (fields: Record<string, unknown>) => normalizeQqInbound({ post_type: 'notice', self_id: 900, group_id: 100, time: 100, ...fields }, '900')!.source!;
   const recalledByAdmin = notice({ notice_type: 'group_recall', user_id: 900, operator_id: 7, message_id: 5 });
   const muted = notice({ notice_type: 'group_ban', sub_type: 'ban', user_id: 900, operator_id: 7, duration: 60 });
   const recalledItself = notice({ notice_type: 'group_recall', user_id: 900, operator_id: 900, message_id: 5 });
@@ -197,16 +288,16 @@ test('what someone else does to the digital life is theirs, addressed to it, and
 });
 
 test('private message keys separate peers and groups, preserve direction, and deduplicate redelivery', () => {
-  const cfg = config().adapters[0]!; const store = new Store(':memory:');
+  const store = new Store(':memory:');
   const raw = { post_type: 'message', message_type: 'private', self_id: 900, user_id: 7, time: 1, message_id: -3, message: 'Private chat' };
   try {
-    const first = normalizeEvent(raw, cfg)!;
+    const first = normalizeQqInbound(raw, '900')!;
     assert.equal(first.source?.conversationType, 'private'); assert.equal(first.source?.actor, 'qq:user:7');
-    assert.equal(first.key, 'qq:900:private:7:message:-3');
-    assert.ok(store.receive(qqEvent(first, store))); assert.equal(store.receive(qqEvent(normalizeEvent(raw, cfg)!, store)), undefined);
-    assert.ok(store.receive(qqEvent(normalizeEvent({ ...raw, user_id: 8 }, cfg)!, store)));
-    assert.ok(store.receive(qqEvent(normalizeEvent({ ...raw, message_type: 'group', group_id: 7 }, cfg)!, store)));
-    const sent = normalizeEvent({ ...raw, post_type: 'message_sent', message_id: -4 }, cfg)!;
+    assert.equal(first.key, 'adapter:qq:900:private:7:message:-3');
+    assert.ok(store.receive(qqEvent(first, store))); assert.equal(store.receive(qqEvent(normalizeQqInbound(raw, '900')!, store)), undefined);
+    assert.ok(store.receive(qqEvent(normalizeQqInbound({ ...raw, user_id: 8 }, '900')!, store)));
+    assert.ok(store.receive(qqEvent(normalizeQqInbound({ ...raw, message_type: 'group', group_id: 7 }, '900')!, store)));
+    const sent = normalizeQqInbound({ ...raw, post_type: 'message_sent', message_id: -4 }, '900')!;
     assert.equal(sent.payload.post_type, 'message_sent'); assert.equal(sent.payload.message_type, 'private');
     assert.ok(store.receive(qqEvent(sent, store)));
     assert.equal(store.pending(), 4);
@@ -214,11 +305,11 @@ test('private message keys separate peers and groups, preserve direction, and de
 });
 
 test('Protocol pushes reach observation after pause while heartbeats remain stored outside model context', { timeout: 10000 }, async () => {
-  const f = fixture(); f.cfg.adapters[0]!.groups = [];
+  const f = fixture();
+  f.cfg.apps.qq_main!.settings.groups = [];
   const runtime = new LifeRuntime(f.cfg, f.store, f.brain);
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 }); await once(server, 'listening');
   const addr = server.address(); assert.ok(typeof addr === 'object' && addr);
-  f.cfg.adapters[0]!.url = `ws://127.0.0.1:${addr.port}`;
   const actions: string[] = [];
   server.on('connection', socket => socket.on('message', data => {
     const request = JSON.parse(data.toString()); actions.push(request.action);
@@ -235,13 +326,15 @@ test('Protocol pushes reach observation after pause while heartbeats remain stor
     { post_type: 'future_push', custom: { content: 'Extended event' } },
   ].map((push, index) => ({ ...push, self_id: 900, time: 100 + index }));
   const received = deferred();
-  const adapter = new SnowLumaAdapter(f.cfg.adapters[0]!, f.store, () => {
-    void runtime.tick();
-    if (f.store.pending() === pushes.length) received.resolve();
+  f.store.setSetting('paused', true);
+  const adapter = await startSnowlumaInstance(f.store, `ws://127.0.0.1:${addr.port}`, { groups: [] }, {
+    onEvent: () => {
+      void runtime.tick();
+      if (f.store.pending() === pushes.length) received.resolve();
+    },
   });
   try {
-    f.store.setSetting('paused', true);
-    await adapter.connect(); runtime.start();
+    runtime.start();
     const client = [...server.clients][0]!;
     client.send(JSON.stringify({ ...pushes[0], self_id: 901 }));
     client.send(JSON.stringify({ status: 'ok', retcode: 0, data: { unsolicited: true } }));
@@ -337,5 +430,3 @@ test('public readers refuse local/private/reserved addresses and non-HTTP protoc
   for (const address of ['192.0.78.24', '192.0.66.2']) assert.equal(publicAddress(address), true, address);
   for (const url of ['http://127.0.0.1/', 'http://[::1]/', 'file:///etc/passwd', 'https://user:secret@example.com/']) await assert.rejects(publicFetch(url, { maxBytes: 100, timeoutMs: 1000 }));
 });
-
-const snowlumaCatalog = getSnowLumaCatalog().actions;

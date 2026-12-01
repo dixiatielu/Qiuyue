@@ -62,13 +62,6 @@
     "people": 8,
     "recordLines": 200
   },
-  "web": {
-    "enabled": true,
-    "searchUrl": "https://api.deepseek.com/v1/tools/search",
-    "searchKeyEnv": "DEEPSEEK_API_KEY",
-    "timeoutMs": 15000,
-    "maxBytes": 2000000
-  },
   "embedding": {
     "enabled": false,
     "baseUrl": "https://api.openai.com/v1",
@@ -81,13 +74,6 @@
     "stickerLimit": 3,
     "timeoutMs": 15000,
     "selfNames": []
-  },
-  "drawing": {
-    "enabled": false,
-    "baseUrl": "https://api.openai.com/v1",
-    "model": "REPLACE_WITH_AN_IMAGE_MODEL",
-    "apiKeyEnv": "MODEL_API_KEY",
-    "timeoutMs": 300000
   },
   "compaction": {
     "keepRecentTokens": 12000,
@@ -102,21 +88,92 @@
     "tokenEnv": "WEBUI_TOKEN",
     "service": null
   },
-  "adapters": [
-    {
-      "url": "ws://127.0.0.1:3001",
+  "appsDirectory": "apps",
+  "appsDataDirectory": "data/apps",
+  "appReloadTimeoutMs": 120000,
+  "apps": {
+    "qq_main": {
+      "app": "snowluma",
+      "accountId": "123456789",
       "tokenEnv": "SNOWLUMA_TOKEN",
-      "groups": [
-        123456789
-      ],
       "tools": {
         "allow": "*",
         "deny": []
       },
-      "maxStreamBytes": 32000000,
-      "id": "qq_main",
-      "driver": "snowluma",
-      "accountId": "123456789"
+      "settings": {
+        "url": "ws://127.0.0.1:3001",
+        "groups": [
+          123456789
+        ],
+        "maxStreamBytes": 32000000,
+        "features": {
+          "stickers": true,
+          "faces": true,
+          "qzoneShare": true
+        }
+      }
+    },
+    "telegram_main": {
+      "app": "telegram",
+      "enabled": false,
+      "accountId": "1000000002",
+      "tokenEnv": "TELEGRAM_BOT_TOKEN",
+      "tools": {
+        "allow": "*",
+        "deny": []
+      },
+      "settings": {
+        "receive": "polling",
+        "maxFileBytes": 50000000
+      }
+    },
+    "discord_main": {
+      "app": "discord",
+      "enabled": false,
+      "accountId": "1234567890123456789",
+      "tokenEnv": "DISCORD_BOT_TOKEN",
+      "tools": {
+        "allow": "*",
+        "deny": [
+          "bulkDeleteMessages",
+          "modifyChannel",
+          "createWebhook"
+        ]
+      },
+      "settings": {
+        "intents": 65025,
+        "allowGuildIds": []
+      }
+    },
+    "drawing": {
+      "app": "drawing",
+      "enabled": false,
+      "tokenEnv": "MODEL_API_KEY",
+      "settings": {
+        "baseUrl": "https://api.openai.com/v1",
+        "model": "REPLACE_WITH_AN_IMAGE_MODEL",
+        "timeoutMs": 300000,
+        "dir": "data/drawings"
+      }
+    },
+    "gallery": true,
+    "web-reader": {
+      "app": "web-reader",
+      "enabled": true,
+      "settings": {
+        "timeoutMs": 15000,
+        "maxBytes": 2000000
+      }
+    },
+    "web-search": {
+      "app": "web-search",
+      "enabled": true,
+      "tokenEnv": "DEEPSEEK_API_KEY",
+      "settings": {
+        "searchUrl": "https://api.deepseek.com/v1/tools/search",
+        "timeoutMs": 15000,
+        "maxBytes": 2000000
+      }
     }
-  ]
+  }
 }

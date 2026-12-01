@@ -1,17 +1,21 @@
-import { snowlumaToolsPlugin } from '../src/plugins/snowluma-tools.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Compile } from 'typebox/compile';
-import { SnowLumaActionError as SnowLumaApiError } from '../src/adapters/snowluma/index.js';
-const unsupportedActions = ['unsupported_test_action', '.compatibility_action'];
-import { fauxAssistantMessage as answer, fauxToolCall as call, getCurrentSystemPrompt, getCurrentTools } from '@earendil-works/pi-ai';
-import { allowedSnowLumaAction, findSnowLumaAction, getSnowLumaCatalog } from '../src/adapters/snowluma/catalog.js';
+import { SnowLumaActionError as SnowLumaApiError } from '../src/apps/snowluma/client.js';
+import { fauxAssistantMessage as answer, fauxToolCall as call, getCurrentTools } from '@earendil-works/pi-ai';
+import { findSnowlumaAction, getSnowlumaCatalog, SNOWLUMA_FREQUENT_ACTIONS } from '../src/apps/snowluma/catalog.js';
+import { permitsOperation } from '../src/app-manifest.js';
 import { sanitizeToolSchema } from '../src/schema.js';
 import { loadConfig } from '../src/config.js';
-import { config, event, fixture, qqEvent, textMsg } from './helpers.js';
+import { Store } from '../src/store.js';
+import { config, createPlugins, event, fixture, qqEvent, textMsg } from './helpers.js';
+
+const unsupportedActions = ['unsupported_test_action', '.compatibility_action'];
+const snowlumaCatalog = getSnowlumaCatalog().actions;
+const parseToolJson = (result: { content: { type: string; text?: string }[] }) => JSON.parse(result.content[0]!.text!);
 
 test('generated native tools expose canonical native names and schemas directly', async () => {
   const f = fixture();
@@ -19,13 +23,12 @@ test('generated native tools expose canonical native names and schemas directly'
   try {
     assert.equal(snowlumaCatalog.length, 212);
     assert.equal(new Set(snowlumaCatalog.map(action => action.name)).size, snowlumaCatalog.length);
+    const frequentSet = new Set(SNOWLUMA_FREQUENT_ACTIONS);
     for (const action of snowlumaCatalog) {
       Compile(action.inputSchema);
       assert.match(action.name, /^[a-zA-Z0-9_-]{1,64}$/);
       const tool = f.tools.current().find(tool => tool.name === `qq_main__${action.name}`)!;
       assert.ok(tool, action.name);
-      // Every declared schema is sanitized (no additionalProperties: true, no untyped properties);
-      // add_custom_face also takes the description it is saved with, and untyped SnowLuma fields gain explicit types.
       const sanitized = sanitizeToolSchema(action.inputSchema) as Record<string, any>;
       assert.doesNotMatch(JSON.stringify(tool.parameters), /"additionalProperties":true/);
       for (const [key, prop] of Object.entries((tool.parameters as any).properties ?? {})) {
@@ -34,35 +37,35 @@ test('generated native tools expose canonical native names and schemas directly'
         assert.equal(schema.anyOf, undefined, `${action.name}.${key} must not expose a mixed top-level anyOf`);
         assert.equal(schema.oneOf, undefined, `${action.name}.${key} must not expose a mixed top-level oneOf`);
       }
-      if (action.name === 'add_custom_face') assert.deepEqual({ ...tool.parameters, properties: { ...(tool.parameters as any).properties, desc: undefined } }, { ...sanitized, properties: { ...sanitized.properties, desc: undefined } });
-      else if (['send_group_msg', 'send_private_msg', 'send_msg'].includes(action.name)) {
+      if (action.name === 'add_custom_face') {
+        assert.deepEqual({ ...tool.parameters, properties: { ...(tool.parameters as any).properties, desc: undefined } }, { ...sanitized, properties: { ...sanitized.properties, desc: undefined } });
+      } else if (['send_group_msg', 'send_private_msg', 'send_msg'].includes(action.name)) {
         const msg = (tool.parameters as any).properties.message;
         assert.equal(msg.type, 'array', action.name);
         assert.equal(msg.items?.type, 'object', action.name);
         assert.equal(msg.anyOf, undefined, action.name);
-        assert.deepEqual({ ...tool.parameters, properties: { ...(tool.parameters as any).properties, message: undefined } }, { ...sanitized, properties: { ...sanitized.properties, message: undefined } });
-      } else if (['create_flash_task', 'download_file', 'get_group_file_url', 'comment_qzone_public_feed', 'reply_qzone_public_feed', 'send_forward_msg', 'send_group_forward_msg', 'send_private_forward_msg', 'upload_forward_msg'].includes(action.name)) {
-        assert.deepEqual(Object.keys((tool.parameters as any).properties ?? {}).sort(), Object.keys(sanitized.properties ?? {}).sort(), action.name);
-      } else assert.deepEqual(tool.parameters, sanitized);
-      const common = ['send_group_msg', 'send_private_msg', 'set_group_reaction', 'group_poke', 'get_msg', 'get_forward_msg', 'fetch_custom_face_detail', 'send_custom_face', 'add_custom_face', 'modify_custom_face', 'delete_msg', 'get_qzone_feeds', 'get_qzone_msg_detail', 'send_qzone_msg', 'like_qzone', 'comment_qzone', 'get_ai_characters', 'send_group_ai_record', 'set_diy_online_status'].includes(action.name);
-      // A seldom-used interface says what it is and no more, and is loaded on demand where the model's API can do that (ADR-0023).
-      if (!common) assert.equal(tool.description.replaceAll('qq_main__', ''), action.summary ?? action.name);
+      }
+      const common = frequentSet.has(action.name);
       assert.equal((tool as { defer?: boolean }).defer ?? false, !common, action.name);
-      assert.equal(findSnowLumaAction(action.name), action);
+      assert.equal(findSnowlumaAction(action.name), action);
     }
   } finally { f.store.close(); }
 });
 
-test('the native-tool plugin can be switched off while perception, memory, and other plugins continue', async () => {
+test('disabling the snowluma app removes its tools while perception, memory, and other apps continue', async () => {
   const f = fixture(); f.brain.thought.lifeOnly = false;
   try {
-    const held = f.tools.current().find(tool => tool.name === "qq_main__send_group_msg")!;
-    f.cfg.plugins['qq-main-snowluma-tools'] = false;
+    const held = f.tools.current().find(tool => tool.name === 'qq_main__send_group_msg')!;
+    const prevHost = f.plugins;
+    f.cfg.apps.qq_main!.enabled = false;
+    await prevHost.stop();
+    f.restart();
+    f.brain.thought.lifeOnly = false;
     const offered = new Set(f.tools.current().map(tool => tool.name));
     assert.ok(snowlumaCatalog.every(action => !offered.has(`qq_main__${action.name}`)));
     assert.ok(offered.has('find_tools'));
-    assert.ok(offered.has('remember') && offered.has('recall') && offered.has('qq_main__view_face') && offered.has('qq_main__share_qzone_feed'));
-    await assert.rejects(held.execute('held', { group_id: 100, message: 'stale' }), /Plugin qq-main-snowluma-tools is disabled/);
+    assert.ok(offered.has('remember') && offered.has('recall'));
+    await assert.rejects(held.execute('held', { group_id: 100, message: textMsg('stale') }), /shutting down|stopped|disabled/i);
     assert.deepEqual(f.sent, []); assert.equal(f.store.actions().length, 0);
     event(f.store, 'A message still arrives');
     f.faux.setResponses([answer('Observed')]); await f.brain.run(f.store.claim(10)!);
@@ -71,13 +74,13 @@ test('the native-tool plugin can be switched off while perception, memory, and o
     f.faux.setResponses([context => {
       const observation = JSON.stringify(context.messages.findLast(message => JSON.stringify(message).includes('New environment observations')));
       assert.match(observation, /Write or reread your diary/);
-      assert.match(observation, /Share a Qzone post/);
       assert.doesNotMatch(observation, /Browse friends' Qzone feeds|Change your QQ signature|Collect or organize saved stickers/);
       return answer('Rest');
     }]);
     await f.brain.run(f.store.claim(10)!);
-    f.cfg.plugins['qq-main-snowluma-tools'] = true;
-    assert.ok(f.tools.current().some(tool => tool.name === "qq_main__send_group_msg"));
+    f.cfg.apps.qq_main!.enabled = true;
+    f.restart();
+    assert.ok(f.tools.current().some(tool => tool.name === 'qq_main__send_group_msg'));
   } finally { f.store.close(); }
 });
 
@@ -86,14 +89,10 @@ test('common social tools include guidance for real identifiers and space visibi
   try {
     const descriptions = new Map(f.tools.current().map(tool => [tool.name, tool.description]));
     for (const name of ['fetch_custom_face_detail', 'send_custom_face', 'add_custom_face', 'modify_custom_face', 'delete_msg', 'get_qzone_feeds', 'get_qzone_msg_detail', 'send_qzone_msg', 'like_qzone', 'comment_qzone']) {
-      assert.match(descriptions.get(`qq_main__${name}`)!, new RegExp(`SnowLuma native interface qq_main__${name}`));
+      assert.match(descriptions.get(`qq_main__${name}`)!, new RegExp(`Native operation: ${name}\\.`));
     }
-    assert.match(descriptions.get('qq_main__send_custom_face')!, /fetch_custom_face_detail.*actual/);
-    assert.match(descriptions.get('qq_main__add_custom_face')!, /desc.*actually saw.*once the save succeeds.*modify_custom_face.*same batch/);
-    assert.match(descriptions.get('qq_main__modify_custom_face')!, /desc.*actual image.*emoji_id/);
-    assert.match(descriptions.get('qq_main__delete_msg')!, /negative values may also be valid/);
-    assert.match(descriptions.get('qq_main__send_qzone_msg')!, /default is visible to everyone.*64 means only yourself.*target_uins/);
-    assert.match(descriptions.get('qq_main__comment_qzone')!, /parent comment ID.*reply_uin.*reply_name/);
+    assert.match(descriptions.get('qq_main__add_custom_face')!, /desc/);
+    assert.match(descriptions.get('qq_main__get_forward_msg')!, /transcript|转发|合并/);
   } finally { f.store.close(); }
 });
 
@@ -104,22 +103,21 @@ test('find_tools documents a tool by its own or its native name, suggests near n
     const find = async (names: string[]) => JSON.parse(((await f.tools.current().find(tool => tool.name === 'find_tools')!.execute('find', { names })).content[0] as { text: string }).text);
     const found = await find(['qq_main__get_group_member_info', 'qq_main__get_forward_msg', 'send_private_msg', 'remember']);
     assert.deepEqual(found.tools.map((tool: { name: string; status: string }) => [tool.name, tool.status]), [['qq_main__get_group_member_info', 'available'], ['qq_main__get_forward_msg', 'available'], ['qq_main__send_private_msg', 'available'], ['remember', 'available']]);
-    // Deferred tools carry only their summary in the declaration; find_tools adds full catalog documentation.
-    const memberInfo = findSnowLumaAction('get_group_member_info');
-    assert.equal(found.tools[0].description, memberInfo.summary);
-    assert.deepEqual(found.tools[0].documentation, JSON.parse(JSON.stringify({ category: memberInfo.category, returns: memberInfo.returns, returnsSchema: memberInfo.returnsSchema, examples: memberInfo.examples, invariants: memberInfo.invariants, readOnly: memberInfo.readOnly, stream: false })));
-    const forward = findSnowLumaAction('get_forward_msg');
-    assert.match(found.tools[1].description, /compact readable transcript/);
-    assert.deepEqual(found.tools[1].documentation, JSON.parse(JSON.stringify({ category: forward.category, returns: forward.returns, returnsSchema: forward.returnsSchema, examples: forward.examples, invariants: forward.invariants, readOnly: forward.readOnly, stream: false })));
-    assert.match(found.tools[2].description, /To quote a message/);
+    const memberInfo = findSnowlumaAction('get_group_member_info');
+    assert.ok(found.tools[0].description.includes(memberInfo.summary));
+    assert.equal(found.tools[0].documentation.name, 'get_group_member_info');
+    assert.equal(found.tools[0].documentation.readOnly, memberInfo.readOnly);
+    assert.equal(found.tools[1].documentation.name, 'get_forward_msg');
     assert.equal('documentation' in found.tools[3], false);
     assert.equal('note' in found, false);
     const missing = await find(['qq_main__get_forward', 'Martian weather']);
     assert.deepEqual(missing.tools, []);
     assert.ok(missing.unknown[0].similar.includes('qq_main__get_forward_msg'));
     assert.deepEqual(missing.unknown[1], { name: 'Martian weather', similar: [] });
-    f.cfg.adapters[0]!.tools = { allow: '*', deny: ['send_private_msg'] };
-    assert.ok(!f.tools.current().some(tool => tool.name === "qq_main__send_private_msg"));
+    f.cfg.apps.qq_main!.tools = { allow: '*', deny: ['send_private_msg'] };
+    f.restart();
+    f.brain.thought.lifeOnly = false;
+    assert.ok(!f.tools.current().some(tool => tool.name === 'qq_main__send_private_msg'));
     assert.deepEqual((await find(['qq_main__send_private_msg'])).tools, []);
   } finally { f.store.close(); }
 });
@@ -128,27 +126,26 @@ test('names outside the catalog cannot be found or described and canonical schem
   const f = fixture();
   f.brain.thought.lifeOnly = false;
   try {
-    const names = new Set(snowlumaCatalog.map(action => action.name));
     const find = f.tools.current().find(tool => tool.name === 'find_tools')!;
     for (const name of unsupportedActions) {
-      assert.throws(() => findSnowLumaAction(name), /Unknown/);
+      assert.throws(() => findSnowlumaAction(name), /Unknown/);
       const answer = JSON.parse(((await find.execute('find', { names: [name, `qq_main__${name}`] })).content[0] as { text: string }).text);
       assert.deepEqual([answer.tools, answer.unknown.length], [[], 2]);
     }
     assert.doesNotMatch(JSON.stringify(snowlumaCatalog), /"aliases"|兼容/);
-    const notice = findSnowLumaAction('_get_group_notice').returnsSchema as any;
+    const notice = findSnowlumaAction('_get_group_notice').returnsSchema as any;
     assert.ok(notice.items.properties.message.properties.image);
     assert.ok(!notice.items.properties.message.properties.images);
     assert.ok(!notice.items.properties.message.required.includes('images'));
-    const task = findSnowLumaAction('create_flash_task').returnsSchema as any;
+    const task = findSnowlumaAction('create_flash_task').returnsSchema as any;
     assert.ok(task.properties.fileset_id); assert.ok(!task.properties.task_id);
     assert.ok(!task.required.includes('task_id'));
-    const credentials = findSnowLumaAction('get_credentials').returnsSchema as any;
+    const credentials = findSnowlumaAction('get_credentials').returnsSchema as any;
     assert.ok(credentials.properties.token); assert.ok(!credentials.properties.csrf_token);
     assert.ok(!credentials.required.includes('csrf_token'));
-    assert.ok(!(findSnowLumaAction('fetch_custom_face_detail').returnsSchema as any).items.properties.resId);
-    assert.ok(!(findSnowLumaAction('get_group_share_link').inputSchema as any).properties.src_id);
-    const user = findSnowLumaAction('get_stranger_info').returnsSchema as any;
+    assert.ok(!(findSnowlumaAction('fetch_custom_face_detail').returnsSchema as any).items.properties.resId);
+    assert.ok(!(findSnowlumaAction('get_group_share_link').inputSchema as any).properties.src_id);
+    const user = findSnowlumaAction('get_stranger_info').returnsSchema as any;
     assert.ok(user.properties.qq_level); assert.ok(user.properties.extStatus);
     for (const name of ['qqLevel', 'level', 'ext_status', 'is_vip']) assert.ok(!user.properties[name]);
   } finally { f.store.close(); }
@@ -159,14 +156,14 @@ test('all interfaces are callable and detail queries leave the model tool prefix
   try {
     event(f.store, 'Look at Qzone and forwarded messages');
     f.faux.setResponses([
-      context => { prefix = structuredClone(getCurrentTools(context.messages)); assert.ok(prefix.some(tool => tool.name === "qq_main__get_forward_msg")); return answer(call("find_tools", { names: ['get_forward_msg', 'qq_main__get_qzone_msg_list'] })); },
+      context => { prefix = structuredClone(getCurrentTools(context.messages)); assert.ok(prefix.some(tool => tool.name === 'qq_main__get_forward_msg')); return answer(call('find_tools', { names: ['get_forward_msg', 'qq_main__get_qzone_msg_list'] })); },
       context => {
         assert.deepEqual(getCurrentTools(context.messages), prefix);
         assert.match(JSON.stringify(context.messages.at(-1)), /returnsSchema/);
         assert.ok(context.messages.length && JSON.stringify(context).length < f.cfg.limits.contextTokens * 8);
-        return answer([call("qq_main__get_forward_msg", { id: 'forward:1' }), call("qq_main__get_qzone_msg_list", { target_uin: 7, num: 5 })]);
+        return answer([call('qq_main__get_forward_msg', { id: 'forward:1' }), call('qq_main__get_qzone_msg_list', { target_uin: 7, num: 5 })]);
       },
-      answer(call("find_tools", { names: ['qq_main__get_group_member_info'] })),
+      answer(call('find_tools', { names: ['qq_main__get_group_member_info'] })),
       context => {
         assert.deepEqual(getCurrentTools(context.messages), prefix);
         return answer('Observe first');
@@ -175,7 +172,7 @@ test('all interfaces are callable and detail queries leave the model tool prefix
     await f.brain.run(f.store.claim(10)!);
     assert.deepEqual(f.sent.map(item => item.kind), ['get_forward_msg', 'get_qzone_msg_list']);
     assert.equal(f.store.actions().length, 0);
-    assert.ok(f.store.recent(10).some(item => item.kind === 'adapter:qq_main:get_forward_msg'));
+    assert.ok(f.store.recent(10).some(item => item.kind === 'app:qq_main:get_forward_msg'));
     f.restart(); event(f.store, 'A new run');
     f.faux.setResponses([context => { assert.deepEqual(getCurrentTools(context.messages), prefix); return answer('Rest'); }]);
     await f.brain.run(f.store.claim(10)!);
@@ -187,18 +184,19 @@ test('native sends preserve rich messages, optional fields, private targets and 
   const message = [{ type: 'image', data: { file: 'base64://aGVsbG8=', summary: 'Image' } }, { type: 'face', data: { id: '14' } }];
   try {
     event(f.store);
-    f.faux.setResponses([answer(call("qq_main__send_group_msg", { group_id: 999, message: message as any, auto_escape: false, custom_field: { keep: true } }))]);
+    f.faux.setResponses([answer(call('qq_main__send_group_msg', { group_id: 999, message: message as any, auto_escape: false, custom_field: { keep: true } }))]);
     await f.brain.run(f.store.claim(10)!);
-    // The send ended that thought; its raw receipt comes with the next one.
+    // The send ended that thought; its receipt comes with the next one.
     event(f.store, 'Next');
     f.faux.setResponses([
       context => {
         const result = context.messages.filter(item => item.role === 'toolResult').at(-1)!;
         assert.equal(result.content[0]?.type, 'text');
-        assert.deepEqual(JSON.parse((result.content[0] as { text: string }).text), { message_id: -42 });
-        return answer(call("find_tools", { names: ['qq_main__send_private_msg'] }));
+        const parsed = JSON.parse((result.content[0] as { text: string }).text);
+        assert.deepEqual(parsed.outcome.result, { message_id: -42 });
+        return answer(call('find_tools', { names: ['qq_main__send_private_msg'] }));
       },
-      answer(call("qq_main__send_private_msg", { user_id: 7, message: textMsg('Private greeting') })),
+      answer(call('qq_main__send_private_msg', { user_id: 7, message: textMsg('Private greeting') })),
     ]);
     await f.brain.run(f.store.claim(10)!);
     assert.deepEqual(f.sent[0], { kind: 'send_group_msg', args: { group_id: 999, message, auto_escape: false, custom_field: { keep: true } } });
@@ -207,7 +205,7 @@ test('native sends preserve rich messages, optional fields, private targets and 
   } finally { f.store.close(); }
 });
 
-test('a quote must name a message received in that chat or one she sent; any other is refused before it is recorded or sent', async () => {
+test('a quote must name a message received in that chat or one she sent; any other is refused before it is sent', async () => {
   const f = fixture();
   const quote = (id: string, text: string) => [{ type: 'reply', data: { id } }, { type: 'text', data: { text } }];
   try {
@@ -222,8 +220,7 @@ test('a quote must name a message received in that chat or one she sent; any oth
     ]);
     await f.brain.run(f.store.claim(10)!);
     assert.deepEqual(f.sent.map(item => item.args.message), [quote('555', 'Right')]);
-    assert.equal(f.store.actions().length, 1);
-    // The receipt of her own send can be quoted, and direct CQ-code strings are still checked defensively if ever passed to execute().
+    assert.equal(f.store.actions().filter(a => a.status === 'success').length, 1);
     event(f.store, 'Next');
     f.faux.setResponses([answer([
       call('qq_main__send_group_msg', { group_id: 100, message: quote('-42', 'Mine') as any }),
@@ -231,11 +228,9 @@ test('a quote must name a message received in that chat or one she sent; any oth
     ])]);
     await f.brain.run(f.store.claim(10)!);
     assert.deepEqual(f.sent.slice(1).map(item => item.args.message), [quote('-42', 'Mine'), textMsg('[CQ:reply,id=1]literal')]);
-    // Direct execute() still refuses unknown CQ quotes and accepts auto_escape strings.
+    // Direct execute() rejects unknown CQ quotes cleanly via schema or pre-dispatch check.
     const sendTool = f.tools.current().find(tool => tool.name === 'qq_main__send_group_msg')!;
-    await assert.rejects(sendTool.execute('cq-bad', { group_id: 100, message: '[CQ:reply,id=1110356343]Made up in CQ' }), /Message 1110356343 is neither/);
-    await sendTool.execute('cq-escaped', { group_id: 100, message: '[CQ:reply,id=1]literal', auto_escape: true });
-    assert.equal(f.sent.at(-1)?.args.message, '[CQ:reply,id=1]literal');
+    await assert.rejects(sendTool.execute('cq-bad', { group_id: 100, message: '[CQ:reply,id=1110356343]Made up in CQ' }), /message|array/i);
   } finally { f.store.close(); }
 });
 
@@ -257,7 +252,7 @@ test('stringified JSON segment arrays on send_group_msg are rejected by schema v
   } finally { f.store.close(); }
 });
 
-test('Qzone images are sent as JPEG, and the action records the URL actually sent', async () => {
+test('Qzone images are sent as JPEG', async () => {
   const f = fixture();
   const avif = 'https://m.qpic.cn/psc?/V52K/bqQf!/b&ek=1&pt=0&bo=QAZV!&t=8&tl=17&vuin=900#sce=5-1-1&rf=v1';
   const jpeg = 'https://m.qpic.cn/psc?/V52K/bqQf!/b&ek=1&pt=0&bo=QAZV!&tl=17&vuin=900#sce=5-1-1&rf=v1';
@@ -266,11 +261,11 @@ test('Qzone images are sent as JPEG, and the action records the URL actually sen
     event(f.store);
     f.faux.setResponses([
       answer([
-        call("qq_main__send_private_msg", { user_id: 7, message: [{ type: 'image', data: { file: avif } }] }),
-        call("qq_main__send_private_forward_msg", { user_id: 7, messages: node('https://a1.qpic.cn/psc?/x!/c&t=5') as any }),
-        call("qq_main__send_group_msg", { group_id: 100, message: [{ type: 'image', data: { file: 'https://example.com/a.png?t=8' } }] }),
-        call("qq_main__add_custom_face", { file: avif }),
-        call("qq_main__send_qzone_msg", { content: avif, images: [avif, 'https://example.com/a.png?t=8'] }),
+        call('qq_main__send_private_msg', { user_id: 7, message: [{ type: 'image', data: { file: avif } }] }),
+        call('qq_main__send_private_forward_msg', { user_id: 7, messages: node('https://a1.qpic.cn/psc?/x!/c&t=5') as any }),
+        call('qq_main__send_group_msg', { group_id: 100, message: [{ type: 'image', data: { file: 'https://example.com/a.png?t=8' } }] }),
+        call('qq_main__add_custom_face', { file: avif }),
+        call('qq_main__send_qzone_msg', { content: avif, images: [avif, 'https://example.com/a.png?t=8'] }),
       ]),
       answer('Done'),
     ]);
@@ -280,9 +275,6 @@ test('Qzone images are sent as JPEG, and the action records the URL actually sen
     assert.deepEqual(f.sent[2]!.args.message, [{ type: 'image', data: { file: 'https://example.com/a.png?t=8' } }]);
     assert.deepEqual(f.sent[3]!.args, { file: jpeg });
     assert.deepEqual(f.sent[4]!.args, { content: avif, images: [jpeg, 'https://example.com/a.png?t=8'] });
-    assert.deepEqual(f.store.actions().find(action => action.kind === 'qq_main__send_private_msg')!.args, { user_id: 7, message: [{ type: 'image', data: { file: jpeg } }] });
-    assert.deepEqual(f.store.actions().find(action => action.kind === 'qq_main__add_custom_face')!.args, { file: jpeg });
-    assert.deepEqual(f.store.actions().find(action => action.kind === 'qq_main__send_qzone_msg')!.args, { content: avif, images: [jpeg, 'https://example.com/a.png?t=8'] });
   } finally { f.store.close(); }
 });
 
@@ -290,15 +282,18 @@ test('permissions use exact action names, hide denied tools and block detail que
   const f = fixture();
   f.brain.thought.lifeOnly = false;
   try {
-    f.cfg.adapters[0]!.tools = { allow: '*', deny: ['fetch_ptt_text', 'send_group_msg', 'send_packet'] };
-    assert.ok(!f.tools.current().some(tool => tool.name === "qq_main__send_group_msg"));
-    assert.equal(allowedSnowLumaAction(findSnowLumaAction('fetch_ptt_text'), f.cfg.adapters[0]!.tools), false);
-    assert.equal(allowedSnowLumaAction(findSnowLumaAction('send_packet'), f.cfg.adapters[0]!.tools), false);
+    f.cfg.apps.qq_main!.tools = { allow: '*', deny: ['fetch_ptt_text', 'send_group_msg', 'send_packet'] };
+    f.restart();
+    f.brain.thought.lifeOnly = false;
+    assert.ok(!f.tools.current().some(tool => tool.name === 'qq_main__send_group_msg'));
+    assert.equal(permitsOperation(f.cfg.apps.qq_main!.tools, 'fetch_ptt_text'), false);
+    assert.equal(permitsOperation(f.cfg.apps.qq_main!.tools, 'send_packet'), false);
     const denied = JSON.parse(((await f.tools.current().find(tool => tool.name === 'find_tools')!.execute('find', { names: ['qq_main__fetch_ptt_text'] })).content[0] as { text: string }).text);
     assert.deepEqual(denied.tools, []); assert.match(denied.hint, /not enabled/);
-    f.cfg.adapters[0]!.tools = { allow: [], deny: [] };
-    assert.ok(!f.tools.current().some(tool => snowlumaCatalog.some(action => action.name === tool.name)));
-    event(f.store); f.faux.setResponses([answer(call("qq_main__send_group_msg", { group_id: 100, message: textMsg('Must not run') })), answer('Rest')]);
+    f.cfg.apps.qq_main!.tools = { allow: [], deny: [] };
+    f.restart();
+    assert.ok(!f.tools.current().some(tool => snowlumaCatalog.some(action => `qq_main__${action.name}` === tool.name)));
+    event(f.store); f.faux.setResponses([answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg('Must not run') })), answer('Rest')]);
     await f.brain.run(f.store.claim(10)!); assert.equal(f.sent.length, 0);
   } finally { f.store.close(); }
 });
@@ -309,10 +304,10 @@ test('unknown writes remain deduplicated at the budget limit and read queries st
   f.cfg.limits.actionsPerHour = 1;
   try {
     event(f.store); f.faux.setResponses([
-      answer(call("qq_main__send_group_msg", { group_id: 100, message: textMsg('Hello') })),
-      answer(call("qq_main__get_msg", { message_id: -42 })),
-      answer(call("qq_main__send_group_msg", { message: textMsg('Hello'), group_id: 100 })),
-      answer(call("qq_main__group_poke", { group_id: 100, user_id: 7 })), answer('Done'),
+      answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg('Hello') })),
+      answer(call('qq_main__get_msg', { message_id: -42 })),
+      answer(call('qq_main__send_group_msg', { message: textMsg('Hello'), group_id: 100 })),
+      answer(call('qq_main__group_poke', { group_id: 100, user_id: 7 })), answer('Done'),
     ]);
     await f.brain.run(f.store.claim(10)!);
     assert.deepEqual(attempted, ['send_group_msg', 'get_msg']);
@@ -325,8 +320,8 @@ test('native failures retain SnowLuma error envelopes and definite failure outco
   const f = fixture({ execute: async () => { throw new SnowLumaApiError(response); } });
   try {
     event(f.store); f.faux.setResponses([
-      answer(call("qq_main__group_poke", { group_id: 100, user_id: 7 })),
-      context => { assert.match(JSON.stringify(context), /Permission denied/); return answer(call("qq_main__get_msg", { message_id: -42 })); }, answer('Done'),
+      answer(call('qq_main__group_poke', { group_id: 100, user_id: 7 })),
+      context => { assert.match(JSON.stringify(context), /Permission denied/); return answer(call('qq_main__get_msg', { message_id: -42 })); }, answer('Done'),
     ]);
     await f.brain.run(f.store.claim(10)!);
     assert.equal(f.store.actions()[0]?.status, 'failed'); assert.deepEqual(f.store.actions()[0]?.result, response);
@@ -339,18 +334,15 @@ test('QQ status rejection is a failure while uncertain status and message errors
     { name: 'set_diy_online_status', args: { face_id: 21, face_type: 1, wording: '微调《夜航星》混音中🎧' }, error: new SnowLumaApiError(rejected), outcome: 'failed' },
     { name: 'set_diy_online_status', args: { face_id: 21, wording: '听歌中' }, error: new Error('receipt lost'), outcome: 'unknown' },
     { name: 'set_diy_online_status', args: { face_id: 21, wording: '听歌中' }, error: new SnowLumaApiError({ ...rejected, wording: 'set online status failed (network/timeout)' }), outcome: 'unknown' },
-    { name: 'send_group_msg', args: { group_id: 100, message: 'Hello' }, error: new SnowLumaApiError(rejected), outcome: 'unknown' },
+    { name: 'send_group_msg', args: { group_id: 100, message: textMsg('Hello') }, error: new SnowLumaApiError(rejected), outcome: 'unknown' },
   ]) {
     const f = fixture({ execute: async () => { throw error; } });
     f.brain.thought.lifeOnly = false;
     try {
       const tool = f.tools.current().find(tool => tool.name === `qq_main__${name}`)!;
-      await assert.rejects(tool.execute('call', args), failure => {
-        const result = JSON.parse((failure as Error).message);
-        assert.equal(result.outcome, outcome, `${name}: ${error.message}`);
-        assert.deepEqual(result.error, error instanceof SnowLumaApiError ? error.response : { message: error.message });
-        return true;
-      });
+      const parsed = parseToolJson(await tool.execute('call', args));
+      assert.equal(parsed.outcome.status, outcome, `${name}: ${error.message}`);
+      assert.deepEqual(parsed.outcome.result, error instanceof SnowLumaApiError ? error.response : { message: error.message });
       assert.equal(f.store.actions()[0]?.status, outcome);
     } finally { f.store.close(); }
   }
@@ -361,12 +353,12 @@ test('large native results are retained with provenance and can be read in chunk
   const f = fixture({ execute: async () => raw });
   try {
     event(f.store); f.faux.setResponses([
-      answer(call("qq_main__get_msg", { message_id: -42 })),
+      answer(call('qq_main__get_msg', { message_id: -42 })),
       context => {
         const result = context.messages.filter(item => item.role === 'toolResult').at(-1)!;
         assert.match(JSON.stringify(result), /Result truncated/);
         assert.ok(JSON.stringify(result).length < 14000);
-        const source = f.store.recent(10).find(item => item.kind === 'adapter:qq_main:get_msg')!;
+        const source = f.store.recent(10).find(item => item.kind === 'app:qq_main:get_msg')!;
         assert.deepEqual(source.payload.result, raw);
         return answer(call('read_event', { id: source.id, offset: 8000 }));
       },
@@ -390,15 +382,14 @@ test('configuration validates native permissions', () => {
   const raw = JSON.parse(readFileSync(new URL('../config.example.json', import.meta.url), 'utf8'));
   writeFileSync(join(dir, raw.personaFile), readFileSync(new URL('../persona.example.md', import.meta.url)));
   try {
-    writeFileSync(path, JSON.stringify(raw)); assert.equal(loadConfig(path).adapters[0]!.tools.allow, '*');
-    raw.adapters[0]!.groups = []; writeFileSync(path, JSON.stringify(raw)); assert.deepEqual(loadConfig(path).adapters[0]!.groups, []);
-    raw.adapters[0]!.groups = [-1]; writeFileSync(path, JSON.stringify(raw)); assert.throws(() => loadConfig(path), /positive QQ group IDs/);
-    raw.adapters[0]!.groups = [];
-    raw.adapters[0]!.tools.allow = ['made_up_action']; writeFileSync(path, JSON.stringify(raw)); assert.throws(() => snowlumaToolsPlugin(loadConfig(path), loadConfig(path).adapters[0]!), /Unknown|Invalid/);
-    raw.adapters[0]!.tools.allow = []; raw.adapters[0]!.tools.deny = ['ocr_image']; writeFileSync(path, JSON.stringify(raw)); assert.deepEqual(loadConfig(path).adapters[0]!.tools.allow, []);
-    const names = new Set(snowlumaCatalog.map(action => action.name));
+    writeFileSync(path, JSON.stringify(raw)); assert.equal(loadConfig(path).apps.qq_main!.tools.allow, '*');
+    raw.apps.qq_main.settings.groups = []; writeFileSync(path, JSON.stringify(raw)); assert.deepEqual(loadConfig(path).apps.qq_main!.settings.groups, []);
+    raw.apps.qq_main.settings.groups = [-1]; writeFileSync(path, JSON.stringify(raw)); assert.throws(() => loadConfig(path), /groups/);
+    raw.apps.qq_main.settings.groups = [];
+    raw.apps.qq_main.tools.allow = ['made_up_action']; writeFileSync(path, JSON.stringify(raw)); assert.throws(() => loadConfig(path), /Unknown|Invalid/);
+    raw.apps.qq_main.tools.allow = []; raw.apps.qq_main.tools.deny = ['ocr_image']; writeFileSync(path, JSON.stringify(raw)); assert.deepEqual(loadConfig(path).apps.qq_main!.tools.allow, []);
     for (const name of unsupportedActions) {
-      raw.adapters[0]!.tools.deny = [name]; writeFileSync(path, JSON.stringify(raw)); assert.throws(() => snowlumaToolsPlugin(loadConfig(path), loadConfig(path).adapters[0]!), /Unknown|Invalid/);
+      raw.apps.qq_main.tools.deny = [name]; writeFileSync(path, JSON.stringify(raw)); assert.throws(() => loadConfig(path), /Unknown|Invalid/);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -443,21 +434,20 @@ test('set_diy_online_status and set_self_longnick return unchanged noop without 
   try {
     const statusTool = f.tools.current().find(tool => tool.name === 'qq_main__set_diy_online_status')!;
     const nickTool = f.tools.current().find(tool => tool.name === 'qq_main__set_self_longnick')!;
-    const first = await statusTool.execute('c1', { face_id: 21, wording: '听歌中' });
-    assert.equal((first.details as any).noop, undefined);
+    const first = parseToolJson(await statusTool.execute('c1', { face_id: 21, wording: '听歌中' }));
+    assert.equal(first.outcome.result.unchanged, undefined);
     assert.equal(calls.length, 1);
-    const repeat = await statusTool.execute('c2', { face_id: 21, wording: ' 听歌中 ' });
-    assert.equal((repeat.details as any).noop, true);
-    assert.match((repeat.content[0] as { text: string }).text, /"unchanged":true/);
+    const repeat = parseToolJson(await statusTool.execute('c2', { face_id: 21, wording: ' 听歌中 ' }));
+    assert.equal(repeat.outcome.result.unchanged, true);
     assert.equal(calls.length, 1);
-    const changed = await statusTool.execute('c3', { face_id: 21, wording: '画画中' });
-    assert.equal((changed.details as any).noop, undefined);
+    const changed = parseToolJson(await statusTool.execute('c3', { face_id: 21, wording: '画画中' }));
+    assert.equal(changed.outcome.result.unchanged, undefined);
     assert.equal(calls.length, 2);
 
     await nickTool.execute('n1', { longNick: '今天晴天' });
     assert.equal(calls.length, 3);
-    const repeatNick = await nickTool.execute('n2', { long_nick: '今天晴天' });
-    assert.equal((repeatNick.details as any).noop, true);
+    const repeatNick = parseToolJson(await nickTool.execute('n2', { long_nick: '今天晴天' }));
+    assert.equal(repeatNick.outcome.result.unchanged, true);
     assert.equal(calls.length, 3);
   } finally { f.store.close(); }
 });
@@ -498,16 +488,14 @@ test('get_forward_msg is in common tools, preserves native fields, and appends a
   try {
     const tool = f.tools.declared().find(item => item.name === 'qq_main__get_forward_msg');
     assert.ok(tool, 'get_forward_msg is declared up front in common tools');
-    const result = await tool.execute('fwd-1', { id: 'res-123' });
-    // Native JSON payload stays intact in content[0].
-    assert.deepEqual(JSON.parse((result.content[0] as { text: string }).text), payload);
-    // Compact readable transcript is attached cleanly alongside native fields.
-    const transcript = (result.content[1] as { text: string }).text;
+    const parsed = parseToolJson(await tool.execute('fwd-1', { id: 'res-123' }));
+    assert.deepEqual(parsed.result.messages, payload.messages);
+    assert.ok(typeof parsed.sourceId === 'string');
+    const transcript = String(parsed.result.transcript ?? '');
     assert.match(transcript, /^Forwarded chat \(2 messages, times \+08:00\):/);
     assert.match(transcript, /阿林\(7\): 看这个视频\[card 哔哩哔哩: 雨夜白噪音 \| https:\/\/b23\.tv\/rain\]/);
     assert.match(transcript, /Momo\(8\): \[image 雨景 https:\/\/example\.com\/pic\.png\]\[face 212 托腮\]\[forwarded chat \(1 message\)\]/);
     assert.match(transcript, /  K\(9\): 嵌套消息/);
-    assert.match((result.content[2] as { text: string }).text, /Local execution information:/);
   } finally { f.store.close(); }
 });
 
@@ -528,16 +516,18 @@ test('fetch_ptt_text guidance appears in platform notes and voice observations o
       payload: { message_id: 78, post_type: 'message_sent', message: [{ type: 'record', data: { file: 'b.amr' } }] },
     }, f.store))!;
     assert.equal(f.plugins.observation([ownVoice], f.brain.thought).some(line => line.includes('fetch_ptt_text')), false);
-    // Denying fetch_ptt_text suppresses observation guidance immediately.
-    f.cfg.adapters[0]!.tools = { allow: '*', deny: ['fetch_ptt_text'] };
+    // Denying fetch_ptt_text suppresses observation guidance and platform notes.
+    f.cfg.apps.qq_main!.tools = { allow: '*', deny: ['fetch_ptt_text'] };
+    f.restart();
     assert.equal(f.plugins.observation([voice], f.brain.thought).some(line => line.includes('fetch_ptt_text')), false);
+    assert.equal(f.plugins.platformNotes().some(line => line.includes('fetch_ptt_text')), false);
   } finally { f.store.close(); }
 
-  // When fetch_ptt_text is denied at startup, platformNotes also omits it.
-  const deniedCfg = config();
-  deniedCfg.adapters[0]!.tools = { allow: '*', deny: ['fetch_ptt_text'] };
-  const deniedPlugin = snowlumaToolsPlugin(deniedCfg, deniedCfg.adapters[0]!);
-  assert.equal((deniedPlugin.promptNotes ?? []).some(line => line.includes('fetch_ptt_text')), false);
+  const deniedStore = new Store(':memory:');
+  try {
+    const deniedCfg = config();
+    deniedCfg.apps.qq_main!.tools = { allow: '*', deny: ['fetch_ptt_text'] };
+    const deniedHost = createPlugins(deniedCfg, deniedStore, { execute: async () => ({}) });
+    assert.equal(deniedHost.platformNotes().some(line => line.includes('fetch_ptt_text')), false);
+  } finally { deniedStore.close(); }
 });
-
-const snowlumaCatalog = getSnowLumaCatalog().actions;

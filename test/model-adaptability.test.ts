@@ -32,9 +32,12 @@ import { normalizeImageBlocks, prepareModelImage } from '../src/image.js';
 import { estimateTokens, mergeConsecutiveUserMessages, portableMessages, textTokens, toModelMessages } from '../src/context.js';
 import { PiBrain, contextIdentity } from '../src/brain.js';
 import { Store } from '../src/store.js';
-import { nativeAdapterPlugin, compactSchema } from '../src/adapters/native.js';
-import { telegramCatalog } from '../src/adapters/telegram/catalog.js';
-import { getSnowLumaCatalog } from '../src/adapters/snowluma/catalog.js';
+import { compactCatalogSchema } from '../src/app-native.js';
+import { AppHost } from '../src/app-host.js';
+import { defineApp } from '../src/app-sdk.js';
+import { loadTelegramStaticCatalog } from '../src/apps/telegram/catalog.js';
+import { getSnowlumaCatalog } from '../src/apps/snowluma/catalog.js';
+import { makeTestAppInstance } from './helpers.js';
 import { ActionNotDispatchedError } from '../src/platform.js';
 import { probeModel } from '../src/probe.js';
 import { config, createTools, event, fixture, textMsg } from './helpers.js';
@@ -208,48 +211,54 @@ test('sanitizeToolSchema resolves recursive $ref cycles, strips additionalProper
     assert.doesNotMatch(text, /"additionalProperties":true/, name);
     Compile(schema);
   };
-  for (const action of getSnowLumaCatalog().actions) audit(sanitizeToolSchema(action.inputSchema), action.name);
-  for (const action of telegramCatalog.actions) audit(sanitizeToolSchema(compactSchema(action.inputSchema)), action.name);
+  for (const action of getSnowlumaCatalog().actions) audit(sanitizeToolSchema(action.inputSchema), action.name);
+  for (const action of loadTelegramStaticCatalog().actions) audit(sanitizeToolSchema(compactCatalogSchema(action.inputSchema)), action.name);
 });
 
 test('native adapter validates with pi-ai coercion, optional null stripping, and field-level ActionNotDispatchedError', async () => {
   const store = new Store(':memory:');
   const calls: { op: string; args: Record<string, unknown> }[] = [];
-  const plugin = nativeAdapterPlugin({
-    instance: 'demo',
-    platform: 'demo',
-    accountId: '1',
-    version: '1.0',
-    actions: [{
-      name: 'send',
-      summary: 'Send a demo message',
-      readOnly: false,
-      inputSchema: {
-        type: 'object',
-        properties: {
-          chat_id: { type: ['string', 'number'] },
-          count: { type: 'integer' },
-          silent: { type: 'boolean' },
-          tag: { type: 'string' },
-        },
-        required: ['chat_id', 'count'],
-      },
-    }],
-    execute: async (op, args) => { calls.push({ op, args }); return { ok: true }; },
-  }, store);
+  const host = new AppHost();
+  const demoApp = defineApp({
+    id: 'demo',
+    apiVersion: 3,
+    traits: { multiInstance: true, account: { platform: 'demo', required: true } },
+    setup(ctx) {
+      ctx.catalog({
+        version: '1.0',
+        actions: [{
+          name: 'send',
+          summary: 'Send a demo message',
+          readOnly: false,
+          inputSchema: {
+            type: 'object',
+            properties: {
+              chat_id: { type: ['string', 'number'] },
+              count: { type: 'integer' },
+              silent: { type: 'boolean' },
+              tag: { type: 'string' },
+            },
+            required: ['chat_id', 'count'],
+          },
+        }],
+        execute: async (op, args) => { calls.push({ op, args }); return { ok: true }; },
+      });
+    },
+  });
+  const instance = makeTestAppInstance(demoApp, { instanceId: 'demo', account: { platform: 'demo', accountId: '1' }, store, host });
+  host.install([instance]);
   try {
-    await plugin.start!();
     // Coerces stringified integer/boolean and strips optional null.
-    await plugin.nativeActions!.execute!('demo__send', { chat_id: '42', count: '3' as any, silent: 'true' as any, tag: null as any });
+    await host.nativeExecute('demo__send', { chat_id: '42', count: '3' as any, silent: 'true' as any, tag: null as any });
     assert.deepEqual(calls[0], { op: 'send', args: { chat_id: '42', count: 3, silent: true } });
 
     // Invalid parameters throw ActionNotDispatchedError with field-level details (never unknown outcome).
     await assert.rejects(
-      plugin.nativeActions!.execute!('demo__send', { chat_id: '42', count: 'not-a-number' as any }),
-      error => error instanceof ActionNotDispatchedError && /count/.test(error.message),
+      host.nativeExecute('demo__send', { chat_id: '42', count: 'not-a-number' as any })!,
+      (error: unknown) => error instanceof ActionNotDispatchedError && /count/.test(error.message),
     );
   } finally {
-    await plugin.stop!();
+    await host.stop();
     store.close();
   }
 });
@@ -374,8 +383,8 @@ test('mergeConsecutiveUserMessages combines adjacent user turns cleanly and PiBr
 
 test('PiBrain persists sessionId across restarts on the same route and performs seamless cross-model Working Context handoff', async () => {
   const cfg = config();
-  cfg.adapters[0]!.tools = { allow: ['send_group_msg', 'get_msg'], deny: [] };
-  cfg.plugins.gallery = false;
+  cfg.apps.qq_main!.tools = { allow: ['send_group_msg', 'get_msg'], deny: [] };
+  cfg.apps.gallery!.enabled = false;
   const store = new Store(':memory:');
   const social = { execute: async () => ({ message_id: 7 }) };
 
@@ -808,8 +817,8 @@ test('requiresThoughtSignatures: a Claude-to-Gemini-3 handoff flattens unsigned 
 
   const cfg = config();
   cfg.model = { ...baseCustom, id: 'claude-sonnet', api: 'anthropic-messages', baseUrl: 'https://claude.example', reasoning: false };
-  cfg.adapters[0]!.tools = { allow: ['send_group_msg', 'get_msg'], deny: [] };
-  cfg.plugins.gallery = false;
+  cfg.apps.qq_main!.tools = { allow: ['send_group_msg', 'get_msg'], deny: [] };
+  cfg.apps.gallery!.enabled = false;
   const store = new Store(':memory:');
   const social = { execute: async () => ({ message_id: 77 }) };
   const fauxClaude = fauxProvider(); const modelsClaude = createModels(); modelsClaude.setProvider(fauxClaude.provider);
@@ -866,8 +875,8 @@ test('requiresThoughtSignatures: a Claude-to-Gemini-3 handoff flattens unsigned 
 test('compaction sets toolChoice="none" on independent summary models and retries while preserving same-route first-attempt cache', async () => {
   const runCase = async (independent: boolean) => {
     const cfg = config();
-    cfg.adapters[0]!.tools = { allow: ['send_group_msg', 'get_msg'], deny: [] };
-    cfg.plugins.gallery = false;
+    cfg.apps.qq_main!.tools = { allow: ['send_group_msg', 'get_msg'], deny: [] };
+    cfg.apps.gallery!.enabled = false;
     cfg.compaction.summaryMaxTokens = 512;
     cfg.compaction.keepRecentTokens = 300;
     cfg.compaction.retries = 1;

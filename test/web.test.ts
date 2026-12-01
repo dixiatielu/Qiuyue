@@ -6,8 +6,8 @@ import dns from 'node:dns/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { once } from 'node:events';
 import { preferJpeg, publicFetch } from '../src/web.js';
-import { WebReader, extractHtmlArticle, webReaderPlugin } from '../src/plugins/web-reader.js';
-import { WebSearch } from '../src/plugins/web-search.js';
+import { WebReader, extractHtmlArticle, createWebReaderApp } from '../src/apps/web-reader/index.js';
+import { WebSearch } from '../src/apps/web-search/index.js';
 import { config, fixture } from './helpers.js';
 
 test('Qzone image URLs drop the format selector and keep everything else as written', () => {
@@ -96,7 +96,7 @@ test('DeepSeek search sends authenticated JSON and handles results and failures'
     ...options, autoSelectFamily: false, lookup: (_hostname, _options, done) => done(null, '127.0.0.1', 4),
   } as http.RequestOptions, callback));
   syncBuiltinESMExports();
-  const cfg = { ...config().web, enabled: true, searchUrl: `http://search.example:${address.port}/v1/tools/search`, searchKeyEnv: 'TEST_DEEPSEEK_KEY' };
+  const cfg = { timeoutMs: 15_000, maxBytes: 2_000_000, enabled: true, searchUrl: `http://search.example:${address.port}/v1/tools/search`, searchKeyEnv: 'TEST_DEEPSEEK_KEY' };
   const oldKey = process.env.TEST_DEEPSEEK_KEY; process.env.TEST_DEEPSEEK_KEY = 'test-key';
   const reader = new WebSearch(cfg);
   try {
@@ -232,12 +232,9 @@ test('WebReader paginates long articles, handles JSON and plain text, preserves 
   } as http.RequestOptions, callback));
   syncBuiltinESMExports();
 
-  const f = fixture(undefined, undefined, undefined, (_store, cfg) => {
-    cfg.web.enabled = true;
-    return [webReaderPlugin(cfg)];
-  });
+  const f = fixture(undefined, undefined, undefined, () => [createWebReaderApp()]);
   f.brain.thought.lifeOnly = false;
-  const reader = new WebReader({ ...config().web, enabled: true });
+  const reader = new WebReader({ timeoutMs: 15_000, maxBytes: 2_000_000, enabled: true });
   const base = `http://essay.example:${address.port}`;
   try {
     // Paginated reading through the registered read_webpage tool + view_event_image verification.

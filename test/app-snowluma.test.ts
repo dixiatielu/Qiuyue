@@ -167,7 +167,7 @@ function makeHarness(options: {
     credential: name => creds[name],
   });
   const baseCfg = makeBaseConfig();
-  baseCfg.adapters = [];
+  baseCfg.apps = {};
   const thought: ThoughtContext = {
     generation: store.settings().generation,
     sources: new Set(),

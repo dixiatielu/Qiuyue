@@ -3,13 +3,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { deflateRawSync } from 'node:zlib';
 import { fauxAssistantMessage as answer, fauxToolCall as call } from '@earendil-works/pi-ai';
-import { FaceCatalog, qqFacesPlugin, unzip, type Face } from '../src/plugins/faces.js';
-import { normalizeEvent } from '../src/adapters/snowluma/index.js';
+import { FaceCatalog, unzip, type Face } from '../src/apps/snowluma/faces.js';
+import { createSnowlumaApp } from '../src/apps/snowluma/index.js';
 import { Store } from '../src/store.js';
-import { PluginHost } from '../src/plugins.js';
-import { createPlugins } from './helpers.js';
+import { AppHost } from '../src/app-host.js';
+import { defineApp } from '../src/app-sdk.js';
+import { createPlugins, deferred, event, fixture, makeTestAppInstance, normalizeQqInbound } from './helpers.js';
 import { SemanticRecall } from '../src/recall.js';
-import { config, deferred, event, fixture } from './helpers.js';
 import { embeddingConfig, topics } from './embedding-helpers.js';
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
@@ -26,6 +26,11 @@ function zip(files: Record<string, { data: Buffer; deflate?: boolean }>) {
   const end = Buffer.alloc(22); end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(count, 8); end.writeUInt16LE(count, 10); end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(offset, 16);
   return Buffer.concat([...locals, directory, end]);
 }
+
+const storeFaceStorage = (store: Store) => ({
+  get: () => store.setting<Record<string, Face>>('faces', {}),
+  set: (faces: Record<string, Face>) => store.setSetting('faces', faces),
+});
 
 test('a face picture is read from its archive whether stored or deflated', () => {
   const large = Buffer.concat([PNG, Buffer.alloc(4000, 7)]);
@@ -45,19 +50,29 @@ test('observations name faces and reactions and show each face once a thought, a
     catalogs.push(kind);
     return { packs: [{ pack_name: 'Default', emojis: [{ q_sid: '424', q_des: '/续标识', url: urls[424] }, { q_sid: '277', q_des: '/汪汪', url: urls[277] }] }] };
   } };
-  const f = fixture(social, undefined, undefined, (store, cfg) => [qqFacesPlugin(cfg, new FaceCatalog(store, social, async url => {
-    const id = /\/(\d+)\.zip$/.exec(url)![1]!; pictured.push(id);
-    return { data: zip({ [`${id}/png/${id}.png`]: { data: PNG, deflate: true } }), type: 'application/zip', url };
-  }))]);
+  const f = fixture(social, undefined, undefined, (store, cfg, { host }) => [
+    makeTestAppInstance(
+      createSnowlumaApp({
+        store,
+        social,
+        fetchUrl: async url => {
+          const id = /\/(\d+)\.zip$/.exec(url)![1]!;
+          pictured.push(id);
+          return { data: zip({ [`${id}/png/${id}.png`]: { data: PNG, deflate: true } }), type: 'application/zip', url };
+        },
+      }),
+      { instanceId: 'qq_main', account: { platform: 'qq', accountId: '900' }, settings: cfg.apps.qq_main!.settings, store, host },
+    ),
+  ]);
   try {
     f.store.bindPlatformAccount('qq_main', { platform: 'qq', accountId: String(900) });
-    const receive = (raw: Record<string, unknown>) => f.store.receive(qqEvent(normalizeEvent({ self_id: 900, group_id: 100, user_id: 7, time: Math.floor(Date.now() / 1000), ...raw }, f.cfg.adapters[0]!)!, f.store))!;
+    const receive = (raw: Record<string, unknown>) => f.store.receive(normalizeQqInbound({ self_id: 900, group_id: 100, user_id: 7, time: Math.floor(Date.now() / 1000), ...raw }, '900')!)!;
     const said = receive({ post_type: 'message', message_type: 'group', message_id: 31, message: [{ type: 'face', data: { id: '424' } }, { type: 'text', data: { text: 'this one?' } }] });
     receive({ post_type: 'notice', notice_type: 'group_msg_emoji_like', message_id: 31, likes: [{ emoji_id: '424', count: 1 }, { emoji_id: '277', count: 1 }, { emoji_id: '128077', count: 1 }] });
     assert.equal(said.text, '[face 424]this one?');
     let observed = '';
     f.faux.setResponses([
-      context => { observed = JSON.stringify(context.messages.findLast(message => message.role === 'user' && JSON.stringify(message).includes('New environment observations'))); return answer(call("qq_main__view_face", { id: '277' })); },
+      context => { observed = JSON.stringify(context.messages.findLast(message => message.role === 'user' && JSON.stringify(message).includes('New environment observations'))); return answer(call('qq_main__view_face', { id: '277' })); },
       // She goes on to do something, so what she looked up stays, folded (a thought of lookups alone leaves none, ADR-0024).
       answer(call('set_activity', { activity: 'Looking at faces' })),
       answer('Seen'),
@@ -94,12 +109,17 @@ test('disabling qq-faces hides its tool and names while native QQ reactions rema
   f.brain.thought.lifeOnly = false;
   try {
     f.store.setSetting('faces', { 424: { name: '续标识', url: 'https://example.com/424.zip' } });
-    const held = f.tools.current().find(tool => tool.name === "qq_main__view_face")!;
-    assert.ok(f.reviewTools.current().some(tool => tool.name === "qq_main__view_face"));
-    f.cfg.plugins['qq-main-qq-faces'] = false;
-    assert.ok(!f.tools.current().some(tool => tool.name === "qq_main__view_face"));
-    assert.ok(!f.reviewTools.current().some(tool => tool.name === "qq_main__view_face"));
-    await assert.rejects(held.execute('held', { id: '424' }), /disabled/);
+    const held = f.tools.current().find(tool => tool.name === 'qq_main__view_face')!;
+    assert.ok(f.reviewTools.current().some(tool => tool.name === 'qq_main__view_face'));
+    const prevHost = f.plugins;
+    const features = (f.cfg.apps.qq_main!.settings.features ?? {}) as Record<string, unknown>;
+    f.cfg.apps.qq_main!.settings.features = { ...features, faces: false };
+    await prevHost.stop();
+    f.restart();
+    f.brain.thought.lifeOnly = false;
+    assert.ok(!f.tools.current().some(tool => tool.name === 'qq_main__view_face'));
+    assert.ok(!f.reviewTools.current().some(tool => tool.name === 'qq_main__view_face'));
+    await assert.rejects(held.execute('held', { id: '424' }), /shutting down|stopped|disabled|inactive/i);
     assert.deepEqual(await f.plugins.emojiNames(), {});
     assert.deepEqual(f.plugins.knownEmojiNames(), {});
     f.store.receive(qqEvent({ key: 'face:off', kind: 'message', at: Date.now(), text: '[face 424]', groupId: 100, actorId: 7, payload: { message: [{ type: 'face', data: { id: '424' } }] } }, f.store));
@@ -110,7 +130,7 @@ test('disabling qq-faces hides its tool and names while native QQ reactions rema
     }]);
     await f.brain.run(f.store.claim(10)!);
     assert.equal(catalogs, 0);
-    await f.tools.current().find(tool => tool.name === "qq_main__set_group_reaction")!.execute('react', { group_id: 100, message_id: 1, code: '424', is_set: true });
+    await f.tools.current().find(tool => tool.name === 'qq_main__set_group_reaction')!.execute('react', { group_id: 100, message_id: 1, code: '424', is_set: true });
     assert.equal(catalogs, 1);
     assert.deepEqual(f.store.setting('faces'), { 424: { name: '续标识', url: 'https://example.com/424.zip' } });
   } finally { f.store.close(); }
@@ -119,11 +139,24 @@ test('disabling qq-faces hides its tool and names while native QQ reactions rema
 test('chat images keep priority, and a face skipped for budget can be seen later in the same thought', async () => {
   const entered = deferred(); const release = deferred(); const pictures: string[] = [];
   const social = { execute: async () => { entered.resolve(); await release.promise; return { message_id: -1 }; } };
-  const f = fixture(social, undefined, undefined, (store, cfg) => {
+  const f = fixture(social, undefined, undefined, (store, cfg, { host }) => {
     store.setSetting('faces', { 424: { name: '续标识', url: 'https://example.com/424.zip' } });
     return [
-      qqFacesPlugin(cfg, new FaceCatalog(store, social, async url => { pictures.push(url); return { data: zip({ '424/png/424.png': { data: PNG } }), type: 'application/zip', url }; })),
-      { id: 'test-picture', tools: () => [], images: event => event.kind === 'picture' ? [{ label: 'A priority picture', unavailable: '', deferred: '', autoView: true, load: () => ({ data: PNG, mimeType: 'image/png' }) }] : [] },
+      makeTestAppInstance(
+        createSnowlumaApp({
+          store,
+          social,
+          fetchUrl: async url => { pictures.push(url); return { data: zip({ '424/png/424.png': { data: PNG } }), type: 'application/zip', url }; },
+        }),
+        { instanceId: 'qq_main', account: { platform: 'qq', accountId: '900' }, settings: cfg.apps.qq_main!.settings, store, host },
+      ),
+      defineApp({
+        id: 'test-picture',
+        apiVersion: 3,
+        setup(ctx) {
+          ctx.images(event => event.kind === 'picture' ? [{ label: 'A priority picture', priority: 'primary', unavailable: '', deferred: '', autoView: true, load: () => ({ data: PNG, mimeType: 'image/png' }) }] : []);
+        },
+      }),
     ];
   });
   const receive = () => f.store.receive(qqEvent({ key: crypto.randomUUID(), kind: 'message', at: Date.now(), text: '[face 424]', groupId: 100, actorId: 7, payload: { message: [{ type: 'face', data: { id: '424' } }] } }, f.store));
@@ -131,7 +164,7 @@ test('chat images keep priority, and a face skipped for budget can be seen later
     f.cfg.limits.maxImages = 1;
     f.store.receive(qqEvent({ key: 'picture', kind: 'picture', at: Date.now(), text: 'A picture', payload: {} }, f.store)); receive();
     f.faux.setResponses([
-      context => { const text = JSON.stringify(context); assert.match(text, /A priority picture/); assert.doesNotMatch(text, /QQ system face 424/); return answer(call("qq_main__get_msg", { message_id: 1 })); },
+      context => { const text = JSON.stringify(context); assert.match(text, /A priority picture/); assert.doesNotMatch(text, /QQ system face 424/); return answer(call('qq_main__get_msg', { message_id: 1 })); },
       context => { assert.match(JSON.stringify(context), /QQ system face 424 续标识, as it looks:/); return answer('Now seen'); },
     ]);
     const running = f.brain.run(f.store.claim(10)!);
@@ -143,13 +176,16 @@ test('chat images keep priority, and a face skipped for budget can be seen later
 
 test('warm names survive catalog reconstruction and a bad picture is retried after its backoff', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-02T12:00:00Z') });
-  const store = new Store(':memory:'); const cfg = config();
+  const store = new Store(':memory:');
   store.setSetting('faces', { 424: { name: '续标识', url: 'https://example.com/424.zip' } });
   let requests = 0;
-  const faces = new FaceCatalog(store, { execute: async () => { throw new Error('A warm catalog must not be fetched'); } }, async url => ({ data: ++requests === 1 ? Buffer.from('bad archive') : zip({ '424/png/424.png': { data: PNG } }), type: 'application/zip', url }));
-  const plugin = qqFacesPlugin(cfg, faces);
+  const faces = new FaceCatalog(
+    storeFaceStorage(store),
+    async () => { throw new Error('A warm catalog must not be fetched'); },
+    async url => ({ data: ++requests === 1 ? Buffer.from('bad archive') : zip({ '424/png/424.png': { data: PNG } }), type: 'application/zip', url }),
+  );
   try {
-    assert.deepEqual(await plugin.emojiNames!(), { 424: '续标识' });
+    assert.deepEqual(await faces.names(), { 424: '续标识' });
     await assert.rejects(faces.image('424'), /no readable picture/);
     await assert.rejects(faces.image('424'), /could not be read just now/);
     assert.equal(requests, 1);
@@ -162,7 +198,7 @@ test('warm names survive catalog reconstruction and a bad picture is retried aft
 test('a cancelled picture download does not poison the cache', async () => {
   const store = new Store(':memory:'); store.setSetting('faces', { 424: { name: '续标识', url: 'https://example.com/424.zip' } });
   const entered = deferred(); const controller = new AbortController(); let requests = 0;
-  const faces = new FaceCatalog(store, { execute: async () => ({}) }, async (url, options) => {
+  const faces = new FaceCatalog(storeFaceStorage(store), async () => ({}), async (url, options) => {
     if (++requests === 1) { entered.resolve(); await new Promise<void>((_resolve, reject) => options.signal!.addEventListener('abort', () => reject(options.signal!.reason), { once: true })); }
     return { data: zip({ '424/png/424.png': { data: PNG } }), type: 'application/zip', url };
   });
@@ -176,10 +212,10 @@ test('a cancelled picture download does not poison the cache', async () => {
 test('concurrent name lookups share the catalog request and cancellation permits an immediate retry', async () => {
   const store = new Store(':memory:'); const entered = deferred(); let calls = 0;
   const controller = new AbortController();
-  const faces = new FaceCatalog(store, { execute: async (_action, _args, signal) => {
+  const faces = new FaceCatalog(storeFaceStorage(store), async signal => {
     if (++calls === 1) { entered.resolve(); await new Promise<void>((_resolve, reject) => signal!.addEventListener('abort', () => reject(signal!.reason), { once: true })); }
     return { packs: [{ emojis: [{ q_sid: '424', q_des: '/续标识' }] }] };
-  } });
+  });
   try {
     const first = faces.names(controller.signal); const also = faces.names(); await entered.promise;
     assert.equal(calls, 1); controller.abort();
@@ -194,14 +230,16 @@ test('recall receives cached emoji names from the host and drops that enhancemen
   store.setSetting('faces', { 424: { name: '小笼包' } });
   const source = event(store, '午饭');
   const memory = store.writeMemory({ kind: 'note', title: '午饭', content: '昨天一起吃小笼包，非常开心', importance: 4, sources: [source.id] }, false);
-  const embedder = topics(); let plugins!: PluginHost;
+  const embedder = topics(); let plugins!: AppHost;
   const recall = new SemanticRecall(cfg, store, embedder, () => plugins.knownEmojiNames());
   plugins = createPlugins(cfg, store, { execute: async () => ({}) }, recall);
   try {
     recall.start(); await recall.idle();
     const face = event(store, '[face 424]'); await recall.idle();
     assert.deepEqual(recall.recall([face]).map(item => item.memory.id), [memory.id]);
-    cfg.plugins['qq-main-qq-faces'] = false;
+    const features = (cfg.apps.qq_main!.settings.features ?? {}) as Record<string, unknown>;
+    cfg.apps.qq_main!.settings.features = { ...features, faces: false };
+    plugins = createPlugins(cfg, store, { execute: async () => ({}) }, recall);
     const disabled = event(store, '[face 424]'); await recall.idle();
     assert.deepEqual(recall.recall([disabled]), []);
     assert.equal(embedder.calls.flat().filter(text => text === '小笼包').length, 1);

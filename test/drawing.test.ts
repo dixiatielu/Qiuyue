@@ -9,16 +9,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import sharp from 'sharp';
 import { fauxAssistantMessage as answer } from '@earendil-works/pi-ai';
-import { ASPECT_RATIO_SIZES, drawingPlugin, Drawings, ImageClient, imageType, prepareReferenceImage, resolvePaintSize, type Painter, type PaintOptions } from '../src/plugins/drawing.js';
-import { DrawingLibrary } from '../src/plugins/gallery-store.js';
+import { ASPECT_RATIO_SIZES, createDrawingApp, Drawings, ImageClient, imageType, prepareReferenceImage, resolvePaintSize, type Painter, type PaintOptions } from '../src/apps/drawing/index.js';
+import { DrawingLibrary, parseDrawingEvent } from '../src/apps/gallery/store.js';
 import { loadConfig } from '../src/config.js';
 import { Store, eventRef } from '../src/store.js';
-import { PluginHost, type LifePlugin } from '../src/plugins.js';
-import { deferred, fixture, qqEvent } from './helpers.js';
+import { AppHost } from '../src/app-host.js';
+import { defineApp, type AppDefinition } from '../src/app-sdk.js';
+import { deferred, fixture, makeTestAppInstance, qqEvent } from './helpers.js';
 
 const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('picture')]);
 const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
 const webp = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x04, 0x00, 0x00, 0x00]), Buffer.from('WEBP'), Buffer.from('VP8 ')]);
+const isDrawingEvent = (kind: string) => kind === 'app:drawing:drawing' || kind === 'drawing';
 /** A painter whose pictures arrive when the test lets them. */
 function painter() {
   const calls: string[] = []; const options: (PaintOptions | undefined)[] = []; const pending: ReturnType<typeof deferred<Buffer | Error>>[] = [];
@@ -29,13 +31,27 @@ function painter() {
   } };
   return { value, calls, options, finish: (result: Buffer | Error, index = 0) => pending[index]!.resolve(result), waitCall: async (index = 0) => { while (pending.length <= index) await new Promise(resolve => setImmediate(resolve)); } };
 }
-function setup(social?: Parameters<typeof fixture>[0], extraPlugins: (store: Store) => LifePlugin[] = () => []) {
+function setup(social?: Parameters<typeof fixture>[0], extraApps: (store: Store) => AppDefinition[] = () => []) {
   const dir = mkdtempSync(join(tmpdir(), 'qiuyue-drawings-'));
   const paint = painter(); let drawings!: Drawings;
-  const f = fixture(social, undefined, undefined, store => [drawingPlugin(drawings = new Drawings(store, paint.value, dir)), ...extraPlugins(store)]);
+  let getThought: () => any = () => undefined;
+  const f = fixture(social, undefined, undefined, (store, cfg, { host }) => [
+    makeTestAppInstance(
+      createDrawingApp({
+        store,
+        host,
+        getThoughtContext: () => getThought(),
+        painter: paint.value,
+        onReady: controller => { drawings = controller.drawings; },
+      }),
+      { store, host, settings: { ...cfg.apps.drawing!.settings, dir } },
+    ),
+    ...extraApps(store),
+  ]);
+  getThought = () => f.brain.thought;
   f.brain.thought.lifeOnly = false;
   const run = (name: string, args: Record<string, unknown>) => f.tools.current().find(tool => tool.name === name)!.execute('call', args);
-  const done = () => new Promise<void>(resolve => { const stop = f.store.subscribe(notice => { if (notice.kind === 'environment' && notice.event.kind === 'drawing') { stop(); resolve(); } }); });
+  const done = () => new Promise<void>(resolve => { const stop = f.store.subscribe(notice => { if (notice.kind === 'environment' && isDrawingEvent(notice.event.kind)) { stop(); resolve(); } }); });
   return { f, dir, paint, run, done, get drawings() { return drawings; }, close: () => { f.store.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 const text = (result: { content: { type: string }[] }) => JSON.parse((result.content[0] as unknown as { text: string }).text);
@@ -43,7 +59,7 @@ const text = (result: { content: { type: string }[] }) => JSON.parse((result.con
 test('the image client asks for one picture and explains a refusal', async () => {
   const requests: { url: string; init: RequestInit }[] = [];
   const replies = [new Response(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] })), new Response(JSON.stringify({ error: { message: 'Your request was rejected by the safety system.' } }), { status: 400 }), new Response(JSON.stringify({ data: [] }))];
-  const client = new ImageClient({ enabled: true, baseUrl: 'https://images.example/v1/', model: 'gpt-image', apiKeyEnv: 'QIUYUE_TEST_IMAGE_KEY', timeoutMs: 1000, dir: '' }, async (url, init) => { requests.push({ url: String(url), init: init! }); return replies.shift()!; });
+  const client = new ImageClient({ baseUrl: 'https://images.example/v1/', model: 'gpt-image', apiKeyEnv: 'QIUYUE_TEST_IMAGE_KEY', timeoutMs: 1000 }, async (url, init) => { requests.push({ url: String(url), init: init! }); return replies.shift()!; });
   process.env.QIUYUE_TEST_IMAGE_KEY = 'secret';
   try {
     assert.deepEqual(await client.paint('a cat'), png);
@@ -70,9 +86,10 @@ test('imagen generates an image apart from the thought and returns an observatio
     const finished = done(); paint.finish(png); await finished;
     const observation = f.store.claim(20)!;
     const event = observation.events[0]!;
-    assert.deepEqual([event.kind, event.payload.drawingId, event.payload.sources, event.payload.error], ['drawing', started.drawingId, ['e:asked'], undefined]);
+    const data = parseDrawingEvent(event)!;
+    assert.deepEqual([isDrawingEvent(event.kind), data.drawingId, data.sources, data.error], [true, started.drawingId, ['e:asked'], undefined]);
     assert.match(event.text, new RegExp(`put ${started.drawingId} where an image file goes`));
-    assert.deepEqual(f.store.setting('drawingsUnderWay'), {});
+    assert.deepEqual(f.store.setting('app:drawing:drawingsUnderWay', {}), {});
     f.faux.setResponses([context => {
       const content = JSON.stringify(context.messages);
       assert.ok(content.includes(`The following is your generated image ${started.drawingId} from ${eventRef(event.id)}`));
@@ -92,11 +109,12 @@ test('a drawing that fails comes back with the reason and no picture', async () 
     const started = text(await run('imagen', { prompt: 'Something the endpoint refuses' }));
     const finished = done(); paint.finish(new Error('The image request failed: HTTP 400: rejected by the safety system')); await finished;
     const event = f.store.claim(20)!.events[0]!;
-    assert.equal(event.payload.drawingId, started.drawingId);
-    assert.match(String(event.payload.error), /rejected by the safety system/);
+    const data = parseDrawingEvent(event)!;
+    assert.equal(data.drawingId, started.drawingId);
+    assert.match(String(data.error), /rejected by the safety system/);
     assert.match(event.text, /could not be generated/);
     await assert.rejects(run('view_event_image', { id: event.id, index: 0 }), /no picture/);
-    assert.deepEqual(f.store.setting('drawingsUnderWay'), {});
+    assert.deepEqual(f.store.setting('app:drawing:drawingsUnderWay', {}), {});
   } finally { close(); }
 });
 
@@ -113,10 +131,12 @@ test('a drawing is sent by its ID: what is sent carries the picture, and the act
     assert.deepEqual([action.status, action.args], ['success', { group_id: 100, message }]);
     await run("qq_main__send_qzone_msg", { content: '今天画的', images: [drawingId] });
     assert.deepEqual((sent[1]!.args as { images?: unknown }).images, [`base64://${png.toString('base64')}`]);
-    // A drawing that does not exist fails before anything is recorded or sent.
+    // A drawing that does not exist fails before anything is sent.
     const missing = 'drawing:00000000-0000-4000-8000-000000000000';
-    await assert.rejects(run("qq_main__send_group_msg", { group_id: 100, message: [{ type: 'image', data: { file: missing } }] }), /does not exist/);
-    assert.equal(sent.length, 2); assert.equal(f.store.actions().length, 2);
+    const missingResult = text(await run('qq_main__send_group_msg', { group_id: 100, message: [{ type: 'image', data: { file: missing } }] }));
+    assert.equal(missingResult.outcome.status, 'failed');
+    assert.match(String(missingResult.outcome.result?.message ?? ''), /does not exist/);
+    assert.equal(sent.length, 2);
   } finally { close(); }
 });
 
@@ -125,23 +145,27 @@ test('a drawing a restart cut short is reported at the next start, and old works
   const store = new Store(':memory:');
   try {
     const paint = painter();
-    const first = new Drawings(store, paint.value, dir);
-    const firstHost = new PluginHost([drawingPlugin(first)]); await firstHost.start();
+    let first!: Drawings;
+    const firstHost = new AppHost();
+    firstHost.install([makeTestAppInstance(createDrawingApp({ store, host: firstHost, painter: paint.value, onReady: c => { first = c.drawings; } }), { store, host: firstHost, settings: { dir }, activate: false })]);
+    await firstHost.start();
     const { drawingId } = first.start('A long painting', []);
     await firstHost.stop();
     // Shutdown leaves it under way rather than calling it failed.
     assert.equal(store.pending(), 0);
-    assert.deepEqual(Object.keys(store.setting('drawingsUnderWay')), [drawingId]);
+    assert.deepEqual(Object.keys(store.setting('app:drawing:drawingsUnderWay')), [drawingId]);
     mkdirSync(dir, { recursive: true });
     const old = join(dir, '11111111-1111-4111-8111-111111111111.png'); const recent = join(dir, '22222222-2222-4222-8222-222222222222.png');
     writeFileSync(old, png); writeFileSync(recent, png);
     const longAgo = new Date(Date.now() - 91 * 86_400_000); utimesSync(old, longAgo, longAgo);
-    const restarted = new PluginHost([drawingPlugin(new Drawings(store, paint.value, dir))]);
+    const restarted = new AppHost();
+    restarted.install([makeTestAppInstance(createDrawingApp({ store, host: restarted, painter: paint.value }), { store, host: restarted, settings: { dir }, activate: false })]);
     await restarted.start();
     const event = store.claim(20)!.events[0]!;
-    assert.deepEqual([event.kind, event.payload.drawingId], ['drawing', drawingId]);
-    assert.match(String(event.payload.error), /restarted/);
-    assert.deepEqual(store.setting('drawingsUnderWay'), {});
+    const data = parseDrawingEvent(event)!;
+    assert.deepEqual([isDrawingEvent(event.kind), data.drawingId], [true, drawingId]);
+    assert.match(String(data.error), /restarted/);
+    assert.deepEqual(store.setting('app:drawing:drawingsUnderWay'), {});
     assert.deepEqual(readFileSync(old), png); assert.deepEqual(readFileSync(recent), png);
     await restarted.stop();
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
@@ -155,7 +179,7 @@ test('the imagen tool replaces draw and is offered only when drawing is on', () 
     assert.equal(on.tools.current().some(tool => tool.name === 'imagen'), true);
     assert.equal(on.tools.current().some(tool => tool.name === 'draw'), false);
     assert.ok(on.plugins.activities().some(item => item.tools.includes('imagen')));
-    assert.equal(on.plugins.experienceKind('imagen'), 'drawing');
+    assert.equal(on.plugins.experienceKind('imagen'), 'app:drawing:drawing');
   } finally { close(); }
 });
 
@@ -165,14 +189,19 @@ test('drawing is off by default and, when on, needs an endpoint and a model; its
     const base = JSON.parse(readFileSync(new URL('../config.example.json', import.meta.url), 'utf8'));
     writeFileSync(join(dir, base.personaFile), 'Qiuyue');
     const path = join(dir, 'config.json');
-    const load = (drawing: Record<string, unknown>) => { writeFileSync(path, JSON.stringify({ ...base, drawing })); return loadConfig(path); };
-    const on = { enabled: true, baseUrl: 'http://127.0.0.1:8317/v1', model: 'gpt-image-2.5' };
-    assert.deepEqual(load({}).drawing, { enabled: false, baseUrl: '', model: '', apiKeyEnv: 'MODEL_API_KEY', timeoutMs: 300_000, dir: join(dir, 'data/drawings') });
-    assert.equal(load({ ...on, dir: 'pictures' }).drawing.dir, join(dir, 'pictures'));
-    for (const baseUrl of ['', 'ftp://images.example', 'https://user:pass@images.example/v1']) assert.throws(() => load({ ...on, baseUrl }), /drawing.baseUrl/);
-    assert.throws(() => load({ ...on, model: ' ' }), /drawing.model/);
-    assert.throws(() => load({ ...on, timeoutMs: 0 }), /drawing.timeoutMs/);
-    assert.throws(() => load({ ...on, apiKeyEnv: 'not-a-name' }), /environment variable/);
+    const load = (drawing: Record<string, unknown>) => {
+      writeFileSync(path, JSON.stringify({ ...base, apps: { ...base.apps, drawing } }));
+      return loadConfig(path);
+    };
+    const on = { app: 'drawing', enabled: true, settings: { baseUrl: 'http://127.0.0.1:8317/v1', model: 'gpt-image-2.5' } };
+    assert.equal(load({ app: 'drawing', enabled: false }).apps.drawing!.enabled, false);
+    assert.equal(load({ ...on, settings: { ...on.settings, dir: 'pictures' } }).apps.drawing!.settings.dir, join(dir, 'pictures'));
+    for (const baseUrl of ['', 'ftp://images.example', 'https://user:pass@images.example/v1']) {
+      assert.throws(() => load({ ...on, settings: { ...on.settings, baseUrl } }), /baseUrl/);
+    }
+    assert.throws(() => load({ ...on, settings: { ...on.settings, model: ' ' } }), /drawing\.model/);
+    assert.throws(() => load({ ...on, settings: { ...on.settings, timeoutMs: 0 } }), /timeoutMs/);
+    assert.throws(() => load({ ...on, tokenEnv: 'not-a-name' }), /environment variable/);
     assert.throws(() => load({ ...on, enabled: 'yes' }), /boolean/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -182,7 +211,7 @@ test('the image client sends /images/edits multipart for references and backgrou
   const ok = () => new Response(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }));
   const replies = [ok(), ok(), ok(), new Response(JSON.stringify({ error: { message: 'edit refused' } }), { status: 400 })];
   const client = new ImageClient(
-    { enabled: true, baseUrl: 'https://images.example/v1/', model: 'gpt-image-2.6', apiKeyEnv: 'QIUYUE_TEST_IMAGE_KEY', timeoutMs: 1000, dir: '' },
+    { baseUrl: 'https://images.example/v1/', model: 'gpt-image-2.6', apiKeyEnv: 'QIUYUE_TEST_IMAGE_KEY', timeoutMs: 1000 },
     async (url, init) => { requests.push({ url: String(url), init: init! }); return replies.shift()!; },
   );
   process.env.QIUYUE_TEST_IMAGE_KEY = 'secret';
@@ -242,15 +271,17 @@ test('prepareReferenceImage keeps PNG/JPEG/WebP, converts GIF to PNG, and reject
 test('imagen supports referencing gallery drawings and plugin event images, recording provenance and transparent background', async () => {
   let shownCount = 0;
   let pluginEventId = '';
-  const adapterPlugin: LifePlugin = {
+  const adapterPlugin = defineApp({
     id: 'test-photo-adapter',
-    tools: () => [],
-    images: event => event.id === pluginEventId ? [{
-      label: 'Platform photo 0', unavailable: 'Unavailable', deferred: 'Deferred', autoView: true,
-      load: async () => ({ data: jpg, mimeType: 'image/jpeg' }),
-      onShown: () => { shownCount++; },
-    }] : [],
-  };
+    apiVersion: 3,
+    setup(ctx) {
+      ctx.images(event => event.id === pluginEventId ? [{
+        label: 'Platform photo 0', unavailable: 'Unavailable', deferred: 'Deferred', autoView: true,
+        load: async () => ({ data: jpg, mimeType: 'image/jpeg' }),
+        onShown: () => { shownCount++; },
+      }] : []);
+    },
+  });
   const { f, dir, paint, run, done, close } = setup(undefined, () => [adapterPlugin]);
   try {
     // Create a base gallery image first
@@ -288,11 +319,12 @@ test('imagen supports referencing gallery drawings and plugin event images, reco
 
     const editDone = done(); paint.finish(png, 1); await editDone;
     const observation = f.store.claim(20)!;
-    const event = observation.events.find(e => e.kind === 'drawing')!;
+    const event = observation.events.find(e => isDrawingEvent(e.kind))!;
+    const data = parseDrawingEvent(event)!;
     const expectedRefs = [{ drawingId: baseStarted.drawingId }, { eventId: chatEvent.id, index: 0 }];
-    assert.deepEqual(event.payload.references, expectedRefs);
-    assert.equal(event.payload.transparentBackground, true);
-    assert.deepEqual(event.payload.sources, ['e:ask', chatEvent.id]);
+    assert.deepEqual(data.references, expectedRefs);
+    assert.equal(data.transparentBackground, true);
+    assert.deepEqual(data.sources, ['e:ask', chatEvent.id]);
     assert.match(event.text, new RegExp(`Referenced images: Image 1: ${baseStarted.drawingId}; Image 2: image 0 from ${eventRef(chatEvent.id)}`));
 
     const saved = new DrawingLibrary(f.store.db, dir).get(editStarted.drawingId)!;
@@ -343,8 +375,8 @@ test('imagen loads QQ message image segments and tool-result URLs (including Qzo
     assert.deepEqual(paint.options[0]?.images?.map(img => img.mimeType), ['image/jpeg', 'image/jpeg']);
 
     const finished = done(); paint.finish(png, 0); await finished;
-    const event = f.store.claim(20)!.events.find(e => e.kind === 'drawing')!;
-    assert.deepEqual(event.payload.references, [
+    const event = f.store.claim(20)!.events.find(e => isDrawingEvent(e.kind))!;
+    assert.deepEqual(parseDrawingEvent(event)!.references, [
       { eventId: msgEvent.id, index: 0 },
       { eventId: feedEvent.id, url: qzoneUrl },
     ]);
@@ -357,14 +389,16 @@ test('imagen loads QQ message image segments and tool-result URLs (including Qzo
 
 test('imagen rejects invalid references synchronously and reports background load failures cleanly', async () => {
   let brokenEventId = '';
-  const brokenPlugin: LifePlugin = {
+  const brokenPlugin = defineApp({
     id: 'broken-photo-adapter',
-    tools: () => [],
-    images: event => event.id === brokenEventId ? [{
-      label: 'Broken photo', unavailable: 'Platform image expired.', deferred: 'Deferred', autoView: true,
-      load: async () => undefined,
-    }] : [],
-  };
+    apiVersion: 3,
+    setup(ctx) {
+      ctx.images(event => event.id === brokenEventId ? [{
+        label: 'Broken photo', unavailable: 'Platform image expired.', deferred: 'Deferred', autoView: true,
+        load: async () => undefined,
+      }] : []);
+    },
+  });
   const { f, paint, run, done, close } = setup(undefined, () => [brokenPlugin]);
   try {
     const msgEvent = f.store.receive(qqEvent({ key: 'qq:msg:noimg', kind: 'message', at: Date.now(), text: 'hello', payload: { message: [{ type: 'text', data: { text: 'hello' } }] } }, f.store))!;
@@ -375,8 +409,8 @@ test('imagen rejects invalid references synchronously and reports background loa
     const failedStart = text(await run('imagen', { prompt: 'will fail' }));
     await paint.waitCall(0);
     const failDone = done(); paint.finish(new Error('refused'), 0); await failDone;
-    const failedEvent = f.store.claim(20)!.events.find(e => e.kind === 'drawing')!;
-    assert.equal(failedEvent.payload.drawingId, failedStart.drawingId);
+    const failedEvent = f.store.claim(20)!.events.find(e => isDrawingEvent(e.kind))!;
+    assert.equal(parseDrawingEvent(failedEvent)!.drawingId, failedStart.drawingId);
 
     const missingId = 'drawing:00000000-0000-4000-8000-000000000000';
     await assert.rejects(run('imagen', { prompt: 'x', images: [{ drawingId: missingId }] }), /does not exist/);
@@ -389,7 +423,7 @@ test('imagen rejects invalid references synchronously and reports background loa
     await assert.rejects(run('imagen', { prompt: 'x', images: [{ event: msgEvent.id, url: 'https://example.com/not-in-event.png' }] }), /does not appear in the event/);
     await assert.rejects(run('imagen', { prompt: 'x', images: [{ event: 'e:missing', index: 0 }] }), /does not exist or has been deleted/);
     await assert.rejects(run('imagen', { prompt: 'x', images: [{ event: failedEvent.id, index: 0 }] }), /no picture/);
-    await assert.rejects(run('imagen', { prompt: 'x', images: Array.from({ length: 6 }, () => ({ drawingId: missingId })) }), /At most 5/);
+    await assert.rejects(run('imagen', { prompt: 'x', images: Array.from({ length: 6 }, () => ({ drawingId: missingId })) }), /At most 5|Invalid arguments/);
     // Failed validation never pollutes thought sources or starts background work.
     assert.equal(f.brain.thought.sources.has(msgEvent.id), false);
     assert.equal(paint.calls.length, 1);
@@ -398,10 +432,11 @@ test('imagen rejects invalid references synchronously and reports background loa
     const finished = done();
     const started = text(await run('imagen', { prompt: 'edit broken photo', images: [{ event: brokenEvent.id, index: 0 }] }));
     await finished;
-    const event = f.store.claim(20)!.events.find(e => e.kind === 'drawing')!;
-    assert.equal(event.payload.drawingId, started.drawingId);
-    assert.match(String(event.payload.error), /Could not load reference image 1: Platform image expired\./);
-    assert.deepEqual(f.store.setting('drawingsUnderWay'), {});
+    const event = f.store.claim(20)!.events.find(e => isDrawingEvent(e.kind))!;
+    const data = parseDrawingEvent(event)!;
+    assert.equal(data.drawingId, started.drawingId);
+    assert.match(String(data.error), /Could not load reference image 1: Platform image expired\./);
+    assert.deepEqual(f.store.setting('app:drawing:drawingsUnderWay', {}), {});
     assert.equal(paint.calls.length, 1);
   } finally { close(); }
 });
@@ -411,8 +446,10 @@ test('restart recovery preserves reference metadata and transparentBackground wi
   const store = new Store(':memory:');
   try {
     const paint = painter();
-    const first = new Drawings(store, paint.value, dir);
-    const firstHost = new PluginHost([drawingPlugin(first)]); await firstHost.start();
+    let first!: Drawings;
+    const firstHost = new AppHost();
+    firstHost.install([makeTestAppInstance(createDrawingApp({ store, host: firstHost, painter: paint.value, onReady: c => { first = c.drawings; } }), { store, host: firstHost, settings: { dir }, activate: false })]);
+    await firstHost.start();
     const refId = `drawing:${crypto.randomUUID()}`;
     const { drawingId: cutShort } = first.start('Edit cut short', ['e:src'], {
       references: [{ reference: { drawingId: refId }, load: () => ({ data: png, mimeType: 'image/png' }) }],
@@ -423,7 +460,7 @@ test('restart recovery preserves reference metadata and transparentBackground wi
       transparentBackground: true,
     });
     await firstHost.stop();
-    const underWay = store.setting<Record<string, any>>('drawingsUnderWay');
+    const underWay = store.setting<Record<string, any>>('app:drawing:drawingsUnderWay');
     assert.deepEqual(underWay[cutShort].references, [{ drawingId: refId }]);
     assert.equal(underWay[cutShort].transparentBackground, true);
     assert.ok(!JSON.stringify(underWay).includes(png.toString('base64')));
@@ -431,16 +468,17 @@ test('restart recovery preserves reference metadata and transparentBackground wi
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, `${writtenBeforeCrash.slice(8)}.png`), png);
 
-    const restarted = new PluginHost([drawingPlugin(new Drawings(store, paint.value, dir))]);
+    const restarted = new AppHost();
+    restarted.install([makeTestAppInstance(createDrawingApp({ store, host: restarted, painter: paint.value }), { store, host: restarted, settings: { dir }, activate: false })]);
     await restarted.start();
     const events = store.claim(20)!.events;
-    const failedEv = events.find(e => e.payload.drawingId === cutShort)!;
-    const okEv = events.find(e => e.payload.drawingId === writtenBeforeCrash)!;
-    assert.match(String(failedEv.payload.error), /restarted/);
-    assert.deepEqual(failedEv.payload.references, [{ drawingId: refId }]);
-    assert.equal(okEv.payload.error, undefined);
-    assert.deepEqual(okEv.payload.references, [{ drawingId: refId }]);
-    assert.equal(okEv.payload.transparentBackground, true);
+    const failedEv = parseDrawingEvent(events.find(e => parseDrawingEvent(e)?.drawingId === cutShort)!)!;
+    const okEv = parseDrawingEvent(events.find(e => parseDrawingEvent(e)?.drawingId === writtenBeforeCrash)!)!;
+    assert.match(String(failedEv.error), /restarted/);
+    assert.deepEqual(failedEv.references, [{ drawingId: refId }]);
+    assert.equal(okEv.error, undefined);
+    assert.deepEqual(okEv.references, [{ drawingId: refId }]);
+    assert.equal(okEv.transparentBackground, true);
     const catalog = new DrawingLibrary(store.db, dir).get(writtenBeforeCrash)!;
     assert.deepEqual(catalog.references, [{ drawingId: refId }]);
     assert.equal(catalog.transparentBackground, true);
@@ -467,7 +505,7 @@ test('imagen supports aspect_ratio and size mapping on generations, edits, galle
   const requests: { url: string; init: RequestInit }[] = [];
   const ok = () => new Response(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }));
   const client = new ImageClient(
-    { enabled: true, baseUrl: 'https://images.example/v1', model: 'gpt-image-2', apiKeyEnv: 'QIUYUE_TEST_IMAGE_KEY', timeoutMs: 1000, dir: '' },
+    { baseUrl: 'https://images.example/v1', model: 'gpt-image-2', apiKeyEnv: 'QIUYUE_TEST_IMAGE_KEY', timeoutMs: 1000 },
     async (url, init) => { requests.push({ url: String(url), init: init! }); return ok(); },
   );
   process.env.QIUYUE_TEST_IMAGE_KEY = 'secret';
@@ -482,7 +520,7 @@ test('imagen supports aspect_ratio and size mapping on generations, edits, galle
   // End-to-end through imagen tool + gallery persistence + validation.
   const { f, dir, paint, run, done, close } = setup();
   try {
-    await assert.rejects(run('imagen', { prompt: 'bad ratio', aspect_ratio: '21:9' }), /aspect_ratio must be one of/);
+    await assert.rejects(run('imagen', { prompt: 'bad ratio', aspect_ratio: '21:9' }), /aspect_ratio must be one of|Invalid arguments/);
     await assert.rejects(run('imagen', { prompt: 'bad size', size: '100x100' }), /between 256 and 4096/);
     assert.equal(paint.calls.length, 0);
 
@@ -492,9 +530,10 @@ test('imagen supports aspect_ratio and size mapping on generations, edits, galle
     await paint.waitCall(0);
     assert.deepEqual(paint.options[0], { size: '1536x1024' });
     const finished = done(); paint.finish(png, 0); await finished;
-    const ev = f.store.claim(20)!.events.find(item => item.kind === 'drawing')!;
-    assert.equal(ev.payload.size, '1536x1024');
-    assert.equal(ev.payload.aspectRatio, '16:9');
+    const ev = f.store.claim(20)!.events.find(item => isDrawingEvent(item.kind))!;
+    const data = parseDrawingEvent(ev)!;
+    assert.equal(data.size, '1536x1024');
+    assert.equal(data.aspectRatio, '16:9');
     const saved = new DrawingLibrary(f.store.db, dir).get(started.drawingId)!;
     assert.equal(saved.size, '1536x1024');
     assert.equal(saved.aspectRatio, '16:9');

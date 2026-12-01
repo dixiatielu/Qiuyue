@@ -43,7 +43,8 @@ export class ProviderProfiles {
       catch { /* an invalid endpoint does not hide the others */ }
     }
     try { add(`${new URL(raw.embedding?.baseUrl).host}`, 'openai-completions', raw.embedding?.baseUrl, raw.embedding?.apiKeyEnv); } catch { /* likewise */ }
-    try { add(`${new URL(raw.drawing?.baseUrl).host}`, 'openai-completions', raw.drawing?.baseUrl, raw.drawing?.apiKeyEnv); } catch { /* likewise */ }
+    const drawing = raw.apps?.drawing && typeof raw.apps.drawing === 'object' ? raw.apps.drawing : undefined;
+    try { add(`${new URL(drawing?.settings?.baseUrl).host}`, 'openai-completions', drawing?.settings?.baseUrl, drawing?.tokenEnv ?? drawing?.settings?.apiKeyEnv ?? 'MODEL_API_KEY'); } catch { /* likewise */ }
     return [...seen.values()];
   }
   save(providers: ProviderProfile[]) {

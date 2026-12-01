@@ -11,7 +11,14 @@ import { fileURLToPath } from 'node:url';
 import type { AppManifest } from '../app-sdk.js';
 import type { BuiltinAppRegistration } from '../app-registry.js';
 import type { AppHost } from '../app-host.js';
+import {
+  projectActionDisplay,
+  type DisplayMessage,
+  type DisplayProjector,
+  type MediaPreviewResolver,
+} from '../display-message.js';
 import type { SemanticSource } from '../embedding.js';
+import type { ChatRecordFormatter } from '../record-format.js';
 import type { Store } from '../store.js';
 import type { ThoughtContext, ToolExtensions } from '../tool-runtime.js';
 import type { fetchImage, publicFetch } from '../web.js';
@@ -19,6 +26,8 @@ import {
   SNOWLUMA_MANIFEST,
   createSnowlumaRegistration,
   loadSnowlumaStaticCatalog,
+  snowlumaChatRecordFormatter,
+  snowlumaDisplayProjector,
   type SnowlumaAppDeps,
   type StickerEmbeddingConfig,
 } from './snowluma/index.js';
@@ -26,12 +35,16 @@ import {
   TELEGRAM_MANIFEST,
   createTelegramRegistration,
   loadTelegramStaticCatalog,
+  telegramChatRecordFormatter,
+  telegramDisplayProjector,
   type TelegramAppDeps,
 } from './telegram/index.js';
 import {
   DISCORD_MANIFEST,
   createDiscordRegistration,
   loadDiscordStaticCatalog,
+  discordChatRecordFormatter,
+  discordDisplayProjector,
   type DiscordAppDeps,
 } from './discord/index.js';
 import {
@@ -80,6 +93,34 @@ export const BUILTIN_APP_MANIFESTS: Readonly<Record<BuiltinAppId, AppManifest>> 
   'web-reader': WEB_READER_MANIFEST,
   'web-search': WEB_SEARCH_MANIFEST,
 });
+
+/** Built-in display projectors for historical and live records across built-in chat apps. */
+export const builtinDisplayProjectors: readonly DisplayProjector[] = [
+  snowlumaDisplayProjector,
+  telegramDisplayProjector,
+  discordDisplayProjector,
+];
+
+/** Project an outgoing action across the given display projectors (defaulting to built-in chat apps). */
+export function outgoingMessage(
+  kind: string,
+  args: Record<string, unknown>,
+  projectors: readonly DisplayProjector[] = builtinDisplayProjectors,
+  preview?: MediaPreviewResolver,
+): DisplayMessage | undefined {
+  return projectActionDisplay(
+    { id: '', key: '', fingerprint: '', kind, args, sources: [], status: 'pending', result: null, createdAt: 0 },
+    projectors,
+    preview,
+  ).message;
+}
+
+/** Built-in conversation record formatters for chat platforms shipped with the runtime. */
+export const builtinRecordFormatters: readonly ChatRecordFormatter[] = [
+  snowlumaChatRecordFormatter,
+  telegramChatRecordFormatter,
+  discordChatRecordFormatter,
+];
 
 export {
   SNOWLUMA_MANIFEST,

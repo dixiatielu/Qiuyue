@@ -1,4 +1,13 @@
-import type { EventSource } from './identity.js';
+import { parseConversationRef, type EventSource } from './identity.js';
+
+export type ConversationPolicyMode = 'normal' | 'addressed-only' | 'observe-only';
+export interface ConversationPolicy { mode: ConversationPolicyMode }
+export interface PoliciesConfig {
+  /** Per-conversation or pattern overrides: exact canonical conversation ref, 4-part wildcard ref (e.g. qq:900:group:*), conversation type (group|private|channel|thread), or *. */
+  conversations: Record<string, ConversationPolicy>;
+  /** Canonical person refs of noisy bots/actors whose events are persisted without waking thoughts. */
+  ignoredActors: string[];
+}
 export interface EnvironmentEvent {
   id: string;
   key: string;
@@ -86,3 +95,34 @@ export const isHeartbeat = (kind: string): boolean => kind === 'meta_event:heart
 export const eventChat = (event: Pick<EnvironmentEvent, 'source'>): string | undefined => event.source?.conversation;
 export const ambientEvent = (event: Pick<EnvironmentEvent, 'source'>): boolean => event.source !== undefined && event.source.attention !== 'normal';
 export const ownEvent = (event: Pick<EnvironmentEvent, 'source'>): boolean => event.source?.own === true;
+
+export function conversationPolicyMode(policies: PoliciesConfig | undefined, conversation: string | undefined): ConversationPolicyMode {
+  if (!policies || !conversation) return 'normal';
+  const rules = policies.conversations;
+  if (!rules) return 'normal';
+  if (rules[conversation]) return rules[conversation]!.mode;
+  const parsed = parseConversationRef(conversation);
+  if (!parsed) return rules['*']?.mode ?? 'normal';
+  const refParts = [parsed.platform, encodeURIComponent(parsed.accountId), parsed.type, encodeURIComponent(parsed.id)];
+  let bestScore = -1;
+  let bestMode: ConversationPolicyMode | undefined;
+  for (const [pattern, policy] of Object.entries(rules)) {
+    const parts = pattern.split(':');
+    if (parts.length !== 4) continue;
+    let matches = true;
+    let score = 0;
+    for (let i = 0; i < 4; i++) {
+      if (parts[i] === '*') continue;
+      if (parts[i] !== refParts[i]) { matches = false; break; }
+      score++;
+    }
+    if (matches && score > bestScore) { bestScore = score; bestMode = policy.mode; }
+  }
+  if (bestMode) return bestMode;
+  if (rules[parsed.type]) return rules[parsed.type]!.mode;
+  return rules['*']?.mode ?? 'normal';
+}
+
+export function isIgnoredActor(policies: PoliciesConfig | undefined, actor: string | undefined): boolean {
+  return Boolean(actor && policies?.ignoredActors?.includes(actor));
+}

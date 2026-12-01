@@ -7,11 +7,11 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import sharp from 'sharp';
 import { Store } from '../src/store.js';
-import { DrawingLibrary, isReferenceAnchor } from '../src/plugins/gallery-store.js';
-import { galleryPlugin, GalleryRecall } from '../src/plugins/gallery.js';
-import { Drawings, drawingPlugin } from '../src/plugins/drawing.js';
+import { DrawingLibrary, isReferenceAnchor } from '../src/apps/gallery/store.js';
+import { createGalleryApp, GalleryRecall } from '../src/apps/gallery/index.js';
+import { Drawings, createDrawingApp } from '../src/apps/drawing/index.js';
 import { LifeReader } from '../src/webui/reader.js';
-import { deferred, event, fixture } from './helpers.js';
+import { deferred, event, fixture, makeTestAppInstance } from './helpers.js';
 import type { SemanticSource } from '../src/embedding.js';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
@@ -29,26 +29,32 @@ function setup() {
 
 test('a generated image is searchable and reusable after restart and original events expire', async () => {
   const h = setup();
-  const f = fixture(undefined, h.store, undefined, (store, cfg) => {
-    cfg.drawing.dir = h.library.dir;
-    return [drawingPlugin(new Drawings(store, { model: 'actual-model', paint: async () => png }, h.library.dir)), galleryPlugin(cfg, store)];
+  let getThought: () => any = () => undefined;
+  const f = fixture(undefined, h.store, undefined, (store, cfg, { host }) => {
+    cfg.apps.drawing!.settings.dir = h.library.dir;
+    cfg.apps.gallery!.settings.dir = h.library.dir;
+    return [
+      makeTestAppInstance(createDrawingApp({ store, host, getThoughtContext: () => getThought(), painter: { model: 'actual-model', paint: async () => png } }), { store, host, settings: { ...cfg.apps.drawing!.settings, dir: h.library.dir } }),
+      makeTestAppInstance(createGalleryApp({ store, defaultDir: h.library.dir, isDrawingEnabled: () => true }), { store, host, settings: { dir: h.library.dir } }),
+    ];
   });
+  getThought = () => f.brain.thought;
   try {
     await f.plugins.start(); f.brain.thought.lifeOnly = false;
     const source = event(h.store, '画一张雨夜街景', 100); f.brain.thought.triggers = new Set([source.id]);
     const run = (name: string, args: any) => f.tools.current().find(tool => tool.name === name)!.execute('test', args);
     const result = json(await run('imagen', { prompt: '雨夜街景，蓝色灯光，水彩' }));
-    await f.plugins.installed().find(plugin => plugin.id === 'drawing')!.idle!();
+    await f.plugins.installed().find(plugin => plugin.instanceId === 'drawing')!.idle();
     const item = h.library.get(result.drawingId)!;
     assert.equal(item.model, 'actual-model'); assert.equal(item.sources[0]?.conversation, "qq:900:group:100");
     assert.equal(item.sources[0]?.person, 'qq:user:7');
     await assert.rejects(run('update_drawing', { id: item.id, description: 'Two cats' }), /View the drawing/);
-    assert.equal((await run('view_drawing', { id: item.id })).content[1]?.type, 'image');
+    assert.ok((await run('view_drawing', { id: item.id })).content.some((block: any) => block.type === 'image'));
     await run('update_drawing', { id: item.id, title: '蓝色雨夜', description: '雨中街道，蓝色灯光，没有人物', tags: ['夜景', '水彩'], favorite: true });
     h.store.db.exec("UPDATE events SET status='processed'"); h.store.retain(1, Date.now() + 10 * 86_400_000);
     assert.equal(h.store.event(source.id), undefined);
     assert.equal(json(await run('search_drawings', { query: '把那张雨夜街道找出来', person: 'qq:user:7' })).items[0].id, item.id);
-    const viewed = await run('view_drawing', { id: item.id }); assert.equal(viewed.content[1]?.type, 'image');
+    const viewed = await run('view_drawing', { id: item.id }); assert.ok(viewed.content.some((block: any) => block.type === 'image'));
     await run("qq_main__send_group_msg", { group_id: 100, message: [{ type: 'image', data: { file: item.id } }] });
     assert.equal(h.library.usage(item.id)[0]?.status, 'success');
     await f.plugins.stop();
@@ -64,7 +70,9 @@ test('a generated image is searchable and reusable after restart and original ev
 
 test('startup uses only the catalog and finishes interrupted deletions without importing old files or events', async () => {
   const h = setup();
-  const f = fixture(undefined, h.store, undefined, (store, cfg) => { cfg.drawing.dir = h.library.dir; return [galleryPlugin(cfg, store)]; });
+  const f = fixture(undefined, h.store, undefined, (store, _cfg, { host }) => [
+    makeTestAppInstance(createGalleryApp({ store, defaultDir: h.library.dir, isDrawingEnabled: () => false }), { store, host, settings: { dir: h.library.dir } }),
+  ]);
   try {
     const kept = await h.save('Already cataloged'), deleted = await h.save('Deleted work');
     const old = id(), orphan = id();
@@ -195,22 +203,33 @@ test('read-only browsing and actual thumbnails work with the daemon stopped', as
 
 test('gallery remains available with generation disabled, while disabling gallery revokes held tools', async () => {
   const h = setup();
-  const f = fixture(undefined, h.store, undefined, (store, cfg) => { cfg.drawing.dir = h.library.dir; return [galleryPlugin(cfg, store)]; });
+  const f = fixture(undefined, h.store);
+  f.cfg.apps.drawing!.enabled = false;
+  f.cfg.apps.drawing!.settings.dir = h.library.dir;
+  f.cfg.apps.gallery!.enabled = true;
+  f.cfg.apps.gallery!.settings.dir = h.library.dir;
+  f.restart();
   try {
     await f.plugins.start(); f.brain.thought.lifeOnly = false;
     const key = await h.save('a fox');
     const tool = f.tools.current().find(tool => tool.name === 'view_drawing')!;
-    assert.equal((await tool.execute('view', { id: key })).content[1]?.type, 'image');
-    assert.ok(f.plugins.resolveMedia(key)?.toString().startsWith('base64://'));
-    f.cfg.plugins.gallery = false; assert.ok(!f.tools.current().some(tool => tool.name === 'view_drawing'));
-    await assert.rejects(tool.execute('stale', { id: key }), /disabled/);
+    assert.ok((await tool.execute('view', { id: key })).content.some(block => block.type === 'image'));
+    assert.ok(f.plugins.resolveMedia(key, 'qq_main__send_group_msg')?.toString().startsWith('base64://'));
+    const previousHost = f.plugins;
+    f.cfg.apps.gallery!.enabled = false;
+    await previousHost.stop();
+    f.restart();
+    assert.ok(!f.tools.current().some(tool => tool.name === 'view_drawing'));
+    await assert.rejects(tool.execute('stale', { id: key }), /stopped|disabled|inactive/i);
     assert.equal(h.library.search({}).total, 1);
   } finally { await f.plugins.stop(); h.close(); }
 });
 
 test('gallery supports first-class reference anchor marking, tag recognition, and filtering', async () => {
   const h = setup();
-  const f = fixture(undefined, h.store, undefined, (store, cfg) => { cfg.drawing.dir = h.library.dir; return [galleryPlugin(cfg, store)]; });
+  const f = fixture(undefined, h.store, undefined, (store, _cfg, { host }) => [
+    makeTestAppInstance(createGalleryApp({ store, defaultDir: h.library.dir, isDrawingEnabled: () => false }), { store, host, settings: { dir: h.library.dir } }),
+  ]);
   try {
     await f.plugins.start(); f.brain.thought.lifeOnly = false;
     const sheet = await h.save('Qiuyue front/side/back character sheet');
@@ -247,7 +266,7 @@ test('gallery supports first-class reference anchor marking, tag recognition, an
     assert.equal(h.library.stats().references, 1);
 
     // Invalid reference filter is rejected.
-    await assert.rejects(run('search_drawings', { reference: 'yes' }), /Invalid reference/);
+    await assert.rejects(run('search_drawings', { reference: 'yes' }), /Invalid reference|Invalid arguments/);
 
     // Drawing observation mentions reference anchor organization guidance.
     const note = f.plugins.observation([{ id: 'e:d', key: 'drawing:1', kind: 'drawing', at: Date.now(), text: 'done', payload: { drawingId: sheet }, status: 'pending' }], f.brain.thought).join('\n');

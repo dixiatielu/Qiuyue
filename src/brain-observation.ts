@@ -13,7 +13,7 @@ import { estimateTokens, IMAGE_TOKENS, OBSERVATION_PREFIX } from './context.js';
 import { actionSummary, type RuntimeSnapshot } from './runtime-context.js';
 import { ChatRecord, DEFAULT_TIME_ZONE, observationText, recordOffset, recordTime } from './record.js';
 import { memoriesInView, type SemanticRecall } from './recall.js';
-import type { OnlineActivity } from './plugins.js';
+import type { OnlineActivity } from './app-host.js';
 import { mediaCarriage, type ModelOwner } from './model-config.js';
 
 export interface ObservationMessage {
@@ -161,7 +161,14 @@ export function buildRuntimeSnapshot(params: {
     platformAccounts: store.setting('platformAccounts', {}),
     now: new Date().toISOString(),
     timeZone: config.timeZone,
-    adapters: config.adapters.map(({ id, driver, accountId, tools }) => ({ id, driver, accountId, tools })),
+    apps: Object.entries(config.apps)
+      .filter(([, entry]) => entry.enabled)
+      .map(([instanceId, entry]) => ({
+        instanceId,
+        app: entry.app,
+        ...(entry.accountId !== undefined ? { accountId: entry.accountId } : {}),
+        tools: entry.tools,
+      })),
     settings: store.settings(),
     allowFiction: config.life.allowFiction,
     activeCommitmentsAndPlans: store.wakes(),
@@ -227,10 +234,13 @@ export function buildOnlineLife(config: Config, store: Store, tools: ToolSet): s
   const available = new Set(tools.current().map(tool => tool.name));
   const activities = tools.plugins.activities(onlineActivities, available);
   if (!activities.length) return;
-  const experienceKind = (tool: string) => tools.plugins.experienceKind(tool);
-  const last = store.lastExperienced(activities.flatMap(item => item.tools.map(experienceKind)));
+  const experienceKinds = (tool: string): string[] => {
+    const kind = tools.plugins.experienceKind(tool);
+    return kind.startsWith('app:') ? [kind, `adapter:${kind.slice(4)}`] : [kind];
+  };
+  const last = store.lastExperienced(activities.flatMap(item => item.tools.flatMap(experienceKinds)));
   const status = activities.map(({ activity, tools: activityTools, memoryKind, currentValue }) => {
-    const at = memoryKind ? store.lastMemoryAt(memoryKind) ?? 0 : Math.max(0, ...activityTools.map(name => last[experienceKind(name)] ?? 0));
+    const at = memoryKind ? store.lastMemoryAt(memoryKind) ?? 0 : Math.max(0, ...activityTools.flatMap(name => experienceKinds(name).map(kind => last[kind] ?? 0)));
     const setter = currentValue && activityTools.includes(currentValue.tool) ? currentValue : undefined;
     const args = setter && store.lastSuccessfulAction(setter.tool)?.args;
     const current = args ? setter!.read(args) : undefined;
@@ -318,24 +328,18 @@ export async function buildObservationMessage(params: {
   }
   let count = 0;
   const fits = () => count++ < config.limits.maxImages && held() + count * IMAGE_TOKENS <= contextTokens * 0.4;
-  // Plugin-produced pictures are seen before incoming chat images, within the same context budget.
+  // App-produced pictures are seen before incoming chat images, within the same context budget.
   const eventImages = observation.events.flatMap(event => tools.plugins.images(event).filter(image => image.autoView));
   const orderedImages = [
     ...eventImages.filter(image => (image.priority ?? 'primary') !== 'message'),
     ...eventImages.filter(image => image.priority === 'message'),
   ];
+  const seenFaces = new Set<string>();
   for (const image of orderedImages) {
-    if (!fits()) { content.push({ type: 'text', text: image.deferred }); continue; }
-    let picture;
-    try { picture = await image.load(signal); } catch { signal.throwIfAborted(); }
-    if (!picture) { count--; content.push({ type: 'text', text: image.unavailable }); continue; }
-    const prepared = await prepareModelImage(picture.data, picture.mimeType, model);
-    content.push({ type: 'text', text: image.label }, { type: 'image', data: prepared.data.toString('base64'), mimeType: prepared.mimeType });
-    image.onShown?.();
-  }
-  // Supplementary plugin pictures follow the images in the chat and use the same budget.
-  for (const image of tools.plugins.supplementalImages(observation.events, thought)) {
-    if (!image.autoView) continue;
+    if (image.label.startsWith('QQ system face ')) {
+      if (seenFaces.has(image.label)) continue;
+      seenFaces.add(image.label);
+    }
     if (!fits()) { if (image.deferred) content.push({ type: 'text', text: image.deferred }); continue; }
     let picture;
     try { picture = await image.load(signal); } catch { signal.throwIfAborted(); }

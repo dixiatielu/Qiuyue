@@ -1,40 +1,79 @@
-import { qqEvent } from './helpers.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import { Type } from 'typebox';
 import { Check } from 'typebox/value';
-import { config } from './helpers.js';
-import { loadConfig, type AdapterConfig } from '../src/config.js';
+import { config, makeTestAppInstance, qqEvent } from './helpers.js';
+import { loadConfig } from '../src/config.js';
 import { Store } from '../src/store.js';
-import { createPlugins } from '../src/plugins/index.js';
-import { PluginHost } from '../src/plugins.js';
+import { defineApp } from '../src/app-sdk.js';
+import { AppHost, createAppInstance } from '../src/app-host.js';
+import { AppRegistry } from '../src/app-registry.js';
+import { AppManager } from '../src/app-manager.js';
+import { loadExternalAppModule } from '../src/app-loader.js';
+import { compactCatalogSchema } from '../src/app-native.js';
 import { ToolRuntime, type ThoughtContext } from '../src/tool-runtime.js';
-import { nativeAdapterPlugin, compactSchema } from '../src/adapters/native.js';
-import { telegramAdapter, telegramCatalog, TelegramClient } from '../src/adapters/telegram/index.js';
+import { createTelegramApp, loadTelegramStaticCatalog, TelegramClient, TELEGRAM_MANIFEST } from '../src/apps/telegram/index.js';
+import { createSnowlumaApp, SNOWLUMA_MANIFEST } from '../src/apps/snowluma/index.js';
+import { getSnowlumaCatalog } from '../src/apps/snowluma/catalog.js';
+import { createGalleryApp } from '../src/apps/gallery/index.js';
+import { DrawingLibrary } from '../src/apps/gallery/store.js';
 import { ActionNotDispatchedError, definitelyFailed, isActionNotDispatched, isNativeApiError, NativeApiError, nativeErrorResult, nativeToolName } from '../src/platform.js';
 import { ChatRecord } from '../src/record.js';
-import { conversationRef } from '../src/identity.js';
-import { getSnowLumaCatalog } from '../src/adapters/snowluma/catalog.js';
-import { loadUserPlugin } from '../src/plugin-loader.js';
 import { spawnSync } from 'node:child_process';
 
-const tg = (overrides: Partial<AdapterConfig> = {}): AdapterConfig => ({ id: 'tg_main', driver: 'telegram', accountId: '900', tokenEnv: 'TG_TOKEN', receive: 'manual', tools: { allow: '*', deny: [] }, groups: [], maxStreamBytes: 1_000_000, maxFileBytes: 1_000_000, ...overrides });
+const telegramCatalog = loadTelegramStaticCatalog();
+const tgDefaults = TELEGRAM_MANIFEST.defaults as Record<string, unknown>;
+const tgSettings = (overrides: Record<string, unknown> = {}) => ({ ...tgDefaults, receive: 'manual', maxFileBytes: 1_000_000, ...overrides });
 const response = (result: unknown) => new Response(JSON.stringify({ ok: true, result }), { headers: { 'content-type': 'application/json' } });
-function bind(store: Store, host: PluginHost) {
-  const cfg = config(); cfg.adapters = [];
+
+function bind(store: Store, host: AppHost) {
+  const cfg = config();
+  cfg.apps = {};
   const thought: ThoughtContext = { generation: store.settings().generation, sources: new Set(), triggers: new Set(), lifeOnly: false };
   const runtime = new ToolRuntime(cfg, store, () => thought, host);
   const tools = host.bind(runtime)([]);
   const run = async (name: string, args: Record<string, unknown> = {}) => {
-    const tool = tools.find(tool => tool.name === name); assert.ok(tool, name);
+    const tool = tools.find(tool => tool.name === name);
+    assert.ok(tool, name);
     return JSON.parse(((await tool.execute('test', args)).content[0] as { text: string }).text);
   };
   return { run, tools, thought, runtime };
+}
+
+async function makeTelegramInstance(
+  store: Store,
+  host: AppHost,
+  fetcher: typeof fetch,
+  options: {
+    instanceId?: string;
+    accountId?: string;
+    settings?: Record<string, unknown>;
+    permissions?: { allow: '*' | string[]; deny: string[] };
+    token?: string;
+    dataDir?: string;
+  } = {},
+) {
+  const dir = options.dataDir ?? mkdtempSync(join(tmpdir(), 'qiuyue-tg-inst-'));
+  const instanceId = options.instanceId ?? 'tg_main';
+  const instance = await createAppInstance({
+    definition: createTelegramApp({ fetcher }),
+    instanceId,
+    account: { platform: 'telegram', accountId: options.accountId ?? '900' },
+    tokenEnv: 'TG_TOKEN',
+    settings: tgSettings(options.settings),
+    permissions: options.permissions ?? { allow: '*', deny: [] },
+    directory: dir,
+    dataDirectory: join(dir, instanceId),
+    store,
+    credential: () => options.token ?? '900:test',
+    host,
+  });
+  return { instance, dir, cleanupDir: () => { if (!options.dataDir) rmSync(dir, { recursive: true, force: true }); } };
 }
 
 test('Telegram catalog covers every declared API member, with native nested parameters', () => {
@@ -46,13 +85,13 @@ test('Telegram catalog covers every declared API member, with native nested para
   assert.equal(Check(schema as any, { chat_id: '-100123', media: [{ type: 'photo', media: { file: '/tmp/photo.png' }, caption: 'nested' }] }), true);
   assert.equal(Check(schema as any, { chat_id: '-100123', media: [{ type: 'made_up_type', media: 'id' }] }), false);
   const input = Type.Object({ title: Type.String({ description: 'title prose' }), description: Type.String(), choice: { const: { title: 'literal', description: 'data' } } as any });
-  const compact = compactSchema(input);
+  const compact = compactCatalogSchema(input);
   assert.ok(compact.properties.title); assert.ok(compact.properties.description);
   assert.equal(compact.properties.title.description, undefined);
   assert.deepEqual(compact.properties.choice.const, { title: 'literal', description: 'data' });
 });
 
-test('one host exposes every SnowLuma and Telegram operation and routes each account without parameter loss', async t => {
+test('one host exposes every SnowLuma and Telegram operation and routes each account without parameter loss', async () => {
   const server = createServer(); const ws = new WebSocketServer({ server });
   const sent: any[] = [];
   ws.on('connection', socket => socket.on('message', bytes => {
@@ -64,18 +103,36 @@ test('one host exposes every SnowLuma and Telegram operation and routes each acc
   }));
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const calls: { operation: string; args: any }[] = [];
-  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
-    const operation = url.split('/').at(-1)!; const args = JSON.parse(String(init.body)); calls.push({ operation, args });
+  const tgFetcher = (async (url: string, init?: RequestInit) => {
+    const operation = String(url).split('/').at(-1)!; const args = JSON.parse(String(init?.body)); calls.push({ operation, args });
     return response(operation === 'getMe' ? { id: 900, username: 'example_bot' } : operation === 'getWebhookInfo' ? { url: '' } : { message_id: 56, chat: { id: -100123, type: 'channel' }, extra: { preserved: true } });
+  }) as typeof fetch;
+
+  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-dual-host-'));
+  const store = new Store(':memory:');
+  const host = new AppHost();
+  const qqInstance = await createAppInstance({
+    definition: createSnowlumaApp({ store }),
+    instanceId: 'qq_main',
+    account: { platform: 'qq', accountId: '900' },
+    settings: { ...(SNOWLUMA_MANIFEST.defaults as Record<string, unknown>), url: `ws://127.0.0.1:${(server.address() as any).port}`, groups: [] },
+    permissions: { allow: '*', deny: [] },
+    directory: dir,
+    dataDirectory: join(dir, 'qq_main'),
+    store,
+    credential: () => undefined,
+    host,
   });
-  const cfg = config(); cfg.adapters = [tg({ id: 'qq_main', driver: 'snowluma', url: `ws://127.0.0.1:${(server.address() as any).port}` }), tg()];
-  const store = new Store(':memory:'); const host = createPlugins(cfg, store, undefined, () => '900:dummy_test_token');
+  const tgBuilt = await makeTelegramInstance(store, host, tgFetcher, { dataDir: dir, token: '900:dummy_test_token' });
+  host.install([qqInstance, tgBuilt.instance]);
   try {
     const h = bind(store, host); await host.start();
-    for (const action of getSnowLumaCatalog().actions) assert.ok(h.tools.some(tool => tool.name === `qq_main__${action.name}`), action.name);
+    for (const action of getSnowlumaCatalog().actions) assert.ok(h.tools.some(tool => tool.name === `qq_main__${action.name}`), action.name);
     for (const action of telegramCatalog.actions) assert.ok(h.tools.some(tool => tool.name === `tg_main__${action.name}`), action.name);
     const qqArgs = { group_id: 100, message: [{ type: 'text', data: { text: 'qq' } }], auto_escape: false };
-    assert.equal((await h.run('qq_main__send_group_msg', qqArgs)).message_id, -24);
+    const qqRes = await h.run('qq_main__send_group_msg', qqArgs);
+    assert.equal(qqRes.outcome.status, 'success');
+    assert.equal(qqRes.outcome.result.message_id, -24);
     assert.deepEqual(sent.find(item => item.action === 'send_group_msg').params, qqArgs);
     const args = { chat_id: '@example_channel', text: 'telegram', reply_parameters: { message_id: 12, quote: 'nested' }, disable_notification: true };
     const result = await h.run('tg_main__sendMessage', args);
@@ -83,13 +140,16 @@ test('one host exposes every SnowLuma and Telegram operation and routes each acc
     assert.deepEqual(calls.find(call => call.operation === 'sendMessage')!.args, args);
     assert.equal(store.actionById(result.outcome.id)!.conversation, 'telegram:900:channel:-100123');
     assert.ok(store.actions().some(action => action.kind === 'qq_main__send_group_msg' && action.conversation === 'qq:900:group:100'));
-    await assert.rejects(h.run('qq_main__set_diy_online_status', { face_id: 21, wording: 'Listening to music' }), error => {
-      const receipt = JSON.parse((error as Error).message);
-      assert.equal(receipt.outcome, 'failed'); assert.equal(receipt.error.retcode, 100); return true;
-    });
+    const statusRes = await h.run('qq_main__set_diy_online_status', { face_id: 21, wording: 'Listening to music' });
+    assert.equal(statusRes.outcome.status, 'failed');
+    assert.equal(statusRes.outcome.result.retcode, 100);
     assert.equal(store.actions().find(action => action.kind === 'qq_main__set_diy_online_status')?.status, 'failed');
     assert.notEqual(nativeToolName('first', 'deleteMessage'), nativeToolName('second', 'deleteMessage'));
-  } finally { await host.stop(); store.close(); for (const socket of ws.clients) socket.terminate(); await new Promise<void>(resolve => ws.close(() => server.close(() => resolve()))); }
+  } finally {
+    await host.stop(); store.close(); rmSync(dir, { recursive: true, force: true });
+    for (const socket of ws.clients) socket.terminate();
+    await new Promise<void>(resolve => ws.close(() => server.close(() => resolve())));
+  }
 });
 
 test('Telegram multipart preserves nested media and file IDs; transport errors redact credentials and remain unknown', async () => {
@@ -112,31 +172,32 @@ test('Telegram updates preserve raw payloads and string identities, persist offs
   const store = new Store(':memory:');
   const update = { update_id: 44, message: { date: Math.floor(Date.now() / 1000), message_id: 9, chat: { id: -100123, type: 'supergroup' }, message_thread_id: 17, from: { id: 4_503_599_627_370_111, first_name: 'Friend' }, text: '@example_bot hello', entities: [{ type: 'mention', offset: 0, length: 12 }] }, future_field: { untouched: true } };
   const requests: any[] = [];
-  const adapter = telegramAdapter(tg(), () => '900:test', (async (url, init) => {
+  const host = new AppHost();
+  const built = await makeTelegramInstance(store, host, (async (url, init) => {
     const operation = String(url).split('/').at(-1); requests.push({ operation, args: JSON.parse(String(init?.body)) });
     return response(operation === 'getMe' ? { id: 900, username: 'example_bot' } : operation === 'getWebhookInfo' ? { url: '' } : [update]);
   }) as typeof fetch);
-  const host = new PluginHost([nativeAdapterPlugin(adapter, store)]);
+  host.install([built.instance]);
   try {
     const h = bind(store, host); await host.start();
     const result = await h.run('tg_main__getUpdates', { timeout: 0, offset: 44 }); assert.equal(result.outcome.status, 'success');
     const event = store.claim(20)!.events.find(event => event.kind === 'message')!;
     assert.deepEqual(event.payload, update); assert.equal(event.source!.actor, 'telegram:user:4503599627370111'); assert.equal(event.source!.addressed, true);
     assert.equal(event.source!.conversation, 'telegram:900:thread:-100123%2F17');
-    assert.equal(store.setting('adapter:telegram:900:offset'), 45);
+    assert.equal(store.setting('app:tg_main:offset'), 45);
     assert.equal(store.reviewBacklog().find(chat => chat.conversation === event.source!.conversation)?.messages, 1);
     assert.match(new ChatRecord(store, event.source!.conversation!).page(0, 20).text, /Friend.*hello/);
     await h.run('tg_main__getUpdates', { timeout: 0, offset: 44 });
     assert.equal(store.db.prepare("SELECT count(*) AS n FROM events WHERE kind='message'").get()!.n, 1, 'update replay deduplicates');
-  } finally { await host.stop(); store.close(); }
+  } finally { await host.stop(); store.close(); built.cleanupDir(); }
 });
 
 test('binding a canonical QQ account preserves records and separates another account', () => {
   const store = new Store(':memory:'); store.bindPlatformAccount('qq_main', { platform: 'qq', accountId: String(900) });
   const event = store.receive(qqEvent({ key: 'old', kind: 'message', at: 123, groupId: 100, actorId: 7, text: 'legacy', payload: { message_id: 1, message: [{ type: 'text', data: { text: 'legacy' } }] } }, store))!;
-  const memory = store.writeMemory({ kind: 'impression', scope: "person:qq:user:7", title: 'Friend', content: 'Likes music', importance: 5, sources: [event.id] }, false);
-  const action = store.beginAction('old-action', "qq_main__send_group_msg", { group_id: 100, message: 'hello' }, [event.id], [], null, "qq:900:group:100").action;
-  store.finishAction(action.id, 'success', { message_id: 2 }); store.setSetting('reviewMarks', { "qq:900:group:100": 100 });
+  const memory = store.writeMemory({ kind: 'impression', scope: 'person:qq:user:7', title: 'Friend', content: 'Likes music', importance: 5, sources: [event.id] }, false);
+  const action = store.beginAction('old-action', 'qq_main__send_group_msg', { group_id: 100, message: 'hello' }, [event.id], [], null, 'qq:900:group:100').action;
+  store.finishAction(action.id, 'success', { message_id: 2 }); store.setSetting('reviewMarks', { 'qq:900:group:100': 100 });
   try {
     store.bindPlatformAccount('qq_main', { platform: 'qq', accountId: '900' });
     assert.deepEqual(store.event(event.id)!.payload, event.payload);
@@ -152,51 +213,113 @@ test('binding a canonical QQ account preserves records and separates another acc
   } finally { store.close(); }
 });
 
-test('third-party plugins register native catalogs through the public SDK and obey permissions and revocation', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-native-plugin-')); const store = new Store(':memory:'); const cfg = config();
-  cfg.extensions.directory = dir; cfg.extensions.dataDirectory = join(dir, 'data');
-  const { mkdirSync } = await import('node:fs'); mkdirSync(join(dir, 'example'));
-  writeFileSync(join(dir, 'example', 'index.mjs'), `export default { id: 'example', apiVersion: 2, setup(ctx) {
-    ctx.adapter({ instance: 'discord_main', platform: 'discord', accountId: '18446744073709551615', version: 'fixture-1',
-      actions: [{ name: 'sendMessage', inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] }, readOnly: false }, { name: 'deleteMessage', inputSchema: { type: 'object' }, readOnly: false }], permissions: { allow: '*', deny: ['deleteMessage'] },
-      execute: async (operation, args) => ({ operation, args }),
-      stop: () => { globalThis.__testAdapterStopped = (globalThis.__testAdapterStopped ?? 0) + 1; },
-      start: context => context.publish({ key: 'hello', kind: 'message', text: 'Hello', payload: { original: true }, conversation: { type: 'channel', id: '12345678901234567890' }, actor: '98765432109876543210' })
-    });
-    ctx.tool({ name: 'cross_platform', parameters: { type: 'object' }, description: 'Send through a registered adapter', execute: (_args, call) => call.adapters.action('discord_main', 'sendMessage', { text: 'hello' }) });
-  } };`);
-  const loaded = await loadUserPlugin('example', cfg, store, () => undefined, AbortSignal.timeout(5000));
-  const host = new PluginHost([loaded.plugin]);
+test('third-party apps register native catalogs through SDK v3 and obey permissions and revocation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-native-app-'));
+  const store = new Store(':memory:');
+  const appDir = join(dir, 'example');
+  mkdirSync(appDir, { recursive: true });
+  writeFileSync(join(appDir, 'app.json'), JSON.stringify({
+    id: 'example',
+    apiVersion: 3,
+    name: 'Example',
+    version: '1.0.0',
+    traits: { multiInstance: true, account: { platform: 'discord', required: true } },
+  }));
+  writeFileSync(join(appDir, 'index.mjs'), `export default {
+    id: 'example',
+    apiVersion: 3,
+    traits: { multiInstance: true, account: { platform: 'discord', required: true } },
+    setup(ctx) {
+      ctx.catalog({
+        version: 'fixture-1',
+        actions: [
+          { name: 'sendMessage', inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] }, readOnly: false },
+          { name: 'deleteMessage', inputSchema: { type: 'object' }, readOnly: false },
+        ],
+        execute: async (operation, args) => ({ operation, args }),
+      });
+      ctx.onStart(() => {
+        ctx.publish({ key: 'hello', kind: 'message', text: 'Hello', payload: { original: true }, conversation: { type: 'channel', id: '12345678901234567890' }, actor: '98765432109876543210' });
+      });
+      ctx.onDispose(() => { globalThis.__testAdapterStopped = (globalThis.__testAdapterStopped ?? 0) + 1; });
+      ctx.tool({
+        name: 'cross_platform',
+        parameters: { type: 'object' },
+        description: 'Send through a registered app instance',
+        execute: (_args, call) => call.apps.action('discord_main', 'sendMessage', { text: 'hello' }),
+      });
+    },
+  };`);
+  const loaded = await loadExternalAppModule('example', appDir, AbortSignal.timeout(5000));
+  const host = new AppHost();
+  const instance = await createAppInstance({
+    definition: loaded.definition,
+    instanceId: 'discord_main',
+    account: { platform: 'discord', accountId: '18446744073709551615' },
+    settings: {},
+    permissions: { allow: '*', deny: ['deleteMessage'] },
+    directory: appDir,
+    dataDirectory: join(dir, 'data', 'discord_main'),
+    store,
+    credential: () => undefined,
+    host,
+    onCleanup: loaded.cleanup,
+  });
+  host.install([instance]);
   try {
-    const h = bind(store, host); await host.start(); assert.ok(!h.tools.some(tool => tool.name === 'discord_main__deleteMessage'));
-    assert.equal((await h.run('cross_platform')).outcome.status, 'success');
+    const h = bind(store, host); await host.start();
+    assert.ok(!h.tools.some(tool => tool.name === 'discord_main__deleteMessage'));
+    assert.equal((await h.run('discord_main__cross_platform')).outcome.status, 'success');
     assert.ok(store.claim(10)!.events.some(event => event.source?.actor === 'discord:user:98765432109876543210'));
-    await host.stop(); assert.equal((globalThis as any).__testAdapterStopped, 1); delete (globalThis as any).__testAdapterStopped; await assert.rejects(h.run('discord_main__sendMessage', { text: 'late' }), /stopping|stopped|unavailable/);
+    await host.stop();
+    assert.equal((globalThis as any).__testAdapterStopped, 1);
+    delete (globalThis as any).__testAdapterStopped;
+    await assert.rejects(h.run('discord_main__sendMessage', { text: 'late' }), /shutting down|stopping|stopped|unavailable/);
   } finally { await host.stop(); store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('an adapter that names its frequent operations has the others loaded on demand; one that names none defers nothing', () => {
+test('an app catalog that names its frequent operations has the others loaded on demand; one that names none defers nothing', () => {
   const store = new Store(':memory:');
-  const adapter = (frequent?: string[]) => new PluginHost([nativeAdapterPlugin({
-    instance: 'discord_main', platform: 'discord', accountId: '1', version: 'fixture-1', ...(frequent ? { frequent } : {}),
-    actions: [{ name: 'sendMessage', inputSchema: { type: 'object' }, readOnly: false }, { name: 'getGuild', inputSchema: { type: 'object' }, readOnly: true }],
-    execute: async () => ({}),
-  }, store)]);
-  const deferred = (host: PluginHost) => bind(store, host).tools.filter(tool => (tool as { defer?: boolean }).defer).map(tool => tool.name);
+  const buildHost = (frequent?: string[]) => {
+    const host = new AppHost();
+    host.install([makeTestAppInstance(defineApp({
+      id: 'discord',
+      apiVersion: 3,
+      traits: { multiInstance: true, account: { platform: 'discord', required: true } },
+      setup(ctx) {
+        ctx.catalog({
+          version: 'fixture-1',
+          ...(frequent ? { frequent } : {}),
+          actions: [
+            { name: 'sendMessage', inputSchema: { type: 'object' }, readOnly: false },
+            { name: 'getGuild', inputSchema: { type: 'object' }, readOnly: true },
+          ],
+          execute: async () => ({}),
+        });
+      },
+    }), { instanceId: 'discord_main', account: { platform: 'discord', accountId: '1' }, store, host })]);
+    return host;
+  };
+  const deferred = (host: AppHost) => bind(store, host).tools.filter(tool => (tool as { defer?: boolean }).defer).map(tool => tool.name);
   try {
-    assert.deepEqual(deferred(adapter()), []);
-    assert.deepEqual(deferred(adapter(['sendMessage'])), ['discord_main__getGuild']);
-    assert.throws(() => adapter(['sendMesage']), /frequent must list operations/);
+    assert.deepEqual(deferred(buildHost()), []);
+    assert.deepEqual(deferred(buildHost(['sendMessage'])), ['discord_main__getGuild']);
+    assert.throws(() => buildHost(['sendMesage']), /must list operations/i);
   } finally { store.close(); }
 });
 
 test('Telegram-only config and core inspection do not require SnowLuma credentials or a catalog', () => {
   const dir = mkdtempSync(join(tmpdir(), 'qiuyue-telegram-config-'));
   const raw = JSON.parse(readFileSync(new URL('../config.example.json', import.meta.url), 'utf8'));
-  raw.personaFile = 'persona.md'; raw.adapters = [tg()];
+  raw.personaFile = 'persona.md';
+  raw.apps = {
+    tg_main: { app: 'telegram', enabled: true, accountId: '900', tokenEnv: 'TG_TOKEN', settings: { receive: 'manual' } },
+  };
   writeFileSync(join(dir, 'persona.md'), 'A continuing identity.'); writeFileSync(join(dir, 'config.json'), JSON.stringify(raw));
   try {
-    const cfg = loadConfig(join(dir, 'config.json')); assert.ok(!('snowluma' in cfg)); assert.equal(cfg.adapters![0]!.accountId, '900');
+    const cfg = loadConfig(join(dir, 'config.json'));
+    assert.equal(cfg.apps.qq_main, undefined);
+    assert.equal(cfg.apps.tg_main?.accountId, '900');
     const run = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `import { loadConfig } from './src/config.ts'; import { inspectConfig } from './src/webui/inspect.ts'; console.log(inspectConfig(loadConfig(${JSON.stringify(join(dir, 'config.json'))}), () => undefined).tools.includes('tg_main__sendMessage'));`], { cwd: new URL('..', import.meta.url), env: { ...process.env, QIUYUE_SNOWLUMA_CATALOG: '/does-not-exist/catalog.json' }, encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr); assert.equal(run.stdout.trim(), 'true');
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -220,7 +343,9 @@ test('polling yields to native update and webhook calls and shutdown drains the 
     }
     return response(true);
   }) as typeof fetch;
-  const host = new PluginHost([nativeAdapterPlugin(telegramAdapter(tg({ receive: 'polling' }), () => '900:test', fetcher), store)]);
+  const host = new AppHost();
+  const built = await makeTelegramInstance(store, host, fetcher, { settings: { receive: 'polling' } });
+  host.install([built.instance]);
   try {
     const h = bind(store, host); await host.start(); await firstPoll;
     assert.equal((await h.run('tg_main__getUpdates', { timeout: 0 })).outcome.status, 'success');
@@ -231,44 +356,63 @@ test('polling yields to native update and webhook calls and shutdown drains the 
     assert.equal((await h.run('tg_main__deleteWebhook')).outcome.status, 'success');
     await Promise.race([restarted, new Promise((_resolve, reject) => setTimeout(() => reject(new Error('poll did not resume')), 2500).unref())]);
     assert.equal(pollCount, 2);
-  } finally { await host.stop(); assert.equal(inFlight, 0); store.close(); }
+  } finally { await host.stop(); assert.equal(inFlight, 0); store.close(); built.cleanupDir(); }
 });
 
 test('native failures retain explicit rejection versus unknown outcomes and permissions remain enforced', async () => {
   const store = new Store(':memory:'); let requests = 0; let mode = 'rejected';
-  const settings = tg({ tools: { allow: ['sendMessage'], deny: [] } });
-  const host = new PluginHost([nativeAdapterPlugin(telegramAdapter(settings, () => '900:test', (async url => {
+  const fetcher = (async url => {
     const operation = String(url).split('/').at(-1)!;
     if (operation === 'getMe') return response({ id: 900 }); if (operation === 'getWebhookInfo') return response({ url: '' });
     requests++; if (mode === 'rejected') return new Response(JSON.stringify({ ok: false, error_code: 400, description: 'Bad request' }), { status: 400 });
     throw new Error('Transport disappeared');
-  }) as typeof fetch), store)]);
+  }) as typeof fetch;
+  const host = new AppHost();
+  const built = await makeTelegramInstance(store, host, fetcher, { permissions: { allow: ['sendMessage'], deny: [] } });
+  host.install([built.instance]);
   try {
     const h = bind(store, host); await host.start();
     assert.equal((await h.run('tg_main__sendMessage', { chat_id: 7, text: 'one' })).outcome.status, 'failed');
     mode = 'unknown'; const lost = await h.run('tg_main__sendMessage', { chat_id: 7, text: 'two' }); assert.equal(lost.outcome.status, 'unknown');
     const again = await h.run('tg_main__sendMessage', { chat_id: 7, text: 'two' }); assert.equal(again.reused, true); assert.equal(requests, 2);
-    settings.tools.deny.push('sendMessage'); await assert.rejects(h.run('tg_main__sendMessage', { chat_id: 7, text: 'three' }), /not enabled/); assert.equal(requests, 2);
-  } finally { await host.stop(); store.close(); }
+    // Denied operations are excluded from exposed tools and refused even on direct execution.
+    const deniedStore = new Store(':memory:');
+    const deniedHost = new AppHost();
+    const deniedBuilt = await makeTelegramInstance(deniedStore, deniedHost, fetcher, {
+      instanceId: 'tg_denied',
+      accountId: '900',
+      permissions: { allow: ['sendMessage'], deny: ['sendMessage'] },
+    });
+    deniedHost.install([deniedBuilt.instance]);
+    try {
+      await deniedHost.start();
+      const hd = bind(deniedStore, deniedHost);
+      assert.ok(!hd.tools.some(t => t.name === 'tg_denied__sendMessage'));
+      await assert.rejects(() => deniedBuilt.instance.nativeExecute('tg_denied__sendMessage', { chat_id: 7, text: 'three' }), /disabled|not enabled/);
+      assert.equal(requests, 2);
+    } finally { await deniedHost.stop(); deniedStore.close(); deniedBuilt.cleanupDir(); }
+  } finally { await host.stop(); store.close(); built.cleanupDir(); }
 });
 
 test('native media reaches image perception without exposing token URLs', async () => {
   const store = new Store(':memory:'); const payload = { update_id: 51, message: { message_id: 4, chat: { id: 7, type: 'private' }, from: { id: 7 }, date: Math.floor(Date.now() / 1000), photo: [{ file_id: 'photo_file', width: 40, height: 40 }] } };
-  const host = new PluginHost([nativeAdapterPlugin(telegramAdapter(tg(), () => '900:test', (async url => {
+  const host = new AppHost();
+  const built = await makeTelegramInstance(store, host, (async url => {
     const value = String(url); if (value.includes('/file/bot')) return new Response(new Uint8Array([1, 2, 3]), { headers: { 'content-type': 'image/png' } });
     const method = value.split('/').at(-1);
     return response(method === 'getMe' ? { id: 900 } : method === 'getWebhookInfo' ? { url: '' } : method === 'getFile' ? { file_id: 'photo_file', file_path: 'photos/file_1.png' } : [payload]);
-  }) as typeof fetch), store)]);
+  }) as typeof fetch);
+  host.install([built.instance]);
   try {
     const h = bind(store, host); await host.start(); await h.run('tg_main__getUpdates');
     const event = store.claim(10)!.events.find(event => event.kind === 'message')!; const image = host.images(event)[0]!;
     assert.ok(!image.label.includes('900:test')); assert.equal((await image.load())!.mimeType, 'image/png');
-  } finally { await host.stop(); store.close(); }
+  } finally { await host.stop(); store.close(); built.cleanupDir(); }
 });
 
 test('messages on another platform recall the same memories and review finds canonical impressions', async () => {
   const { SemanticRecall } = await import('../src/recall.js');
-  const store = new Store(':memory:'); const cfg = config(); cfg.adapters = [];
+  const store = new Store(':memory:'); const cfg = config(); cfg.apps = {};
   const original = store.receive(qqEvent({ key: 'original', kind: 'message', at: Date.now(), groupId: 100, actorId: 7, text: 'music', payload: {} }, store))!;
   const memory = store.writeMemory({ kind: 'experience', title: 'Music', content: 'We talked about a song yesterday.', importance: 5, sources: [original.id] }, false);
   const recall = new SemanticRecall(cfg, store, { model: 'fixture', embed: async texts => texts.map(() => new Float32Array([1, 0])) });
@@ -282,18 +426,63 @@ test('messages on another platform recall the same memories and review finds can
   } finally { await recall.stop(); store.close(); }
 });
 
-test('a configured account that cannot connect stops startup, while an optional plugin that fails is only left out', async () => {
+test('a configured essential account that cannot connect stops startup, while an optional app that fails is only left out', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-essential-'));
   const store = new Store(':memory:');
   try {
-    const cfg = config();
-    const unreachable = { execute: async () => ({}), connect: async () => { throw new Error('SnowLuma WebSocket closed'); }, close: async () => {} };
-    const left: string[] = [];
-    await assert.rejects(createPlugins(cfg, store, undefined, undefined, () => unreachable).start(plugin => { left.push(plugin.id); }), /SnowLuma WebSocket closed/);
-    assert.equal(left.length, 0);
-    const optional = new PluginHost([{ id: 'optional', tools: () => [], start: async () => { throw new Error('broken startup'); } }]);
-    await optional.start(plugin => { left.push(plugin.id); });
-    assert.deepEqual(left, ['optional']); assert.deepEqual(optional.installed().map(plugin => plugin.id), []);
-  } finally { store.close(); }
+    const essentialDef = defineApp({
+      id: 'essential-chat',
+      apiVersion: 3,
+      traits: { essential: true, multiInstance: true, account: { platform: 'qq', required: true } },
+      setup(ctx) {
+        ctx.onStart(async () => { throw new Error('SnowLuma WebSocket closed'); });
+      },
+    });
+    const optionalDef = defineApp({
+      id: 'optional',
+      apiVersion: 3,
+      traits: { essential: false },
+      setup(ctx) {
+        ctx.onStart(async () => { throw new Error('broken startup'); });
+      },
+    });
+    const registry = new AppRegistry({
+      builtins: [
+        { manifest: essentialDef, definition: () => essentialDef },
+        { manifest: optionalDef, definition: () => optionalDef },
+      ],
+    });
+    const host1 = new AppHost();
+    const mgr1 = new AppManager({
+      config: {
+        appsDirectory: join(dir, 'apps'),
+        appsDataDirectory: join(dir, 'data1'),
+        appReloadTimeoutMs: 5000,
+        apps: { qq_main: { app: 'essential-chat', enabled: true, accountId: '900', tools: { allow: '*', deny: [] }, settings: {} } },
+      },
+      registry,
+      host: host1,
+      store,
+    });
+    await assert.rejects(mgr1.start(), /SnowLuma WebSocket closed/);
+
+    const host2 = new AppHost();
+    const mgr2 = new AppManager({
+      config: {
+        appsDirectory: join(dir, 'apps'),
+        appsDataDirectory: join(dir, 'data2'),
+        appReloadTimeoutMs: 5000,
+        apps: { optional: { app: 'optional', enabled: true, tools: { allow: '*', deny: [] }, settings: {} } },
+      },
+      registry,
+      host: host2,
+      store,
+    });
+    await mgr2.start();
+    assert.equal(mgr2.status().apps.find(item => item.instanceId === 'optional')?.state, 'failed');
+    assert.deepEqual(host2.installed().map(item => item.instanceId), []);
+    await mgr2.stop();
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('Telegram social actions end a thought only on success, skip stale sends, and validate operation lists', async () => {
@@ -302,18 +491,32 @@ test('Telegram social actions end a thought only on success, skip stale sends, a
   const { createTools: createAllTools } = await import('../src/tools.js');
   const store = new Store(':memory:');
   try {
-    assert.throws(() => nativeAdapterPlugin({
-      instance: 'bad_adapter', platform: 'example', accountId: '1', version: 'v1',
-      actions: [{ name: 'sendMessage', inputSchema: { type: 'object' }, readOnly: false }],
-      staleActions: ['unknownOp'],
-      execute: async () => ({}),
-    }, store), /staleActions must list operations/);
-    assert.throws(() => nativeAdapterPlugin({
-      instance: 'bad_adapter', platform: 'example', accountId: '1', version: 'v1',
-      actions: [{ name: 'sendMessage', inputSchema: { type: 'object' }, readOnly: false }],
-      endsThoughtActions: ['unknownOp'],
-      execute: async () => ({}),
-    }, store), /endsThoughtActions must list operations/);
+    assert.throws(() => makeTestAppInstance(defineApp({
+      id: 'bad-stale',
+      apiVersion: 3,
+      traits: { multiInstance: true, account: { platform: 'example', required: true } },
+      setup(ctx) {
+        ctx.catalog({
+          version: 'v1',
+          actions: [{ name: 'sendMessage', inputSchema: { type: 'object' }, readOnly: false }],
+          staleActions: ['unknownOp'],
+          execute: async () => ({}),
+        });
+      },
+    }), { instanceId: 'bad_adapter', account: { platform: 'example', accountId: '1' }, store }), /must list operations/i);
+    assert.throws(() => makeTestAppInstance(defineApp({
+      id: 'bad-ends',
+      apiVersion: 3,
+      traits: { multiInstance: true, account: { platform: 'example', required: true } },
+      setup(ctx) {
+        ctx.catalog({
+          version: 'v1',
+          actions: [{ name: 'sendMessage', inputSchema: { type: 'object' }, readOnly: false }],
+          endsThoughtActions: ['unknownOp'],
+          execute: async () => ({}),
+        });
+      },
+    }), { instanceId: 'bad_adapter', account: { platform: 'example', accountId: '1' }, store }), /must list operations/i);
 
     let failNext: 'failed' | 'unknown' | false = false;
     let firstSendStarted!: () => void;
@@ -322,8 +525,8 @@ test('Telegram social actions end a thought only on success, skip stale sends, a
     const hold = new Promise<void>(resolve => { releaseFirstSend = resolve; });
     let sendCalls = 0;
 
-    const tgScoped = tg({ tools: { allow: ['sendMessage', 'setMessageReaction'], deny: [] } });
-    const adapter = telegramAdapter(tgScoped, () => '900:test', (async (url, init) => {
+    const host = new AppHost();
+    const built = await makeTelegramInstance(store, host, (async (url, init) => {
       const op = String(url).split('/').at(-1);
       if (op === 'getMe') return response({ id: 900, username: 'qiuyue_bot' });
       if (op === 'getWebhookInfo') return response({ url: '' });
@@ -342,70 +545,83 @@ test('Telegram social actions end a thought only on success, skip stale sends, a
         return response({ message_id: 100 + sendCalls, chat: { id: 7, type: 'private' } });
       }
       return response({});
-    }) as typeof fetch);
-
-    const cfg = config(); cfg.adapters = [tgScoped];
-    const host = new PluginHost([nativeAdapterPlugin(adapter, store)]);
+    }) as typeof fetch, { permissions: { allow: ['sendMessage', 'setMessageReaction'], deny: [] } });
+    host.install([built.instance]);
     await host.start();
+
+    const cfg = config();
+    cfg.apps = { tg_main: { app: 'telegram', enabled: true, accountId: '900', tokenEnv: 'TG_TOKEN', tools: { allow: ['sendMessage', 'setMessageReaction'], deny: [] }, settings: tgSettings() } };
     const faux = fauxProvider(); const models = createModels(); models.setProvider(faux.provider);
     let brain!: InstanceType<typeof PiBrain>;
     const tools = createAllTools(cfg, store, () => brain.thought, undefined, host);
     brain = new PiBrain(cfg, store, tools, { model: faux.getModel(), stream: (m, c, o) => models.streamSimple(m, c, { ...o, cacheRetention: 'none' }) });
 
-    // 1. A successful Telegram sendMessage ends the thought in one model call (no extra follow-up turn).
-    store.receive({ key: 'tg:1', kind: 'message', at: Date.now(), text: 'Hi', payload: { update_id: 1 }, source: { platform: 'telegram', accountId: '900', instance: 'tg_main', conversation: 'telegram:900:private:7', conversationType: 'private', actor: 'telegram:user:7', own: false, addressed: true, attention: 'normal' } });
-    faux.setResponses([
-      fauxAssistantMessage([fauxToolCall('tg_main__sendMessage', { chat_id: 7, text: 'Hello!' })]),
-      fauxAssistantMessage('Should not be called'),
-    ]);
-    await brain.run(store.claim(10)!);
-    assert.equal(faux.state.callCount, 1);
-
-    // 2. A failed or unknown Telegram sendMessage does NOT end the thought, so the model sees the outcome and decides again (ADR-0008).
-    for (const mode of ['failed', 'unknown'] as const) {
-      const beforeCalls: number = faux.state.callCount;
-      failNext = mode;
-      store.receive({ key: `tg:${mode}`, kind: 'message', at: Date.now() + 1, text: `Try ${mode}`, payload: { update_id: mode === 'failed' ? 2 : 3 }, source: { platform: 'telegram', accountId: '900', instance: 'tg_main', conversation: 'telegram:900:private:7', conversationType: 'private', actor: 'telegram:user:7', own: false, addressed: true, attention: 'normal' } });
+    try {
+      // 1. A successful Telegram sendMessage ends the thought in one model call (no extra follow-up turn).
+      store.receive({ key: 'tg:1', kind: 'message', at: Date.now(), text: 'Hi', payload: { update_id: 1 }, source: { platform: 'telegram', accountId: '900', instance: 'tg_main', conversation: 'telegram:900:private:7', conversationType: 'private', actor: 'telegram:user:7', own: false, addressed: true, attention: 'normal' } });
       faux.setResponses([
-        fauxAssistantMessage([fauxToolCall('tg_main__sendMessage', { chat_id: 7, text: `Will ${mode}` })]),
-        fauxAssistantMessage(`Observed ${mode} outcome`),
+        fauxAssistantMessage([fauxToolCall('tg_main__sendMessage', { chat_id: 7, text: 'Hello!' })]),
+        fauxAssistantMessage('Should not be called'),
       ]);
       await brain.run(store.claim(10)!);
-      assert.equal(faux.state.callCount, beforeCalls + 2);
-    }
+      assert.equal(faux.state.callCount, 1);
 
-    // 3. While the first send runs, a newer addressed Telegram message marks the second send stale and skips it.
-    store.receive({ key: 'tg:4', kind: 'message', at: Date.now() + 2, text: 'Wait', payload: { update_id: 4 }, source: { platform: 'telegram', accountId: '900', instance: 'tg_main', conversation: 'telegram:900:private:7', conversationType: 'private', actor: 'telegram:user:7', own: false, addressed: true, attention: 'normal' } });
-    faux.setResponses([
-      fauxAssistantMessage([
-        fauxToolCall('tg_main__sendMessage', { chat_id: 7, text: 'hold' }),
-        fauxToolCall('tg_main__sendMessage', { chat_id: 7, text: 'stale-second' }),
-      ]),
-      fauxAssistantMessage('Decided again after newer message'),
-    ]);
-    const running = brain.run(store.claim(10)!);
-    await started;
-    const newer = store.receive({ key: 'tg:5', kind: 'message', at: Date.now() + 3, text: 'Actually never mind', payload: { update_id: 5 }, source: { platform: 'telegram', accountId: '900', instance: 'tg_main', conversation: 'telegram:900:private:7', conversationType: 'private', actor: 'telegram:user:7', own: false, addressed: true, attention: 'normal' } })!;
-    assert.equal(await brain.steer({ batchId: 'b:steer', events: [newer] }), true);
-    releaseFirstSend();
-    await running;
-    assert.equal(store.actions().some(action => action.args.text === 'stale-second'), false);
-    await host.stop();
+      // 2. A failed or unknown Telegram sendMessage does NOT end the thought, so the model sees the outcome and decides again (ADR-0008).
+      for (const mode of ['failed', 'unknown'] as const) {
+        const beforeCalls: number = faux.state.callCount;
+        failNext = mode;
+        store.receive({ key: `tg:${mode}`, kind: 'message', at: Date.now() + 1, text: `Try ${mode}`, payload: { update_id: mode === 'failed' ? 2 : 3 }, source: { platform: 'telegram', accountId: '900', instance: 'tg_main', conversation: 'telegram:900:private:7', conversationType: 'private', actor: 'telegram:user:7', own: false, addressed: true, attention: 'normal' } });
+        faux.setResponses([
+          fauxAssistantMessage([fauxToolCall('tg_main__sendMessage', { chat_id: 7, text: `Will ${mode}` })]),
+          fauxAssistantMessage(`Observed ${mode} outcome`),
+        ]);
+        await brain.run(store.claim(10)!);
+        assert.equal(faux.state.callCount, beforeCalls + 2);
+      }
+
+      // 3. While the first send runs, a newer addressed Telegram message marks the second send stale and skips it.
+      store.receive({ key: 'tg:4', kind: 'message', at: Date.now() + 2, text: 'Wait', payload: { update_id: 4 }, source: { platform: 'telegram', accountId: '900', instance: 'tg_main', conversation: 'telegram:900:private:7', conversationType: 'private', actor: 'telegram:user:7', own: false, addressed: true, attention: 'normal' } });
+      faux.setResponses([
+        fauxAssistantMessage([
+          fauxToolCall('tg_main__sendMessage', { chat_id: 7, text: 'hold' }),
+          fauxToolCall('tg_main__sendMessage', { chat_id: 7, text: 'stale-second' }),
+        ]),
+        fauxAssistantMessage('Decided again after newer message'),
+      ]);
+      const running = brain.run(store.claim(10)!);
+      await started;
+      const newer = store.receive({ key: 'tg:5', kind: 'message', at: Date.now() + 3, text: 'Actually never mind', payload: { update_id: 5 }, source: { platform: 'telegram', accountId: '900', instance: 'tg_main', conversation: 'telegram:900:private:7', conversationType: 'private', actor: 'telegram:user:7', own: false, addressed: true, attention: 'normal' } })!;
+      assert.equal(await brain.steer({ batchId: 'b:steer', events: [newer] }), true);
+      releaseFirstSend();
+      await running;
+      assert.equal(store.actions().some(action => action.args.text === 'stale-second'), false);
+    } finally {
+      await host.stop(); built.cleanupDir();
+    }
   } finally { store.close(); }
 });
 
 test('drawing:<uuid> resolves to a Telegram multipart upload and records gallery usage without counting text mentions', async () => {
-  const { DrawingLibrary } = await import('../src/plugins/gallery-store.js');
-  const { galleryPlugin } = await import('../src/plugins/gallery.js');
   const dir = mkdtempSync(join(tmpdir(), 'qiuyue-tg-drawing-'));
   const store = new Store(':memory:');
-  const cfg = config(); cfg.adapters = [tg()]; cfg.drawing.dir = dir;
   const library = new DrawingLibrary(store.db, dir);
   const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
   const drawingId = `drawing:${crypto.randomUUID()}`;
   let uploadForm: FormData | undefined;
   let textBody: Record<string, unknown> | undefined;
-  const adapter = telegramAdapter(tg(), () => '900:test', (async (url, init) => {
+  const host = new AppHost();
+  const galleryInst = await createAppInstance({
+    definition: createGalleryApp({ store, defaultDir: dir }),
+    instanceId: 'gallery',
+    settings: { dir },
+    permissions: { allow: '*', deny: [] },
+    directory: dir,
+    dataDirectory: join(dir, 'gallery-data'),
+    store,
+    credential: () => undefined,
+    host,
+  });
+  const tgBuilt = await makeTelegramInstance(store, host, (async (url, init) => {
     const op = String(url).split('/').at(-1);
     if (op === 'getMe') return response({ id: 900, username: 'qiuyue_bot' });
     if (op === 'getWebhookInfo') return response({ url: '' });
@@ -418,8 +634,8 @@ test('drawing:<uuid> resolves to a Telegram multipart upload and records gallery
       return response({ message_id: 78, chat: { id: -100123, type: 'supergroup' } });
     }
     return response({});
-  }) as typeof fetch);
-  const host = new PluginHost([galleryPlugin(cfg, store), nativeAdapterPlugin(adapter, store)]);
+  }) as typeof fetch, { dataDir: dir });
+  host.install([galleryInst, tgBuilt.instance]);
   try {
     await library.save(drawingId, png, 'png', { prompt: 'starry sky', model: 'test', createdAt: Date.now(), sources: [] });
     const h = bind(store, host);
@@ -498,23 +714,41 @@ test('Telegram group quietness, normalized conversation names in LifeReader, and
   const dbPath = join(dir, 'life.sqlite');
   const store = new Store(dbPath);
   const cfg = config();
-  cfg.adapters = [tg({ tools: { allow: ['sendMessage'], deny: [] } })];
-  const adapter = telegramAdapter(cfg.adapters[0]!, () => '900:test', (async url => {
+  cfg.apps = { tg_main: { app: 'telegram', enabled: true, accountId: '900', tokenEnv: 'TG_TOKEN', tools: { allow: ['sendMessage'], deny: [] }, settings: tgSettings() } };
+  const host = new AppHost();
+  const tgBuilt = await makeTelegramInstance(store, host, (async url => {
     const op = String(url).split('/').at(-1);
     if (op === 'getMe') return response({ id: 900, username: 'qiuyue_bot' });
     if (op === 'getWebhookInfo') return response({ url: '' });
     return response([]);
-  }) as typeof fetch);
-  const customEphemeral = nativeAdapterPlugin({
-    instance: 'ext_main', platform: 'ext', accountId: '1', version: 'ext-1',
-    actions: [{ name: 'send', readOnly: false, inputSchema: { type: 'object', properties: {} } }],
-    execute: async () => ({ ok: true }),
-    start: ctx => {
-      ctx.publish({ key: 'typing:1', kind: 'notice:typing', at: now - 5_000, text: 'typing', payload: {}, conversation: { type: 'channel', id: 'room1' }, conversationName: 'Lounge', actor: 'u1', actorName: 'Kai', attention: 'ambient', ephemeral: true });
-      ctx.publish({ key: 'msg:1', kind: 'message', at: now - 4_000, text: 'hello room', payload: {}, conversation: { type: 'channel', id: 'room1' }, conversationName: 'Lounge', actor: 'u1', actorName: 'Kai', messageId: 'm-1', attention: 'normal' });
-    },
-  }, store);
-  const host = new PluginHost([nativeAdapterPlugin(adapter, store), customEphemeral]);
+  }) as typeof fetch, { dataDir: dir, permissions: { allow: ['sendMessage'], deny: [] } });
+  const customEphemeral = await createAppInstance({
+    definition: defineApp({
+      id: 'ext',
+      apiVersion: 3,
+      traits: { multiInstance: true, account: { platform: 'ext', required: true } },
+      setup(ctx) {
+        ctx.catalog({
+          version: 'ext-1',
+          actions: [{ name: 'send', readOnly: false, inputSchema: { type: 'object', properties: {} } }],
+          execute: async () => ({ ok: true }),
+        });
+        ctx.onStart(() => {
+          ctx.publish({ key: 'typing:1', kind: 'notice:typing', at: now - 5_000, text: 'typing', payload: {}, conversation: { type: 'channel', id: 'room1' }, conversationName: 'Lounge', actor: 'u1', actorName: 'Kai', attention: 'ambient', ephemeral: true });
+          ctx.publish({ key: 'msg:1', kind: 'message', at: now - 4_000, text: 'hello room', payload: {}, conversation: { type: 'channel', id: 'room1' }, conversationName: 'Lounge', actor: 'u1', actorName: 'Kai', messageId: 'm-1', attention: 'normal' });
+        });
+      },
+    }),
+    instanceId: 'ext_main',
+    account: { platform: 'ext', accountId: '1' },
+    settings: {},
+    directory: dir,
+    dataDirectory: join(dir, 'ext_main'),
+    store,
+    credential: () => undefined,
+    host,
+  });
+  host.install([tgBuilt.instance, customEphemeral]);
   try {
     await host.start();
     // Ephemeral presence event is excluded from ChatRecord without any platform-specific SQL kind check.
@@ -550,7 +784,7 @@ test('Telegram group quietness, normalized conversation names in LifeReader, and
 });
 
 test('bundled cross-realm native errors classify definitelyFailed and preserve response while unknown errors stay unknown (ADR-0008)', () => {
-  // Simulate bundled external plugin classes that do not share instanceof with host src/platform.ts.
+  // Simulate bundled external app classes that do not share instanceof with host src/platform.ts.
   class BundledNotDispatched extends Error {
     readonly dispatched = false;
   }

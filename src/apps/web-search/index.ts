@@ -1,6 +1,8 @@
 import { defineApp, type AppContext, type AppDefinition, type AppManifest } from '../../app-sdk.js';
 import type { BuiltinAppRegistration } from '../../app-registry.js';
-import { environmentCredential, type CredentialReader } from '../../credentials.js';
+import type { CredentialReader } from '../../credentials.js';
+
+const environmentCredential: CredentialReader = name => process.env[name];
 import { ui } from '../../ui-language.js';
 import { publicFetch } from '../../web.js';
 

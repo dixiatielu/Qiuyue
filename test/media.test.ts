@@ -12,7 +12,7 @@ import { GEMINI_INTERACTIONS, interactionRequest } from '../src/gemini-interacti
 import { describeMedia, mediaModality, mediaPlaceholder, mediaTokens, outboundMessages, type MediaContent } from '../src/media.js';
 import { mediaCarriage, resolveModel, validateModelConfig, withMedia, type ModelConfig } from '../src/model.js';
 import { supportedMediaApis } from '../src/model-config.js';
-import type { LifePlugin } from '../src/plugins.js';
+import { defineApp } from '../src/app-sdk.js';
 
 const BYTES = Buffer.from('qiuyue-media-fixture-bytes-that-must-never-reach-a-display').toString('base64');
 const voice: MediaContent = { type: 'media', mimeType: 'audio/ogg', data: BYTES, seconds: 12 };
@@ -154,7 +154,23 @@ test('folding and a model handoff leave a note of what media there was', () => {
 
 /** A thinking process whose model answers from the fixture's script but is declared as `model` is. */
 function brainFor(model: Partial<Model<any>>) {
-  const hearing: LifePlugin = { id: 'test-voice', tools: runtime => [runtime.tool('hear_test_voice', 'Listen to a test voice message', Type.Object({}), () => ({ content: [{ type: 'text', text: 'Voice message from #1' }, voice], details: {} }))] };
+  const hearing = defineApp({
+    id: 'test-voice',
+    apiVersion: 3,
+    setup(ctx) {
+      ctx.media(event => event.kind === 'test_audio' ? [{
+        kind: 'audio',
+        seconds: 12,
+        load: async () => ({ data: Buffer.from(BYTES, 'base64'), mimeType: 'audio/ogg', seconds: 12 }),
+      }] : []);
+      ctx.tool({
+        name: 'note_heard',
+        description: 'Note that audio was heard',
+        parameters: { type: 'object', properties: {} },
+        execute: async () => ({ noted: true }),
+      });
+    },
+  });
   const f = fixture(undefined, undefined, undefined, () => [hearing]);
   const models = createModels(); models.setProvider(f.faux.provider);
   const monitor = new Monitor(f.cfg, f.store);
@@ -168,34 +184,35 @@ function brainFor(model: Partial<Model<any>>) {
 test('a tool\'s media is heard by a model that takes it, kept out of the display, and folded when the thought ends', async () => {
   const f = brainFor({ api: 'google-generative-ai', input: ['text', 'image', 'audio'] as never });
   try {
-    event(f.store, 'Listen to this');
+    const audioEvent = f.store.receive({ key: 'test-audio-1', kind: 'test_audio', at: Date.now(), text: 'Listen to this', payload: {} })!;
     let heard: unknown;
     f.faux.setResponses([
-      answer(call('hear_test_voice', {})),
-      context => { heard = structuredClone(context.messages.at(-1)!.content); return answer('Quiet'); },
+      answer(call('view_event_media', { id: audioEvent.id, index: 0 })),
+      context => { heard = structuredClone(context.messages.at(-1)!.content); return answer(call('note_heard', {})); },
+      answer('Quiet'),
     ]);
     await f.brain.run(f.store.claim(10)!);
-    assert.deepEqual(heard, [{ type: 'text', text: 'Voice message from #1' }, { type: 'image', data: BYTES, mimeType: 'audio/ogg' }]);
+    assert.deepEqual(heard, [{ type: 'text', text: `Audio 0 from event ${audioEvent.id}` }, { type: 'image', data: BYTES, mimeType: 'audio/ogg' }]);
     const kept = JSON.stringify(f.brain.agent.state.messages);
     assert.ok(!kept.includes(BYTES));
-    assert.match(kept, /Voice message from #1/);
-    assert.match(kept, /\[Folded when the thought ended; it was 12s audio\]/);
+    assert.match(kept, new RegExp(`Audio 0 from event ${audioEvent.id}`));
+    assert.match(kept, /\[Folded when the thought ended; it was 12s audio; view_event_media brings it back\]/);
     assert.ok(!JSON.stringify(f.packets).includes(BYTES));
     assert.ok(!JSON.stringify(f.monitor.snapshot()).includes(BYTES));
     assert.match(JSON.stringify(f.packets), /12s audio: bytes omitted from display|12s audio：字节不进入展示/);
   } finally { f.close(); }
 });
 
-test('a model that does not take audio reads a line of text in its place', async () => {
+test('a model that does not take audio refuses to fetch audio on view_event_media', async () => {
   const f = brainFor({});
   try {
-    event(f.store, 'Listen to this');
+    const audioEvent = f.store.receive({ key: 'test-audio-2', kind: 'test_audio', at: Date.now(), text: 'Listen to this', payload: {} })!;
     let read: unknown;
     f.faux.setResponses([
-      answer(call('hear_test_voice', {})),
+      answer(call('view_event_media', { id: audioEvent.id, index: 0 })),
       context => { read = structuredClone(context.messages.at(-1)!.content); return answer('Quiet'); },
     ]);
     await f.brain.run(f.store.claim(10)!);
-    assert.deepEqual(read, [{ type: 'text', text: 'Voice message from #1' }, { type: 'text', text: '(12s audio omitted: model does not support audio)' }]);
+    assert.match(JSON.stringify(read), /takes no audio/);
   } finally { f.close(); }
 });

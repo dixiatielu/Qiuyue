@@ -23,7 +23,7 @@ import {
   ActionNotDispatchedError,
   type NativeActionDefinition,
 } from './platform.js';
-import type { PluginTool } from './plugins.js';
+import type { PluginTool } from './tool-runtime.js';
 import { sanitizeToolSchema } from './schema.js';
 import type { ToolRuntime } from './tool-runtime.js';
 
@@ -268,7 +268,23 @@ export function bindNativeCatalog(options: BindNativeCatalogOptions): BoundNativ
           if (entry.definition.readOnly) {
             const queried = await runtime.query(entry.toolName, validated, signal);
             const recorded = runtime.record(`app:${instanceId}:${entry.operation}`, queried);
-            return { content: [{ type: 'text', text: JSON.stringify(recorded) }], details: {} };
+            const serialized = JSON.stringify(recorded);
+            if (serialized.length > 12_000) {
+              const preview = (JSON.stringify(queried) ?? 'null').slice(0, 12_000);
+              return {
+                content: [{
+                  type: 'text',
+                  text: JSON.stringify({
+                    sourceId: recorded.sourceId,
+                    truncated: true,
+                    preview,
+                    note: `Result truncated to 12000 characters. Use read_event with id "${recorded.sourceId}" and offset to read more.`,
+                  }),
+                }],
+                details: {},
+              };
+            }
+            return { content: [{ type: 'text', text: serialized }], details: {} };
           }
           const result = await runtime.action(
             entry.toolName,

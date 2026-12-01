@@ -6,26 +6,26 @@ import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createServer, request } from 'node:http';
 import { once } from 'node:events';
-import { loadConfig } from '../src/config.js';
+import { loadConfig, resolveDefaultGalleryDirectory, resolveDrawingsDirectory } from '../src/config.js';
 import { builtinSystemPrompt, systemInstructions } from '../src/prompts.js';
 import { WebUi } from '../src/webui/server.js';
 import { Credentials, credentialPaths, credentialNames } from '../src/credentials.js';
 import { inspectConfig } from '../src/webui/inspect.js';
 import { ServiceJobs, type LiveMirror } from '../src/webui/daemon.js';
 import { LifeReader as LifeReaderClass, type LifeReader } from '../src/webui/reader.js';
-import { PluginManager } from '../src/plugin-manager.js';
-import { createPlugins } from './helpers.js';
-import { createTools } from './helpers.js';
-
+import { AppManager } from '../src/app-manager.js';
+import { AppRegistry } from '../src/app-registry.js';
+import { AppHost } from '../src/app-host.js';
+import { createBuiltinAppRegistrations } from '../src/apps/index.js';
+import { DrawingLibrary } from '../src/apps/gallery/store.js';
+import { createTools } from '../src/tools.js';
 import { contextIdentity } from '../src/brain.js';
 import { LifeRuntime } from '../src/runtime.js';
 import { Store } from '../src/store.js';
 import { handleControl, serveControl } from '../src/control.js';
-import { DrawingLibrary } from '../src/plugins/gallery-store.js';
-
-import { installPackagedPlugin } from './packaged-plugins.js';
 
 const token = 'test-token-0123456789';
+
 async function page(work: (call: (path: string, init?: { method?: string; body?: unknown; headers?: Record<string, string> }) => Promise<{ status: number; body: any }>, dir: string, port: number) => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), 'qiuyue-webui-'));
   const base = JSON.parse(readFileSync(new URL('../config.example.json', import.meta.url), 'utf8'));
@@ -49,38 +49,81 @@ async function page(work: (call: (path: string, init?: { method?: string; body?:
   finally { app.close(); server.closeAllConnections(); server.close(); rmSync(dir, { recursive: true, force: true }); }
 }
 
-test('optional plugin forms and credentials come from manifests even offline, without importing user code', () => page(async (call, dir) => {
-  const absent = await call('/api/plugins');
-  assert.ok(absent.body.ids.includes('qq-main-snowluma-tools'));
-  assert.ok(!absent.body.ids.includes('snowluma-tools'));
-  assert.ok(!absent.body.ids.includes('bilibili')); assert.ok(!absent.body.ids.includes('xiaohongshu'));
-  assert.ok(!(await call('/api/secrets')).body.entries.some((entry: any) => entry.name === 'BILIBILI_COOKIE'));
-  await installPackagedPlugin(join(dir, 'plugins'), 'bilibili');
-  await installPackagedPlugin(join(dir, 'plugins'), 'xiaohongshu');
-  mkdirSync(join(dir, 'plugins/reading-room'), { recursive: true });
-  writeFileSync(join(dir, 'plugins/reading-room/index.mjs'), 'throw new Error("Must not execute for management metadata");');
-  writeFileSync(join(dir, 'plugins/reading-room/plugin.json'), JSON.stringify({
-    id: 'reading-room', apiVersion: 2, name: 'Reading room', defaultEnabled: false, defaults: { credentialName: 'READING_ROOM_KEY' },
+test('optional app forms and credentials come from manifests even offline, without importing user code', () => page(async (call, dir) => {
+  const absent = await call('/api/apps');
+  assert.ok(absent.body.ids.includes('qq_main'));
+  assert.ok(absent.body.ids.includes('snowluma'));
+  assert.ok(!absent.body.ids.includes('video-reader'));
+  assert.ok(!absent.body.ids.includes('notes-feed'));
+  assert.ok(!(await call('/api/secrets')).body.entries.some((entry: any) => entry.name === 'VIDEO_READER_COOKIE'));
+
+  mkdirSync(join(dir, 'apps/video-reader'), { recursive: true });
+  writeFileSync(join(dir, 'apps/video-reader/index.mjs'), 'throw new Error("Must not execute for management metadata");');
+  writeFileSync(join(dir, 'apps/video-reader/app.json'), JSON.stringify({
+    id: 'video-reader', apiVersion: 3, name: 'Video Reader', version: '1.0.0', defaultEnabled: false,
+    defaults: { cookieEnv: 'VIDEO_READER_COOKIE' },
+    configSchema: { type: 'object', properties: { cookieEnv: { type: 'string', credential: true } } },
+  }));
+  mkdirSync(join(dir, 'apps/notes-feed'), { recursive: true });
+  writeFileSync(join(dir, 'apps/notes-feed/index.mjs'), 'throw new Error("Must not execute for management metadata");');
+  writeFileSync(join(dir, 'apps/notes-feed/app.json'), JSON.stringify({
+    id: 'notes-feed', apiVersion: 3, name: 'Notes Feed', version: '1.0.0', defaultEnabled: false,
+    defaults: { baseUrl: 'http://127.0.0.1:18060', tokenEnv: 'NOTES_FEED_TOKEN' },
+    configSchema: { type: 'object', properties: { baseUrl: { type: 'string' }, tokenEnv: { type: 'string', credential: true } } },
+  }));
+  mkdirSync(join(dir, 'apps/reading-room'), { recursive: true });
+  writeFileSync(join(dir, 'apps/reading-room/index.mjs'), 'throw new Error("Must not execute for management metadata");');
+  writeFileSync(join(dir, 'apps/reading-room/app.json'), JSON.stringify({
+    id: 'reading-room', apiVersion: 3, name: 'Reading room', version: '1.0.0', defaultEnabled: false,
+    defaults: { credentialName: 'READING_ROOM_KEY' },
     configSchema: { type: 'object', properties: { credentialName: { type: 'string', credential: true } } },
   }));
-  mkdirSync(join(dir, 'plugins/broken'), { recursive: true });
-  writeFileSync(join(dir, 'plugins/broken/plugin.json'), 'invalid JSON');
-  const plugins = await call('/api/plugins');
-  assert.equal(plugins.status, 200);
-  assert.equal(plugins.body.metadata.bilibili.defaults.cookieEnv, 'BILIBILI_COOKIE');
-  assert.equal(plugins.body.metadata.xiaohongshu.defaults.baseUrl, 'http://127.0.0.1:18060');
-  assert.equal(plugins.body.metadata['reading-room'].name, 'Reading room');
-  assert.ok(plugins.body.errors.broken); assert.ok(!plugins.body.builtinIds.includes('bilibili'));
-  const secrets = await call('/api/secrets');
-  for (const [name, plugin] of [['BILIBILI_COOKIE', 'bilibili'], ['XIAOHONGSHU_TOKEN', 'xiaohongshu'], ['READING_ROOM_KEY', 'reading-room']]) {
-    assert.ok(secrets.body.entries.some((entry: any) => entry.name === name && entry.usedBy.includes(plugin)));
-  }
+  mkdirSync(join(dir, 'apps/broken'), { recursive: true });
+  writeFileSync(join(dir, 'apps/broken/app.json'), 'invalid JSON');
+
+  const appsRes = await call('/api/apps');
+  assert.equal(appsRes.status, 200);
+  assert.equal(appsRes.body.metadata['video-reader'].defaults.cookieEnv, 'VIDEO_READER_COOKIE');
+  assert.equal(appsRes.body.metadata['notes-feed'].defaults.baseUrl, 'http://127.0.0.1:18060');
+  assert.equal(appsRes.body.metadata['reading-room'].name, 'Reading room');
+  assert.ok(appsRes.body.errors.broken);
+  assert.ok(!appsRes.body.builtinIds.includes('video-reader'));
+
+  // Legacy /api/plugins alias returns the same payload.
+  const pluginsAlias = await call('/api/plugins');
+  assert.equal(pluginsAlias.status, 200);
+  assert.equal(pluginsAlias.body.metadata['reading-room'].name, 'Reading room');
+
+  // Enable and configure reading-room with a custom credential name; verify /api/secrets & credentialNames reflect it.
   const config = await call('/api/config');
-  const updated = { ...config.body.raw, extensions: { settings: { 'reading-room': { credentialName: 'MY_READING_KEY' } } } };
+  const updated = {
+    ...config.body.raw,
+    apps: {
+      ...config.body.raw.apps,
+      'video-reader': { enabled: true },
+      'notes-feed': { enabled: true },
+      'reading-room': { enabled: true, settings: { credentialName: 'READING_ROOM_KEY' } },
+    },
+  };
   assert.equal((await call('/api/config', { method: 'PUT', body: { raw: updated, hash: config.body.hash } })).status, 200);
+  const secrets = await call('/api/secrets');
+  for (const [name, appId] of [['VIDEO_READER_COOKIE', 'video-reader'], ['NOTES_FEED_TOKEN', 'notes-feed'], ['READING_ROOM_KEY', 'reading-room']]) {
+    assert.ok(secrets.body.entries.some((entry: any) => entry.name === name && entry.usedBy.includes(`app:${appId}`)), `${name} usedBy app:${appId}`);
+  }
+
+  const config2 = await call('/api/config');
+  const updated2 = {
+    ...config2.body.raw,
+    apps: {
+      ...config2.body.raw.apps,
+      'reading-room': { enabled: true, settings: { credentialName: 'MY_READING_KEY' } },
+    },
+  };
+  assert.equal((await call('/api/config', { method: 'PUT', body: { raw: updated2, hash: config2.body.hash } })).status, 200);
   const names = credentialNames(loadConfig(join(dir, 'config.json')));
-  assert.ok(names.includes('MY_READING_KEY')); assert.ok(!names.includes('READING_ROOM_KEY'));
-  assert.ok((await call('/api/secrets')).body.entries.some((entry: any) => entry.name === 'MY_READING_KEY' && entry.usedBy.includes('reading-room')));
+  assert.ok(names.includes('MY_READING_KEY'));
+  assert.ok(!names.includes('READING_ROOM_KEY'));
+  assert.ok((await call('/api/secrets')).body.entries.some((entry: any) => entry.name === 'MY_READING_KEY' && entry.usedBy.includes('app:reading-room')));
 }));
 
 test('the page asks for its token, refuses foreign hosts and cross-site writes, and signs in with a cookie', () => page(async (call, _dir, port) => {
@@ -168,7 +211,10 @@ test('a configuration is saved only whole, valid, and against the version it was
   assert.equal(loaded.body.error, null);
   const raw = loaded.body.raw;
   const before = readFileSync(join(dir, 'config.json'), 'utf8');
-  const invalid = await call('/api/config', { method: 'PUT', body: { raw: { ...raw, adapters: [{ ...raw.adapters[0]!, accountId: '0' }] }, hash: loaded.body.hash } });
+  const invalid = await call('/api/config', {
+    method: 'PUT',
+    body: { raw: { ...raw, apps: { ...raw.apps, qq_main: { ...raw.apps.qq_main, accountId: '0' } } }, hash: loaded.body.hash },
+  });
   assert.equal(invalid.status, 400);
   assert.match(invalid.body.error, /accountId/);
   assert.equal(readFileSync(join(dir, 'config.json'), 'utf8'), before);
@@ -316,11 +362,26 @@ test('the working context identity follows the persona, prompt, and tools, while
     assert.equal(identity({ ...base, limits: { ...base.limits, batchSize: 3 }, memory: { ...base.memory, recallLimit: 2 } }), original);
     assert.equal(identity({ ...base, model: { ...base.model, thinkingLevel: 'low' } }), original);
     assert.notEqual(identity({ ...base, life: { ...base.life, allowFiction: true } }), original);
-    assert.notEqual(identity({ ...base, plugins: { 'qq-main-qq-faces': false } }), original);
-    assert.notEqual(identity({ ...base, adapters: [{ ...base.adapters[0]!, tools: { allow: '*', deny: ['send_poke'] } }] }), original);
+    assert.notEqual(identity({
+      ...base,
+      apps: {
+        ...base.apps,
+        qq_main: {
+          ...base.apps.qq_main,
+          settings: { ...base.apps.qq_main.settings, features: { ...base.apps.qq_main.settings.features, faces: false } },
+        },
+      },
+    }), original);
+    assert.notEqual(identity({
+      ...base,
+      apps: {
+        ...base.apps,
+        qq_main: { ...base.apps.qq_main, tools: { allow: '*', deny: ['send_poke'] } },
+      },
+    }), original);
     writeFileSync(join(dir, base.personaFile), 'Qiuyue, changed');
     assert.notEqual(identity(base), original);
-    assert.ok(!inspectConfig(loadConfig(path)).plugins.includes('drawing'), 'drawing stays off without its endpoint');
+    assert.ok(!inspectConfig(loadConfig(path)).apps.includes('drawing'), 'drawing stays disabled in default config');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -367,67 +428,141 @@ test('a restart waits until no thought or review is under way, and gives up at i
   jobs.close();
 });
 
-test('the capabilities page discovers user plugins without importing them in the web process', () => page(async (call, dir) => {
-  const path = join(dir, 'plugins', 'unloaded'); mkdirSync(path, { recursive: true });
+test('the capabilities page discovers external apps without importing them in the web process', () => page(async (call, dir) => {
+  const path = join(dir, 'apps', 'unloaded'); mkdirSync(path, { recursive: true });
+  writeFileSync(join(path, 'app.json'), JSON.stringify({ id: 'unloaded', apiVersion: 3, name: 'Unloaded', version: '1.0.0', defaultEnabled: true }));
   writeFileSync(join(path, 'index.mjs'), 'throw new Error("The web page must never execute this module");');
-  const result = await call('/api/plugins');
-  assert.equal(result.status, 200); assert.ok(result.body.ids.includes('unloaded'));
-  assert.equal(result.body.running, null); assert.equal(result.body.inspected.unknown, true);
+  const result = await call('/api/apps');
+  assert.equal(result.status, 200);
+  assert.ok(result.body.ids.includes('unloaded'));
+  assert.equal(result.body.running, null);
+  assert.equal(result.body.inspected.unknown, true);
   const preview = await call('/api/prompt/preview', { method: 'POST' });
   assert.equal(preview.status, 200); assert.equal(preview.body.pluginSource, 'builtin');
   assert.ok(preview.body.activities.every((item: any) => item.plugin !== 'unloaded'));
-  assert.equal((await call('/api/plugins/reload', { method: 'POST', body: { id: 'unloaded' }, headers: { Authorization: '' } })).status, 401);
-  assert.equal((await call('/api/plugins/reload', { method: 'POST', body: { id: '../unloaded' } })).status, 400);
+  assert.equal((await call('/api/apps/reload', { method: 'POST', body: { id: 'unloaded' }, headers: { Authorization: '' } })).status, 401);
+  assert.equal((await call('/api/apps/reload', { method: 'POST', body: { id: '../unloaded' } })).status, 400);
 }));
 
 test('capabilities show daemon versions and schema, and apply saved settings through a tracked reload', () => page(async (call, dir) => {
   const path = join(dir, 'config.json'), cfg = loadConfig(path), store = new Store(cfg.database);
-  const social = { execute: async () => ({}) }, host = createPlugins(cfg, store, social);
+  const host = new AppHost();
+  const social = { execute: async () => ({}) };
+  const registry = new AppRegistry({
+    appsDirectory: cfg.appsDirectory,
+    builtins: createBuiltinAppRegistrations({
+      store,
+      host,
+      snowluma: { social },
+      embedding: cfg.embedding,
+      defaultGalleryDir: () => resolveDefaultGalleryDirectory(cfg),
+      timeZone: cfg.timeZone,
+      actionsPerHour: cfg.limits.actionsPerHour,
+    }),
+  });
   const thought = { generation: 0, sources: new Set<string>(), triggers: new Set<string>(), lifeOnly: false };
-  const tools = createTools(cfg, store, social, () => thought, undefined, host);
+  const tools = createTools(cfg, store, () => thought, undefined, host);
   let identity = contextIdentity(cfg, tools);
   const brain = { thought, streaming: false, run: async () => {}, review: async () => {}, steer: async () => false, consolidate: async () => {}, abort: () => {} };
   const runtime = new LifeRuntime(cfg, store, brain, brain);
-  const manager = new PluginManager(cfg, host, store, () => loadConfig(path), () => undefined);
-  manager.connect(runtime, () => { const next = contextIdentity(cfg, tools), changed = next !== identity; identity = next; return changed; }, () => host.activityPrompts(new Set(tools.current().map(tool => tool.name))));
-  mkdirSync(join(dir, 'plugins/clock'), { recursive: true });
-  writeFileSync(join(dir, 'plugins/clock/index.mjs'), readFileSync(new URL('../examples/plugins/clock/index.mjs', import.meta.url), 'utf8').replace('setup(ctx) {', `setup(ctx) { ctx.activity({ activity: 'Check the time', tools: ['clock_read'], instructions: 'Clock guidance from the active plugin.' });`));
+  const manager = new AppManager({
+    config: cfg,
+    registry,
+    host,
+    store,
+    readConfig: () => loadConfig(path),
+  });
+  manager.connect(
+    runtime,
+    () => { const next = contextIdentity(cfg, tools), changed = next !== identity; identity = next; return changed; },
+    () => host.activityPrompts(new Set(tools.current().map(tool => tool.name))),
+  );
+  mkdirSync(join(dir, 'apps/clock'), { recursive: true });
+  writeFileSync(join(dir, 'apps/clock/app.json'), JSON.stringify({
+    id: 'clock',
+    apiVersion: 3,
+    name: 'Clock',
+    version: '1.0.0',
+    defaultEnabled: true,
+    defaults: { timeZone: 'Asia/Shanghai' },
+    configSchema: { type: 'object', properties: { timeZone: { type: 'string' } }, additionalProperties: false },
+  }));
+  writeFileSync(join(dir, 'apps/clock/index.mjs'), `export default {
+    id: 'clock',
+    apiVersion: 3,
+    setup(ctx) {
+      ctx.tool({
+        name: 'clock_read',
+        description: 'Read current clock',
+        parameters: { type: 'object', properties: {} },
+        readOnly: true,
+        execute: () => ({ timeZone: ctx.settings.timeZone }),
+      });
+      ctx.activity({ activity: 'Check the time', tools: ['clock_read'], instructions: 'Clock guidance from the active app.' });
+    },
+  };`);
   const server = await serveControl(cfg.socket, request => handleControl(store, request, runtime, manager));
   try {
     await manager.start();
-    const listed = await call('/api/plugins');
-    const clock = listed.body.running.plugins.find((item: any) => item.id === 'clock');
-    assert.equal(clock.state, 'running'); assert.equal(clock.version, '1.0.0');
-    assert.equal(clock.configSchema.properties.timeZone.type, 'string');
+    const listed = await call('/api/apps');
+    const clock = listed.body.running.apps.find((item: any) => item.instanceId === 'clock');
+    assert.equal(clock.state, 'running');
+    assert.equal(clock.version, '1.0.0');
+    assert.equal(listed.body.metadata.clock.configSchema.properties.timeZone.type, 'string');
     const preview = await call('/api/prompt/preview', { method: 'POST', body: { template: 'Draft {{persona}}\n<!-- current-context -->' } });
     assert.equal(preview.body.pluginSource, 'running');
     assert.equal(preview.body.text, systemInstructions({ ...cfg, systemPrompt: 'Draft {{persona}}\n<!-- current-context -->' }, host.activityPrompts(new Set(tools.current().map(tool => tool.name))), [], host.platformNotes()));
-    assert.ok(preview.body.text.includes('Clock guidance from the active plugin.'));
+    assert.ok(preview.body.text.includes('Clock guidance from the active app.'));
+
     const config = await call('/api/config');
-    assert.equal((await call('/api/config', { method: 'PUT', body: { raw: { ...config.body.raw, plugins: { clock: false } }, hash: config.body.hash } })).status, 200);
-    const pending = await call('/api/plugins');
-    assert.equal(pending.body.running.plugins.find((item: any) => item.id === 'clock').pending, true);
-    assert.ok((await call('/api/prompt/preview', { method: 'POST' })).body.text.includes('Clock guidance from the active plugin.'), 'saved switches do not hide the running contribution before reload');
-    const reload = await call('/api/plugins/reload', { method: 'POST', body: { id: 'clock' } });
-    assert.equal(reload.status, 200); assert.ok(['preparing', 'waiting', 'applying', 'done'].includes(reload.body.state));
-    await manager.settled();
-    const after = await call('/api/plugins');
-    assert.equal(after.body.running.job.state, 'done'); assert.equal(after.body.running.job.contextReset, true);
-    assert.equal(after.body.running.plugins.find((item: any) => item.id === 'clock').state, 'disabled');
+    assert.equal((await call('/api/config', { method: 'PUT', body: { raw: { ...config.body.raw, apps: { ...config.body.raw.apps, clock: false } }, hash: config.body.hash } })).status, 200);
+    const pending = await call('/api/apps');
+    assert.equal(pending.body.running.apps.find((item: any) => item.instanceId === 'clock').pending, true);
+    assert.ok((await call('/api/prompt/preview', { method: 'POST' })).body.text.includes('Clock guidance from the active app.'), 'saved switches do not hide the running contribution before reload');
+
+    const reload = await call('/api/apps/reload', { method: 'POST', body: { id: 'clock' } });
+    assert.equal(reload.status, 200);
+    assert.equal(reload.body.status, 'done');
+    assert.equal(reload.body.contextReset, true);
+    const after = await call('/api/apps');
+    assert.equal(after.body.running.lastReload.status, 'done');
+    assert.equal(after.body.running.lastReload.contextReset, true);
+    assert.equal(after.body.running.apps.find((item: any) => item.instanceId === 'clock').state, 'disabled');
     assert.ok(!tools.current().some(tool => tool.name === 'clock_read'));
     const disabledPreview = await call('/api/prompt/preview', { method: 'POST' });
     assert.equal(disabledPreview.body.pluginSource, 'running');
-    assert.ok(!disabledPreview.body.text.includes('Clock guidance from the active plugin.'));
-  } finally { await manager.stop(); await runtime.stop(); await host.stop(); server.closeClients(); await new Promise<void>(resolve => server.close(() => resolve())); store.close(); }
+    assert.ok(!disabledPreview.body.text.includes('Clock guidance from the active app.'));
+  } finally { await manager.stop(); await runtime.stop(); server.closeClients(); await new Promise<void>(resolve => server.close(() => resolve())); store.close(); }
 }));
 
-test('gallery APIs browse offline, authenticate images, and send versioned edits only through the active plugin', () => page(async (call, dir, port) => {
+test('gallery APIs browse offline, authenticate images, and send versioned edits only through the active app', () => page(async (call, dir, port) => {
   const path = join(dir, 'config.json'), cfg = loadConfig(path), store = new Store(cfg.database);
-  const social = { execute: async () => ({}) }, host = createPlugins(cfg, store, social);
+  const host = new AppHost();
+  const social = { execute: async () => ({}) };
+  const galleryDir = resolveDrawingsDirectory(cfg);
+  const registry = new AppRegistry({
+    appsDirectory: cfg.appsDirectory,
+    builtins: createBuiltinAppRegistrations({
+      store,
+      host,
+      snowluma: { social },
+      embedding: cfg.embedding,
+      defaultGalleryDir: () => resolveDefaultGalleryDirectory(cfg),
+      timeZone: cfg.timeZone,
+      actionsPerHour: cfg.limits.actionsPerHour,
+    }),
+  });
   const brain = { thought: { generation: 0, sources: new Set<string>(), triggers: new Set<string>(), lifeOnly: false }, streaming: false, run: async () => {}, review: async () => {}, steer: async () => false, consolidate: async () => {}, abort: () => {} };
   const runtime = new LifeRuntime(cfg, store, brain, brain);
-  const manager = new PluginManager(cfg, host, store, () => loadConfig(path), () => undefined); manager.connect(runtime, () => false);
-  const library = new DrawingLibrary(store.db, cfg.drawing.dir), key = `drawing:${crypto.randomUUID()}`;
+  const manager = new AppManager({
+    config: cfg,
+    registry,
+    host,
+    store,
+    readConfig: () => loadConfig(path),
+  });
+  manager.connect(runtime, () => false);
+  const library = new DrawingLibrary(store.db, galleryDir), key = `drawing:${crypto.randomUUID()}`;
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
   await library.save(key, png, 'png', { prompt: '猫咪', model: 'test', createdAt: Date.now(), sources: [] });
   const route = `/api/gallery/${encodeURIComponent(key)}`;
@@ -440,7 +575,8 @@ test('gallery APIs browse offline, authenticate images, and send versioned edits
     assert.equal(image.status, 200); assert.match(image.headers.get('content-disposition')!, /attachment/); assert.deepEqual(Buffer.from(await image.arrayBuffer()), png);
     assert.equal((await call(route, { method: 'PUT', body: { revision: 1, changes: { title: 'offline' } } })).status, 409);
     assert.equal(library.get(key)?.title, '');
-    server = await serveControl(cfg.socket, request => handleControl(store, request, runtime, manager)); await manager.start();
+    server = await serveControl(cfg.socket, request => handleControl(store, request, runtime, manager));
+    await manager.start();
     assert.equal((await call(route, { method: 'PUT', body: { revision: 1, changes: { title: '橘猫', tags: ['水彩'] } }, headers: { Origin: 'http://foreign.example' } })).status, 403);
     assert.equal((await call(route, { method: 'PUT', body: { revision: 1, changes: { title: '橘猫', tags: ['水彩'] } } })).status, 200);
     assert.equal((await call('/api/gallery?query=橘猫&tag=水彩')).body.items[0].id, key);
@@ -451,11 +587,13 @@ test('gallery APIs browse offline, authenticate images, and send versioned edits
     assert.equal((await call('/api/gallery')).body.total, 0);
     assert.ok((await call(route)).body.deletedAt);
     const other = `drawing:${crypto.randomUUID()}`; await library.save(other, png, 'png', { prompt: 'next', model: 'test', createdAt: Date.now(), sources: [] });
-    cfg.plugins.gallery = false;
+    const currentCfg = await call('/api/config');
+    assert.equal((await call('/api/config', { method: 'PUT', body: { raw: { ...currentCfg.body.raw, apps: { ...currentCfg.body.raw.apps, gallery: false } }, hash: currentCfg.body.hash } })).status, 200);
+    assert.equal((await manager.reload('gallery')).status, 'done');
     assert.equal((await call(`/api/gallery/${encodeURIComponent(other)}`, { method: 'PUT', body: { revision: 1, changes: { title: 'disabled' } } })).status, 400);
     assert.equal(library.get(other)?.title, '');
     assert.equal((await call('/api/gallery')).body.total, 1, 'operator can still browse disabled gallery');
-  } finally { await manager.stop(); await runtime.stop(); await host.stop(); server?.closeClients(); if (server) await new Promise<void>(resolve => server!.close(() => resolve())); store.close(); }
+  } finally { await manager.stop(); await runtime.stop(); server?.closeClients(); if (server) await new Promise<void>(resolve => server!.close(() => resolve())); store.close(); }
 }));
 
 test('model assignments round-trip through the page with readiness, inheritance and primary continuity', () => page(async (call, dir) => {
@@ -586,11 +724,14 @@ test('the page probes a model endpoint using managed credentials and returns cap
   }
 }));
 
-test('adapter catalog API serves built-in driver catalogs and keeps /api/snowluma compatible', () => page(async call => {
-  const tg = await call('/api/adapters/telegram/catalog');
+test('app catalog API serves built-in app catalogs and keeps /api/adapters and /api/snowluma compatible', () => page(async call => {
+  const tg = await call('/api/apps/telegram/catalog');
   assert.equal(tg.status, 200);
   assert.ok(Array.isArray(tg.body.actions) && tg.body.actions.some((a: any) => a.name === 'sendMessage'));
-  const unknown = await call('/api/adapters/unknown-driver/catalog');
+  const tgAlias = await call('/api/adapters/telegram/catalog');
+  assert.equal(tgAlias.status, 200);
+  assert.ok(Array.isArray(tgAlias.body.actions) && tgAlias.body.actions.some((a: any) => a.name === 'sendMessage'));
+  const unknown = await call('/api/apps/unknown-driver/catalog');
   assert.equal(unknown.status, 404);
 }));
 

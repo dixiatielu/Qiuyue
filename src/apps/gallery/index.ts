@@ -448,6 +448,9 @@ export function createGalleryApp(deps: GalleryAppDeps): AppDefinition {
       });
 
       ctx.resolveMedia(value => resolveDrawingMedia(library, value));
+      ctx.imageViewer?.(galleryImageViewer);
+      ctx.mediaPreviewUrl?.(galleryMediaPreviewUrl);
+      ctx.manage?.(controller.manage);
 
       ctx.display({
         projectEvent: (event, imageUrl) => {

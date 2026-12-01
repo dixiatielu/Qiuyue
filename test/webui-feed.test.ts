@@ -1,12 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { displayImageUrl } from '../src/display-message.js';
-import { snowlumaMessageParts } from '../src/adapters/snowluma/display.js';
-import { outgoingMessage } from '../src/adapters/display.js';
+import { snowlumaMessageParts } from '../src/apps/snowluma/display.js';
+import { outgoingMessage } from '../src/apps/index.js';
 import { Monitor } from '../src/monitor.js';
 import { Store } from '../src/store.js';
-import { normalizeEvent } from '../src/adapters/snowluma/index.js';
-import { config } from './helpers.js';
+import { config, normalizeQqInbound } from './helpers.js';
 import { feedItems as browserFeedItems, presentItem as browserPresentItem, imageUrl } from '../src/webui/public/feed-model.js';
 
 // The page's modules are plain JavaScript; what they return is asserted below, not typed.
@@ -19,10 +18,10 @@ test('live and restored messages retain ordered text, quotes and image URLs with
   const cfg = config(), store = new Store(':memory:');
   const monitor = new Monitor(cfg, store, 2000, name => name === cfg.model.apiKeyEnv ? 'display-secret' : undefined);
   try {
-    const event = store.receive(normalizeEvent({ self_id: 900, post_type: 'message', message_type: 'group', group_id: 100, group_name: 'Rain club', user_id: 7, sender: { nickname: 'Lin' }, message_id: 42, message: [
+    const event = store.receive(normalizeQqInbound({ self_id: 900, post_type: 'message', message_type: 'group', group_id: 100, group_name: 'Rain club', user_id: 7, sender: { nickname: 'Lin' }, message_id: 42, message: [
       { type: 'reply', data: { id: 11 } }, { type: 'text', data: { text: 'Look at this display-secret' } },
       { type: 'image', data: { url: 'https://example.com/photo.png', file: 'base64://private-image-bytes', summary: 'Rain outside' } },
-    ] }, cfg.adapters[0]!)!)!;
+    ] }, cfg.apps.qq_main!.accountId)!)!;
     const project = (view: Monitor) => view.snapshot().items.find(entry => entry.id === event.id)!;
     const live = project(monitor);
     assert.equal(live.sender, 'Lin'); assert.equal(live.sourceName, 'Rain club');

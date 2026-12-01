@@ -16,6 +16,8 @@ import type { BuiltinAppRegistration } from '../../app-registry.js';
 import { errorText, type EnvironmentEvent } from '../../domain.js';
 import type { SemanticSource } from '../../embedding.js';
 import { parseConversationRef } from '../../identity.js';
+import type { SocialAdapter } from '../../platform.js';
+import { clipRecordText } from '../../record-format.js';
 import { eventRef, type Store } from '../../store.js';
 import { fetchImage, preferJpeg, publicFetch } from '../../web.js';
 import {
@@ -174,6 +176,8 @@ export interface SnowlumaAppDeps {
   readonly embedding?: Partial<StickerEmbeddingConfig>;
   /** Optional WebSocket client factory (for tests or custom transports). */
   readonly createClient?: (options: SnowlumaClientFactoryOptions) => SnowLumaClientLike;
+  /** Optional direct SocialAdapter mock for isolated in-memory tests and evals (bypasses WebSocket lifecycle). */
+  readonly social?: SocialAdapter;
   /** Optional HTTP fetcher for chat media, files, and system face archives. */
   readonly fetchUrl?: typeof publicFetch;
   /** Optional override path for the local SnowLuma catalog JSON file. */
@@ -203,8 +207,8 @@ const SNOWLUMA_ACTIVITIES: readonly AppActivity[] = [
   { activity: "Like a friend's QQ profile", tools: ['send_like'], instructions: 'A profile like can be a small greeting to someone you know; it does not need a follow-up message.' },
   { activity: 'Share a light moment or find in a quiet group chat', tools: ['send_group_msg'], instructions: 'During a quiet spell or natural lull, you can casually drop a brief line, a picture you drew, or an original link with a short reaction about something you genuinely came across—without waiting for someone else to bring it up. Keep it occasional and natural, and let it stand whether or not anyone replies.' },
   { activity: 'Start a private chat with or poke someone you know', tools: ['send_private_msg', 'friend_poke', 'send_poke'], instructions: 'You may initiate contact when you want to talk. Consider the relationship, timing, and whether the other person welcomes it; a poke can notify and interrupt them.' },
-  { activity: 'Change your QQ signature', tools: ['set_self_longnick'], instructions: 'Your signature can reflect an interest or mood and can stay for a long time; there is no need to change it at every wake.' },
-  { activity: 'Set a custom online status', tools: ['set_diy_online_status'], instructions: 'Your online status can describe your current mood or activity. Change it when you want it to reflect something different.' },
+  { activity: 'Change your QQ signature', tools: ['set_self_longnick'], instructions: 'Your signature can reflect an interest or mood and can stay for a long time; there is no need to change it at every wake.', currentValue: { tool: 'set_self_longnick', read: args => args.longNick ?? args.long_nick } },
+  { activity: 'Set a custom online status', tools: ['set_diy_online_status'], instructions: 'Your online status can describe your current mood or activity. Change it when you want it to reflect something different.', currentValue: { tool: 'set_diy_online_status', read: args => args.wording } },
   { activity: 'Change your avatar, nickname, Qzone name or description, or group card', tools: ['set_qq_avatar', 'set_qq_profile', 'set_qzone_profile', 'set_group_card'], instructions: 'These profile fields represent you. You may personalize them while keeping the core identity defined in your persona.' },
   { activity: 'Collect or organize saved stickers', tools: ['add_custom_face', 'modify_custom_face', 'delete_custom_face'], instructions: 'You can keep pictures you like for later expression, or organize your collection. Base descriptions on images you actually saw, including their subject, expression, text, and possible conversational use.' },
 ];
@@ -302,25 +306,30 @@ export function createSnowlumaApp(deps: SnowlumaAppDeps = {}): AppDefinition {
         ?? 'SNOWLUMA_TOKEN';
       const accessToken = ctx.credential(tokenEnv);
 
-      const clientFactory = deps.createClient ?? createDefaultSnowlumaClient;
-      const client = clientFactory({
-        instanceId: ctx.instanceId,
-        accountId,
-        url: settings.url,
-        accessToken,
-        reconnect: settings.reconnect,
-        requestTimeoutMs: settings.requestTimeoutMs,
-      });
-
-      const connection = new SnowLumaConnection({
-        ctx,
-        accountId,
-        settings,
-        actionsByName,
-        client,
-        store: deps.store,
-        onEvent: deps.onEvent,
-      });
+      const connection = deps.social
+        ? {
+            isVerified: true,
+            execute: (operation: string, params: Record<string, unknown>, signal?: AbortSignal) =>
+              deps.social!.execute(operation, params, signal),
+            connect: async () => {},
+            close: async () => {},
+          }
+        : new SnowLumaConnection({
+            ctx,
+            accountId,
+            settings,
+            actionsByName,
+            client: (deps.createClient ?? createDefaultSnowlumaClient)({
+              instanceId: ctx.instanceId,
+              accountId,
+              url: settings.url,
+              accessToken,
+              reconnect: settings.reconnect,
+              requestTimeoutMs: settings.requestTimeoutMs,
+            }),
+            store: deps.store,
+            onEvent: deps.onEvent,
+          });
 
       // Consolidated QQ companion feature state (all guarded strictly by `settings.features`).
       const stickerStore = features.stickers && deps.store
@@ -679,7 +688,7 @@ export function createSnowlumaApp(deps: SnowlumaAppDeps = {}): AppDefinition {
             nextOffset,
             text: chunk,
           };
-          const recorded = call.record('read_chat_file', payload);
+          const recorded = call.record('read_chat_file', payload, { sourceIds: [event.id], origin: 'external' });
           return { sourceId: recorded.sourceId, ...payload };
         },
       });
@@ -1054,6 +1063,24 @@ export function createSnowlumaApp(deps: SnowlumaAppDeps = {}): AppDefinition {
         }),
       );
       ctx.encodeMedia(asset => `base64://${Buffer.from(asset.data).toString('base64')}`);
+      if (features.faces && faceCatalog) {
+        ctx.imageViewer?.(label => (label.startsWith(FACE_CAPTION) ? q('view_face') : undefined));
+        ctx.emojiNames?.({
+          known: () => faceCatalog.knownNames(),
+          load: (events, signal) =>
+            events === undefined || events.some(event => faceIds(event).length > 0 || event.kind === 'rest_backlog')
+              ? faceCatalog.names(signal)
+              : {},
+        });
+      }
+      if (features.stickers && stickerStore) {
+        const sendCustomFaceTool = q('send_custom_face');
+        ctx.actionCaption?.(action => {
+          if (action.kind !== sendCustomFaceTool && action.kind !== 'send_custom_face') return undefined;
+          const note = stickerStore.stickerNote(String(action.args.emoji_id ?? ''));
+          return `me: [saved sticker${note ? `: ${clipRecordText(note)}` : ''}]`;
+        });
+      }
 
       // 11. Lifecycle hooks.
       ctx.onStart(async () => {

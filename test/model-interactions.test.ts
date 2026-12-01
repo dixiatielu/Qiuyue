@@ -8,8 +8,9 @@ import { interactionRequest, stream } from '../src/gemini-interactions.js';
 import { PiBrain } from '../src/brain.js';
 import { Store } from '../src/store.js';
 import { forReview } from '../src/tools.js';
-import { PluginHost } from '../src/plugins.js';
-import { config, createTools, event } from './helpers.js';
+import { AppHost } from '../src/app-host.js';
+import { defineApp } from '../src/app-sdk.js';
+import { config, createTools, event, makeTestAppInstance } from './helpers.js';
 
 const hydrogen: ModelConfig = {
   provider: 'gateway', id: 'gemini-4-hydrogen', api: 'google-interactions',
@@ -275,12 +276,18 @@ test('tools wait to be asked for only under a model that can take them mid-conve
     tools.loading.restore([]);
     assert.equal(names(tools.declared()).some(name => waiting.includes(name)), false);
 
-    // Deferral belongs to the plugin offering the tool: a decorator's rebuilt tool keeps it, and a review holds and loads only its own.
-    const host = new PluginHost([{
-      id: 'catalog', reviewTools: ['catalog_read'],
-      tools: runtime => [{ ...runtime.jsonTool('catalog_read', 'Read', Type.Object({}), () => ({})), defer: true, documentation: () => ({ returns: 'pages' }) }, { ...runtime.jsonTool('catalog_write', 'Write', Type.Object({}), () => ({})), defer: true }, runtime.jsonTool('catalog_send', 'Send', Type.Object({}), () => ({}))],
-      decorateTool: item => item.name === 'catalog_write' ? { name: item.name, label: item.label, description: 'Write, with a note', parameters: item.parameters, execute: item.execute } : item,
-    }]);
+    // Deferral belongs to the app offering the tool: a review holds and loads only its own read-only tools.
+    const host = new AppHost();
+    const catalogApp = defineApp({
+      id: 'catalog',
+      apiVersion: 3,
+      setup(ctx) {
+        ctx.tool({ name: 'catalog_read', description: 'Read', readOnly: true, review: true, defer: true, parameters: { type: 'object', properties: {} }, documentation: () => ({ returns: 'pages' }), execute: () => ({}) });
+        ctx.tool({ name: 'catalog_write', description: 'Write, with a note', defer: true, parameters: { type: 'object', properties: {} }, execute: () => ({}) });
+        ctx.tool({ name: 'catalog_send', description: 'Send', parameters: { type: 'object', properties: {} }, execute: () => ({}) });
+      },
+    });
+    host.install([makeTestAppInstance(catalogApp, { store, host })]);
     const main = createTools(cfg, store, { execute: async () => ({}) }, thoughtContext, undefined, host);
     assert.deepEqual(main.deferred(), [{ name: 'catalog_read', summary: 'Read' }, { name: 'catalog_write', summary: 'Write, with a note' }]);
     const review = forReview(main);

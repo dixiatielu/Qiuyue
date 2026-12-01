@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { Credentials, CredentialConflictError, credentialPaths } from '../src/credentials.js';
+import { Credentials, CredentialConflictError, appCredentialReferences, credentialNames, credentialPaths } from '../src/credentials.js';
 import { loadUiLanguage, ui } from '../src/ui-language.js';
 import { loadConfig } from '../src/config.js';
 
@@ -101,4 +101,66 @@ test('credential paths and interface language are ordinary validated configurati
   assert.equal(load({ uiLanguage: 'zh' }).uiLanguage, 'zh');
   for (const credentialsFile of ['', null, 42, 'config.json']) assert.throws(() => load({ credentialsFile }), /credentialsFile/);
   assert.throws(() => load({ uiLanguage: 'invalid' }), /uiLanguage/);
+}));
+
+test('credential discovery covers core fields, built-in apps, and external SDK v3 apps statically without executing code', () => fixture(paths => {
+  const dir = dirname(paths.file);
+  const path = join(dir, 'config.json');
+  const base = JSON.parse(readFileSync(new URL('../config.example.json', import.meta.url), 'utf8'));
+  writeFileSync(join(dir, base.personaFile), 'Test persona');
+
+  const extDir = join(dir, 'apps', 'ext-media');
+  mkdirSync(extDir, { recursive: true });
+  writeFileSync(join(extDir, 'index.mjs'), 'throw new Error("MUST_NOT_LOAD_EXTERNAL_CODE");\n');
+  writeFileSync(join(extDir, 'app.json'), JSON.stringify({
+    id: 'ext-media',
+    apiVersion: 3,
+    name: 'External Media',
+    version: '1.0.0',
+    traits: {
+      multiInstance: true,
+      account: { platform: 'ext', required: false, defaultTokenEnv: 'EXT_DEFAULT_TOKEN' },
+    },
+    configSchema: {
+      type: 'object',
+      properties: {
+        apiKeyEnv: { type: 'string', credential: true },
+        secondarySecretEnv: { type: 'string', credential: true },
+      },
+      additionalProperties: false,
+    },
+  }));
+
+  writeFileSync(path, JSON.stringify({
+    ...base,
+    apps: {
+      ...base.apps,
+      qq_alt: { app: 'snowluma', enabled: false, accountId: '987654321', tokenEnv: 'QQ_ALT_TOKEN' },
+      ext_one: { app: 'ext-media', enabled: true, settings: { apiKeyEnv: 'EXT_ONE_API_KEY' } },
+      ext_two: { app: 'ext-media', enabled: false, tokenEnv: 'EXT_TWO_TOKEN', settings: { secondarySecretEnv: 'EXT_TWO_SECONDARY' } },
+    },
+  }));
+
+  const cfg = loadConfig(path);
+  const refs = appCredentialReferences(cfg);
+  const names = credentialNames(cfg);
+
+  // Core + built-in + external default, overridden tokenEnv, and configSchema credential fields all discovered statically
+  for (const expected of [
+    'MODEL_API_KEY',
+    'WEBUI_TOKEN',
+    'SNOWLUMA_TOKEN',
+    'QQ_ALT_TOKEN',
+    'TELEGRAM_BOT_TOKEN',
+    'DISCORD_BOT_TOKEN',
+    'DEEPSEEK_API_KEY',
+    'EXT_DEFAULT_TOKEN',
+    'EXT_ONE_API_KEY',
+    'EXT_TWO_TOKEN',
+    'EXT_TWO_SECONDARY',
+  ]) {
+    assert.ok(names.includes(expected), `expected credential name ${expected} in [${names.join(', ')}]`);
+  }
+  assert.ok(refs.some(ref => ref.appId === 'ext-media' && ref.instanceId === 'ext_one' && ref.name === 'EXT_ONE_API_KEY' && ref.source === 'settings-field'));
+  assert.ok(refs.some(ref => ref.appId === 'ext-media' && ref.instanceId === 'ext_two' && ref.name === 'EXT_TWO_TOKEN' && ref.source === 'instance-token'));
 }));

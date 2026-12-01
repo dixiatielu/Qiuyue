@@ -4,10 +4,25 @@ import type { Config } from './config.js';
 import type { Action, EnvironmentEvent, Memory } from './domain.js';
 import { Store, type RevisionReach } from './store.js';
 import { ActionNotDispatchedError, definitelyFailed, nativeErrorResult, nativeToolName, type NativeActionDefinition } from './platform.js';
-import type { AdapterInfo, EventMedia, MediaLocation } from './plugin-sdk.js';
+import type { EventMedia, MediaLocation } from './app-sdk.js';
 import { fetchImage, publicFetch, publicTarget } from './web.js';
 import { mediaModality, mediaSeconds, mediaTokens, pdfPages, type ContentBlock, type MediaContent, type MediaModality } from './media.js';
 import { cutVideo, videoStills, type StillTaker, type VideoCutter, type VideoInput, type VideoStill } from './media-cut.js';
+
+export interface AdapterInfo {
+  readonly instance: string;
+  readonly platform: string;
+  readonly accountId: string;
+}
+
+export interface PluginTool extends AgentTool {
+  insertBefore?: string;
+  available?(): boolean;
+  /** Seldom used. Where a tool can be declared to the model mid-conversation, it is listed by name and declared when the model asks for it (ADR-0023); elsewhere it is declared from the start like any other. */
+  defer?: boolean;
+  /** What find_tools adds to the declaration when asked about this tool: results, examples, constraints, or parameter prose the declaration leaves out. */
+  documentation?(): unknown;
+}
 
 export interface ToolImage {
   label: string;

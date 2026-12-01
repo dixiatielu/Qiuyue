@@ -39,7 +39,9 @@ function dumpTable(db: DatabaseSync, tableName: string, orderBy = 'rowid'): unkn
 }
 
 function buildComplexLegacyConfig(): Record<string, any> {
-  const base = JSON.parse(readFileSync(new URL('../config.example.json', import.meta.url), 'utf8')) as Record<string, any>;
+  const { apps: _apps, appsDirectory: _appsDir, appsDataDirectory: _appsDataDir, appReloadTimeoutMs: _reloadMs, ...base } = JSON.parse(
+    readFileSync(new URL('../config.example.json', import.meta.url), 'utf8'),
+  ) as Record<string, any>;
   return {
     ...base,
     database: 'life.sqlite',
@@ -918,10 +920,10 @@ test('legacy single-account snowluma block, unprefixed QQ companion switches, an
 });
 
 test('pure migrateConfigObject, dryRun preview, config.example.json compatibility, and edge cases', async () => {
-  // 1. config.example.json converts cleanly and passes built-in shape validation
+  // 1. config.example.json is already in unified Apps format (idempotent no-op) and passes built-in shape validation
   const example = JSON.parse(readFileSync(new URL('../config.example.json', import.meta.url), 'utf8')) as Record<string, any>;
   const converted = migrateConfigObject(example);
-  assert.equal(converted.changed, true);
+  assert.equal(converted.changed, false);
   assert.equal(hasLegacyConfigKeys(converted.config), false);
   validateMigratedConfigShape(converted.config);
   assert.equal((converted.config.apps as Record<string, any>).qq_main.app, 'snowluma');

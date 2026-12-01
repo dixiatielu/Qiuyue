@@ -15,7 +15,7 @@ import { toToolDeclaration } from '@earendil-works/pi-ai';
 import { waitFor } from './async.js';
 import type { CredentialReader } from './credentials.js';
 import type { DisplayProjector } from './display-message.js';
-import { errorText, type Action, type EnvironmentEvent } from './domain.js';
+import { errorText, type Action, type EnvironmentEvent, type MemoryKind } from './domain.js';
 import { conversationRef, personRef } from './identity.js';
 import {
   ActionNotDispatchedError,
@@ -23,8 +23,6 @@ import {
   nativeErrorResult,
   type NativeActionDefinition,
 } from './platform.js';
-import type { AdapterInfo } from './plugin-sdk.js';
-import { encodeBase64Uri, type MediaEncoder, type OnlineActivity, type PluginTool } from './plugins.js';
 import type { ActivityPrompt } from './prompts.js';
 import type { ChatRecordFormatter } from './record-format.js';
 import { sanitizeToolSchema } from './schema.js';
@@ -33,6 +31,8 @@ import {
   hostMedia,
   isEventMedia,
   jsonResult,
+  type AdapterInfo,
+  type PluginTool,
   type ThoughtContext,
   type ToolExtensions,
   type ToolImage,
@@ -70,6 +70,17 @@ import {
   type ResolvedAppTraits,
 } from './app-manifest.js';
 import { bindNativeCatalog, type BoundNativeCatalog } from './app-native.js';
+
+export type { ActivityPrompt } from './prompts.js';
+export type { AdapterInfo, PluginTool } from './tool-runtime.js';
+
+export interface OnlineActivity extends AppActivity {
+  memoryKind?: MemoryKind;
+  currentValue?: { tool: string; read(args: Record<string, unknown>): unknown };
+}
+
+export type MediaEncoder = (media: ResolvedMedia) => unknown;
+export const encodeBase64Uri: MediaEncoder = media => `base64://${media.data.toString('base64')}`;
 
 const LOCAL_KIND_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
 const TOOL_NAME_PATTERN = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
@@ -119,6 +130,12 @@ export interface AppRuntimeInstance {
   recordFormatters(): readonly ChatRecordFormatter[];
   encodeMedia(toolName: string, media: ResolvedMedia): unknown | undefined;
   resolveMedia(ref: string): string | ResolvedMedia | undefined;
+  imageViewer(label: string): string | undefined;
+  mediaPreviewUrl(ref: string): string | undefined;
+  emojiNames(events?: EnvironmentEvent[], signal?: AbortSignal): Record<string, string> | Promise<Record<string, string>>;
+  knownEmojiNames(): Record<string, string>;
+  actionCaption(action: Action): string | undefined;
+  manage?(command: string, args: Record<string, any>): unknown;
   trackedConversations(store: Store): string[];
   decorateTool?(tool: AgentTool, runtime: ToolRuntime): AgentTool;
   start(): Promise<void>;
@@ -132,7 +149,7 @@ export interface CreateAppInstanceOptions {
   readonly instanceId: string;
   readonly traits?: ResolvedAppTraits;
   readonly essential?: boolean;
-  readonly enabled?: boolean;
+  readonly enabled?: boolean | (() => boolean);
   readonly account?: AppAccount;
   readonly tokenEnv?: string;
   readonly settings: Record<string, unknown>;
@@ -244,6 +261,11 @@ export function createDisabledAppInstance(options: {
     recordFormatters: () => [],
     encodeMedia: () => undefined,
     resolveMedia: () => undefined,
+    imageViewer: () => undefined,
+    mediaPreviewUrl: () => undefined,
+    emojiNames: () => ({}),
+    knownEmojiNames: () => ({}),
+    actionCaption: () => undefined,
     trackedConversations: () => [],
     start: async () => {},
     quiesce: () => () => {},
@@ -252,11 +274,14 @@ export function createDisabledAppInstance(options: {
   };
 }
 
-/**
- * Compile an `AppDefinition` into a live-manageable `AppRuntimeInstance`.
- * Runs `definition.setup(ctx)` while staged; timers and `onStart` hooks begin only upon `start()`.
- */
-export async function createAppInstance(options: CreateAppInstanceOptions): Promise<AppRuntimeInstance> {
+export interface CreateAppInstanceSyncOptions extends CreateAppInstanceOptions {
+  /** Activate synchronously after setup (for in-memory test fixtures); false/omitted keeps staged offline state. */
+  readonly activate?: boolean;
+  /** When activating synchronously, skip `onStart` hooks (useful for offline/mock fixtures without network). */
+  readonly skipStartHooks?: boolean;
+}
+
+function buildAppInstanceCore(options: CreateAppInstanceOptions) {
   const {
     definition,
     instanceId,
@@ -269,7 +294,7 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
 
   const traits = options.traits ?? resolveAppTraits(definition);
   const essential = options.essential ?? traits.essential;
-  const enabled = options.enabled ?? true;
+  const isEnabled = typeof options.enabled === 'function' ? options.enabled : () => options.enabled ?? true;
   const tokenEnv = options.tokenEnv ?? traits.account?.defaultTokenEnv;
   const permissions = normalizeToolPermissions(options.permissions);
   const frozenPermissions: Readonly<AppPermissions> = Object.freeze({
@@ -288,6 +313,7 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
   const timers: { ms: number; run: (signal: AbortSignal) => void | Promise<void>; timer?: ReturnType<typeof setInterval>; busy: boolean }[] = [];
   const startHooks: (() => void | Promise<void>)[] = [];
   const disposeHooks: (() => void | Promise<void>)[] = [];
+  let startHooksRan = false;
 
   const registeredTools: RegisteredTool[] = [];
   const registeredToolsByBare = new Map<string, RegisteredTool>();
@@ -302,6 +328,14 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
   const formatters: ChatRecordFormatter[] = [];
   const mediaEncoders: ((asset: AppMediaAsset) => unknown)[] = [];
   const mediaResolvers: ((ref: string) => string | ResolvedMedia | undefined)[] = [];
+  const imageViewers: ((label: string) => string | undefined)[] = [];
+  const mediaPreviewResolvers: ((ref: string) => string | undefined)[] = [];
+  const emojiProviders: {
+    known(): Record<string, string>;
+    load?(events?: readonly AppEvent[], signal?: AbortSignal): Record<string, string> | Promise<Record<string, string>>;
+  }[] = [];
+  const actionCaptions: ((action: Action) => string | undefined)[] = [];
+  let manageHandler: ((command: string, args: Record<string, any>) => unknown) | undefined;
 
   const assertActive = () => {
     if (state !== 'active') throw new Error(`App instance "${instanceId}" is not active.`);
@@ -495,7 +529,13 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
       if (activity.instructions !== undefined && (typeof activity.instructions !== 'string' || !activity.instructions.trim())) {
         throw new Error(`Activity instructions in app instance "${instanceId}" must be a non-empty string.`);
       }
-      rawActivities.push(structuredClone(activity));
+      rawActivities.push({
+        activity: activity.activity,
+        tools: [...activity.tools],
+        ...(activity.instructions !== undefined ? { instructions: activity.instructions } : {}),
+        ...(activity.insertBefore !== undefined ? { insertBefore: activity.insertBefore } : {}),
+        ...(activity.currentValue ? { currentValue: { tool: activity.currentValue.tool, read: activity.currentValue.read } } : {}),
+      });
     },
     promptNote: note => {
       assertStaged();
@@ -599,6 +639,31 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
       if (typeof resolver !== 'function') throw new Error('resolveMedia requires a function.');
       mediaResolvers.push(resolver);
     },
+    imageViewer: resolver => {
+      assertStaged();
+      if (typeof resolver !== 'function') throw new Error('imageViewer requires a function.');
+      imageViewers.push(resolver);
+    },
+    mediaPreviewUrl: resolver => {
+      assertStaged();
+      if (typeof resolver !== 'function') throw new Error('mediaPreviewUrl requires a function.');
+      mediaPreviewResolvers.push(resolver);
+    },
+    emojiNames: provider => {
+      assertStaged();
+      if (!provider || typeof provider.known !== 'function') throw new Error('emojiNames requires a provider with known().');
+      emojiProviders.push(provider);
+    },
+    actionCaption: formatter => {
+      assertStaged();
+      if (typeof formatter !== 'function') throw new Error('actionCaption requires a function.');
+      actionCaptions.push(formatter);
+    },
+    manage: handler => {
+      assertStaged();
+      if (typeof handler !== 'function') throw new Error('manage requires a function.');
+      manageHandler = handler;
+    },
     onStart: hook => {
       assertStaged();
       if (typeof hook !== 'function') throw new Error('onStart requires a function.');
@@ -622,15 +687,7 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
     },
   };
 
-  try {
-    const setupPromise = Promise.resolve(definition.setup(context));
-    if (options.setupSignal) {
-      await waitFor(setupPromise, options.setupSignal);
-      options.setupSignal.throwIfAborted();
-    } else {
-      await setupPromise;
-    }
-
+  const finalize = (): AppRuntimeInstance => {
     // Detect collisions between custom ctx.tool() declarations and ctx.catalog() operations.
     const allToolNames = new Set<string>(registeredToolsByName.keys());
     const allBareOps = new Set<string>(registeredToolsByBare.keys());
@@ -648,14 +705,6 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
     if (allBareOps.size > 0) {
       validateToolPermissions(permissions, undefined, allBareOps);
     }
-  } catch (error) {
-    try {
-      await waitFor(stop(), AbortSignal.timeout(5000));
-    } catch {
-      /* preserve original setup error */
-    }
-    throw error;
-  }
 
   const findCatalogByTool = (toolName: string) => boundCatalogs.find(catalog => catalog.operations.has(toolName));
   const findCatalogByOp = (operation: string) => boundCatalogs.find(catalog => catalog.byOperation.has(operation));
@@ -683,20 +732,29 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
     if (account && event.source?.platform === account.platform && event.source.accountId === account.accountId) return true;
     return event.kind.startsWith(`app:${instanceId}:`);
   };
-  // Account-bound and multi-instance apps only inspect their own events so multiple instances never cross-talk.
-  // Singleton non-account apps (e.g. gallery serving drawing/legacy drawing events) inspect events directly.
-  const acceptsEvent = (event: EnvironmentEvent): boolean => (account || traits.multiInstance ? ownsEvent(event) : true);
+  // Account-bound and multi-instance apps only inspect events they own so instances never cross-talk.
+  // Singleton apps never receive another app instance's `app:<other>:*` events (except `gallery`,
+  // which explicitly indexes `app:drawing:drawing` alongside legacy `drawing` events).
+  const acceptsEvent = (event: EnvironmentEvent): boolean => {
+    if (account || traits.multiInstance) return ownsEvent(event);
+    if (event.kind.startsWith('app:') && !event.kind.startsWith(`app:${instanceId}:`) && definition.id !== 'gallery') {
+      return false;
+    }
+    return true;
+  };
 
   // Qualify bare activity tool references for multiInstance apps.
+  const qualifyActivityTool = (name: string): string => {
+    if (!traits.multiInstance) return name;
+    if (registeredToolsByBare.has(name)) return registeredToolsByBare.get(name)!.toolName;
+    const cat = findCatalogByOp(name);
+    if (cat) return cat.toolNameFor(name)!;
+    return name;
+  };
   const activities: OnlineActivity[] = rawActivities.map(act => ({
     ...act,
-    tools: act.tools.map(name => {
-      if (!traits.multiInstance) return name;
-      if (registeredToolsByBare.has(name)) return registeredToolsByBare.get(name)!.toolName;
-      const cat = findCatalogByOp(name);
-      if (cat) return cat.toolNameFor(name)!;
-      return name;
-    }),
+    tools: act.tools.map(qualifyActivityTool),
+    ...(act.currentValue ? { currentValue: { ...act.currentValue, tool: qualifyActivityTool(act.currentValue.tool) } } : {}),
   }));
 
   const projectors: DisplayProjector[] = displayRaw.map(projector =>
@@ -742,10 +800,17 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
     const call: AppCall = {
       signal: combined,
       reviewing: thought.reviewing ?? false,
-      record: (kind, value) => {
+      record: (kind, value, options) => {
         check();
-        const recorded = runtime.record(`app:${instanceId}:${kind}`, value);
+        const recorded = runtime.record(`app:${instanceId}:${kind}`, value, options?.origin);
         sources.add(recorded.sourceId);
+        if (options?.sourceIds) {
+          for (const sourceId of options.sourceIds) {
+            if (typeof sourceId === 'string' && sourceId && store.event(sourceId)) {
+              thought.sources.add(sourceId);
+            }
+          }
+        }
         return recorded;
       },
       attachImages: async (sourceId, urls) => {
@@ -929,11 +994,14 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
     ...boundCatalogs.flatMap(catalog => catalog.staleActions),
   ];
   const customEndsThought = new Set(registeredTools.filter(item => item.tool.endsThought).map(item => item.toolName));
-  const experienceKinds = new Map(
-    registeredTools
+  const experienceKinds = new Map<string, string>([
+    ...registeredTools
       .filter(item => item.tool.experienceKind)
-      .map(item => [item.toolName, `app:${instanceId}:${item.tool.experienceKind}`]),
-  );
+      .map((item): [string, string] => [item.toolName, `app:${instanceId}:${item.tool.experienceKind}`]),
+    ...boundCatalogs.flatMap(catalog =>
+      [...catalog.operations.values()].map((op): [string, string] => [op.toolName, `app:${instanceId}:${op.operation}`]),
+    ),
+  ]);
 
   return {
     instanceId,
@@ -945,7 +1013,7 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
     contextVersion,
     dataDirectory,
     signal: controller.signal,
-    enabled: () => enabled && state !== 'stopping' && state !== 'stopped',
+    enabled: () => isEnabled() && state !== 'stopping' && state !== 'stopped',
     attachHost: host => {
       hostRef = host;
     },
@@ -1146,12 +1214,48 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
       }
       return undefined;
     },
+    imageViewer: label => {
+      for (const viewer of imageViewers) {
+        const result = viewer(label);
+        if (result !== undefined) return result;
+      }
+      return undefined;
+    },
+    mediaPreviewUrl: ref => {
+      for (const resolver of mediaPreviewResolvers) {
+        const result = resolver(ref);
+        if (result !== undefined) return result;
+      }
+      return undefined;
+    },
+    emojiNames: async (events, signal) => {
+      if (!emojiProviders.length) return {};
+      const entries = await Promise.all(
+        emojiProviders.map(provider => (provider.load ? provider.load(events, signal) : provider.known())),
+      );
+      return Object.assign({}, ...entries);
+    },
+    knownEmojiNames: () => {
+      if (!emojiProviders.length) return {};
+      return Object.assign({}, ...emojiProviders.map(provider => provider.known()));
+    },
+    actionCaption: action => {
+      for (const captioner of actionCaptions) {
+        const caption = captioner(action);
+        if (caption !== undefined) return caption;
+      }
+      return undefined;
+    },
+    ...(manageHandler ? { manage: (command: string, args: Record<string, any>) => manageHandler!(command, args) } : {}),
     trackedConversations: currentStore => (account ? currentStore.activeConversations(account, ['group', 'thread'], 10) : []),
     start: async () => {
-      if (state !== 'staged') throw new Error(`App instance "${instanceId}" already started or stopped.`);
+      if (state !== 'staged' && !(state === 'active' && !startHooksRan)) {
+        throw new Error(`App instance "${instanceId}" already started or stopped.`);
+      }
       if (account) store.bindPlatformAccount(instanceId, account);
       mkdirSync(dataDirectory, { recursive: true, mode: 0o700 });
       state = 'active';
+      startHooksRan = true;
       try {
         for (const hook of startHooks) {
           controller.signal.throwIfAborted();
@@ -1182,6 +1286,73 @@ export async function createAppInstance(options: CreateAppInstanceOptions): Prom
     idle,
     stop,
   };
+  };
+
+  const activateSync = (skipStartHooks: boolean) => {
+    if (state !== 'staged') return;
+    if (account) store.bindPlatformAccount(instanceId, account);
+    state = 'active';
+    if (!skipStartHooks) {
+      startHooksRan = true;
+      for (const hook of startHooks) {
+        const res = hook();
+        if (res && typeof (res as Promise<unknown>).then === 'function') {
+          void (res as Promise<unknown>).catch(error => {
+            if (!controller.signal.aborted) log('error', errorText(error));
+          });
+        }
+      }
+    }
+  };
+
+  return { context, finalize, activateSync, stop };
+}
+
+/**
+ * Compile an `AppDefinition` into a live-manageable `AppRuntimeInstance`.
+ * Runs `definition.setup(ctx)` while staged; timers and `onStart` hooks begin only upon `start()`.
+ */
+export async function createAppInstance(options: CreateAppInstanceOptions): Promise<AppRuntimeInstance> {
+  const { context, finalize, stop } = buildAppInstanceCore(options);
+  try {
+    const setupPromise = Promise.resolve(options.definition.setup(context));
+    if (options.setupSignal) {
+      await waitFor(setupPromise, options.setupSignal);
+      options.setupSignal.throwIfAborted();
+    } else {
+      await setupPromise;
+    }
+    return finalize();
+  } catch (error) {
+    try {
+      await waitFor(stop(), AbortSignal.timeout(5000));
+    } catch {
+      /* preserve original setup error */
+    }
+    throw error;
+  }
+}
+
+/**
+ * Synchronously compile a built-in `AppDefinition` whose `setup(ctx)` is synchronous
+ * (used for offline `inspectConfig` and synchronous in-memory test fixtures).
+ */
+export function createAppInstanceSync(options: CreateAppInstanceSyncOptions): AppRuntimeInstance {
+  const { context, finalize, activateSync, stop } = buildAppInstanceCore(options);
+  try {
+    const result = options.definition.setup(context);
+    if (result && typeof (result as Promise<unknown>).then === 'function') {
+      throw new Error(`App "${options.definition.id}" has an asynchronous setup() and cannot be created synchronously.`);
+    }
+    const instance = finalize();
+    if (options.activate) {
+      activateSync(options.skipStartHooks === true);
+    }
+    return instance;
+  } catch (error) {
+    void stop().catch(() => {});
+    throw error;
+  }
 }
 
 function availableActivities(activities: OnlineActivity[], available: ReadonlySet<string>): OnlineActivity[] {
@@ -1205,6 +1376,18 @@ export class AppHost implements ToolExtensions {
 
   installed(): readonly AppRuntimeInstance[] {
     return this.instances;
+  }
+
+  enabledIds(): string[] {
+    return this.instances.filter(item => item.enabled()).map(item => item.instanceId);
+  }
+
+  manage(instanceId: string, command: string, args: Record<string, any>): unknown {
+    const instance = this.get(instanceId);
+    if (this.stopping || !instance || !instance.enabled() || !instance.manage) {
+      throw new Error(`App instance "${instanceId}" is unavailable for management.`);
+    }
+    return instance.manage(command, args);
   }
 
   get(instanceId: string): AppRuntimeInstance | undefined {
@@ -1262,6 +1445,24 @@ export class AppHost implements ToolExtensions {
     this.instances = [...instances];
     for (const item of this.instances) {
       item.attachHost(this);
+    }
+  }
+
+  /** Start all installed instances; essential failures stop already-started instances and rethrow. */
+  async start(onFailure?: (instance: AppRuntimeInstance, error: unknown) => void): Promise<void> {
+    const started: AppRuntimeInstance[] = [];
+    for (const instance of this.instances) {
+      if (!instance.enabled()) continue;
+      try {
+        await instance.start();
+        started.push(instance);
+      } catch (error) {
+        if (instance.essential) {
+          await Promise.allSettled(started.map(item => item.stop()));
+          throw error;
+        }
+        onFailure?.(instance, error);
+      }
     }
   }
 
@@ -1554,7 +1755,12 @@ export class AppHost implements ToolExtensions {
   }
 
   observation(events: EnvironmentEvent[], thought: ThoughtContext): string[] {
+    if (thought.reviewing) return [];
     return this.instances.filter(item => item.enabled()).flatMap(item => item.observation(events, thought));
+  }
+
+  async idle(): Promise<void> {
+    await Promise.all(this.instances.map(item => item.idle()));
   }
 
   activities(builtins: OnlineActivity[] = [], available?: ReadonlySet<string>): OnlineActivity[] {
@@ -1611,6 +1817,44 @@ export class AppHost implements ToolExtensions {
 
   media(event: EnvironmentEvent): ToolMedia[] {
     return this.instances.filter(item => item.enabled()).flatMap(item => item.media(event));
+  }
+
+  async emojiNames(events?: EnvironmentEvent[], signal?: AbortSignal): Promise<Record<string, string>> {
+    const entries = await Promise.all(
+      this.instances.filter(item => item.enabled()).map(item => item.emojiNames(events, signal)),
+    );
+    return Object.assign({}, ...entries);
+  }
+
+  knownEmojiNames(): Record<string, string> {
+    return Object.assign({}, ...this.instances.filter(item => item.enabled()).map(item => item.knownEmojiNames()));
+  }
+
+  imageViewer(label: string): string | undefined {
+    for (const instance of this.instances) {
+      if (!instance.enabled()) continue;
+      const viewer = instance.imageViewer(label);
+      if (viewer !== undefined) return viewer;
+    }
+    return undefined;
+  }
+
+  actionCaption(action: Action): string | undefined {
+    for (const instance of this.instances) {
+      if (!instance.enabled()) continue;
+      const caption = instance.actionCaption(action);
+      if (caption !== undefined) return caption;
+    }
+    return undefined;
+  }
+
+  mediaPreviewUrl(value: string): string | undefined {
+    for (const instance of this.instances) {
+      if (!instance.enabled()) continue;
+      const url = instance.mediaPreviewUrl(value);
+      if (url !== undefined) return url;
+    }
+    return undefined;
   }
 
   private mediaEncoder(actionName?: string): MediaEncoder {

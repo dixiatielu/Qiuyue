@@ -1,24 +1,248 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { conversationPolicyMode, isIgnoredActor, loadConfig } from '../src/config.js';
+import {
+  LEGACY_CONFIG_KEYS,
+  conversationPolicyMode,
+  isIgnoredActor,
+  loadConfig,
+  resolveDefaultGalleryDirectory,
+  resolveDrawingsDirectory,
+} from '../src/config.js';
+import { AppHost } from '../src/app-host.js';
+import { AppManager } from '../src/app-manager.js';
+import { AppRegistry } from '../src/app-registry.js';
+import { createBuiltinAppRegistrations } from '../src/apps/index.js';
+import { DrawingLibrary } from '../src/apps/gallery/store.js';
+import { Store } from '../src/store.js';
 
-test('plugin overrides are optional and validate names and independent boolean switches', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-plugin-config-'));
+const cliUrl = new URL('../src/cli.ts', import.meta.url).pathname;
+
+function runCli(args: string[], env: Record<string, string | undefined> = {}) {
+  return spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), cliUrl, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, ...env },
+  });
+}
+
+test('loadConfig strictly rejects all 6 legacy top-level keys with apps migrate guidance', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-legacy-reject-'));
   try {
     const base = JSON.parse(readFileSync(new URL('../config.example.json', import.meta.url), 'utf8'));
     writeFileSync(join(dir, base.personaFile), 'Qiuyue');
     const path = join(dir, 'config.json');
-    const load = (plugins?: unknown) => { writeFileSync(path, JSON.stringify({ ...base, plugins })); return loadConfig(path); };
-    assert.deepEqual(load().plugins, {});
-    assert.throws(() => load({ 'snowluma-tools': false }), /identities migrate/);
-    assert.deepEqual(load({ 'web-search': false, 'web-reader': true, 'qq-main-qzone-share': false, drawing: false, 'qq-main-qq-stickers': false, 'qq-main-qq-faces': false, 'qq-main-snowluma-tools': false }).plugins, { 'web-search': false, 'web-reader': true, 'qq-main-qzone-share': false, drawing: false, 'qq-main-qq-stickers': false, 'qq-main-qq-faces': false, 'qq-main-snowluma-tools': false });
-    for (const plugins of [null, [], 'drawing', false]) assert.throws(() => load(plugins), /plugins must be an object/);
-    assert.equal(load({ 'my-weather': true }).plugins['my-weather'], true, 'user plugin IDs need no source registration');
-    assert.throws(() => load({ '../weather': true }), /Invalid plugin ID/);
-    assert.throws(() => load({ drawing: 'yes' }), /must be boolean/);
+    const legacyFixtures: Record<string, unknown> = {
+      adapters: [],
+      plugins: { gallery: true },
+      extensions: { directory: 'plugins' },
+      web: { enabled: true },
+      drawing: { enabled: false },
+      snowluma: { url: 'ws://127.0.0.1:3001', selfId: 123456789 },
+    };
+    assert.deepEqual([...LEGACY_CONFIG_KEYS].sort(), Object.keys(legacyFixtures).sort());
+    for (const [key, value] of Object.entries(legacyFixtures)) {
+      writeFileSync(path, JSON.stringify({ ...base, [key]: value }));
+      assert.throws(
+        () => loadConfig(path),
+        error => error instanceof Error && error.message.includes(key) && error.message.includes('apps migrate --config'),
+        `expected legacy key "${key}" to be rejected with apps migrate guidance`,
+      );
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('config.example.json loads cleanly and validates unified apps, multi-instance IDs, accountIdPattern, uniqueness, configSchema, and static catalogs without running external code (ADR-0020)', () => {
+  const examplePath = new URL('../config.example.json', import.meta.url).pathname;
+  const example = loadConfig(examplePath);
+  assert.equal(example.apps.qq_main?.app, 'snowluma');
+  assert.equal(example.apps.qq_main?.enabled, true);
+  assert.equal(example.apps.qq_main?.accountId, '123456789');
+  assert.equal(example.apps.discord_main?.app, 'discord');
+  assert.equal(example.apps.discord_main?.enabled, false);
+  assert.equal(example.apps.discord_main?.accountId, '1234567890123456789');
+  assert.equal(example.apps.gallery?.enabled, true);
+  assert.equal(example.apps['web-reader']?.enabled, true);
+  assert.equal(example.apps['web-search']?.enabled, true);
+
+  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-apps-config-'));
+  try {
+    const base = JSON.parse(readFileSync(examplePath, 'utf8'));
+    writeFileSync(join(dir, base.personaFile), 'Qiuyue');
+    const appsDir = join(dir, 'apps');
+    const extDir = join(appsDir, 'demo-ext');
+    mkdirSync(extDir, { recursive: true });
+    // ADR-0020: loadConfig must NEVER execute external index.mjs!
+    writeFileSync(join(extDir, 'index.mjs'), 'throw new Error("EXTERNAL_CODE_MUST_NOT_EXECUTE");\n');
+    writeFileSync(join(extDir, 'app.json'), JSON.stringify({
+      id: 'demo-ext',
+      apiVersion: 3,
+      name: 'Demo External',
+      version: '1.0.0',
+      catalogFile: 'catalog.json',
+      traits: {
+        multiInstance: true,
+        account: { platform: 'qq', required: true, accountIdPattern: '^[1-9][0-9]{4,15}$', defaultTokenEnv: 'DEMO_EXT_TOKEN' },
+      },
+      defaults: { limit: 10 },
+      configSchema: {
+        type: 'object',
+        properties: {
+          limit: { type: 'integer', minimum: 1, maximum: 50 },
+          apiKeyEnv: { type: 'string', credential: true },
+        },
+        additionalProperties: false,
+      },
+    }));
+    writeFileSync(join(extDir, 'catalog.json'), JSON.stringify({
+      actions: [
+        { name: 'ping', readOnly: true, inputSchema: { type: 'object', properties: {} } },
+        { name: 'post', readOnly: false, inputSchema: { type: 'object', properties: { body: { type: 'string' } }, required: ['body'] } },
+      ],
+    }));
+
+    const path = join(dir, 'config.json');
+    const load = (override: Record<string, unknown>) => {
+      writeFileSync(path, JSON.stringify({ ...base, ...override }));
+      return loadConfig(path);
+    };
+
+    // Valid external multi-instance app + 64-bit Discord Snowflake (> Number.MAX_SAFE_INTEGER) + SnowLuma companion tools deny
+    const ok = load({
+      apps: {
+        ...base.apps,
+        qq_main: { ...base.apps.qq_main, tools: { allow: '*', deny: ['delete_msg', 'share_qzone_post', 'view_face'] } },
+        discord_main: {
+          app: 'discord',
+          enabled: true,
+          accountId: '12345678901234567890',
+          tokenEnv: 'DISCORD_BOT_TOKEN',
+          tools: { allow: '*', deny: ['bulkDeleteMessages'] },
+          settings: { intents: 65025, allowGuildIds: [] },
+        },
+        demo_1: {
+          app: 'demo-ext',
+          enabled: true,
+          accountId: '987654321',
+          tokenEnv: 'CUSTOM_DEMO_TOKEN',
+          tools: { allow: ['ping', 'post'], deny: ['post'] },
+          settings: { limit: 25, apiKeyEnv: 'DEMO_EXTRA_KEY' },
+        },
+      },
+    });
+    assert.equal(ok.apps.discord_main?.accountId, '12345678901234567890');
+    assert.equal(ok.apps.demo_1?.settings.limit, 25);
+    assert.equal(ok.appsDirectory, appsDir);
+    assert.equal(ok.appsDataDirectory, join(dir, 'data/apps'));
+    assert.equal(ok.appReloadTimeoutMs, 120000);
+
+    // Invalid apps top-level shape / unknown app ID
+    for (const apps of [null, [], 'gallery', false]) assert.throws(() => load({ apps }), /apps must be an object/);
+    assert.throws(() => load({ apps: { ghost: { app: 'no-such-app' } } }), /Unknown app "no-such-app"/);
+    assert.throws(() => load({ apps: { gallery: 'yes' } }), /boolean.*object/);
+
+    // Singleton vs multiInstance ID checks
+    assert.throws(() => load({ apps: { my_gallery: { app: 'gallery', enabled: true } } }), /singleton.*gallery/i);
+    assert.throws(() => load({ apps: { 'bad-id': { app: 'snowluma', accountId: '123456789' } } }), /Invalid/);
+
+    // account.required and accountIdPattern (including bad Discord Snowflake & short QQ ID)
+    assert.throws(() => load({ apps: { qq_main: { app: 'snowluma', enabled: true } } }), /requires accountId/i);
+    assert.throws(() => load({ apps: { qq_main: { app: 'snowluma', enabled: true, accountId: '123' } } }), /accountId/);
+    assert.throws(() => load({ apps: { discord_main: { app: 'discord', enabled: true, accountId: '12345' } } }), /accountId/);
+
+    // Global ${platform}:${accountId} uniqueness across enabled instances (even across DIFFERENT apps sharing platform 'qq')
+    assert.throws(() => load({
+      apps: {
+        qq_main: { app: 'snowluma', enabled: true, accountId: '123456789' },
+        qq_dup: { app: 'snowluma', enabled: true, accountId: '123456789' },
+      },
+    }), /Duplicate platform account "qq:123456789"/);
+    assert.throws(() => load({
+      apps: {
+        qq_main: { app: 'snowluma', enabled: true, accountId: '123456789' },
+        demo_dup: { app: 'demo-ext', enabled: true, accountId: '123456789' },
+      },
+    }), /Duplicate platform account "qq:123456789"/);
+    // Disabled duplicate is allowed
+    assert.doesNotThrow(() => load({
+      apps: {
+        qq_main: { app: 'snowluma', enabled: true, accountId: '123456789' },
+        qq_standby: { app: 'snowluma', enabled: false, accountId: '123456789' },
+      },
+    }));
+
+    // Static catalog.json tools.allow / tools.deny validation (both built-in and external)
+    assert.throws(() => load({ apps: { qq_main: { ...base.apps.qq_main, tools: { allow: ['not_a_real_op'], deny: [] } } } }), /Unknown operation/);
+    assert.throws(() => load({ apps: { demo_1: { app: 'demo-ext', accountId: '987654321', tools: { allow: '*', deny: ['unknown_ext_op'] } } } }), /Unknown operation/);
+
+    // configSchema validation & credential env var pattern
+    assert.throws(() => load({ apps: { demo_1: { app: 'demo-ext', accountId: '987654321', settings: { limit: 999 } } } }), /limit/);
+    assert.throws(() => load({ apps: { demo_1: { app: 'demo-ext', accountId: '987654321', settings: { bogus: true } } } }), /bogus|unknown|additional/i);
+    assert.throws(() => load({ apps: { demo_1: { app: 'demo-ext', accountId: '987654321', tokenEnv: 'bad-env-name' } } }), /environment variable/);
+    assert.throws(() => load({ apps: { demo_1: { app: 'demo-ext', accountId: '987654321', settings: { apiKeyEnv: 'bad-key' } } } }), /environment variable/);
+    assert.throws(() => load({ appReloadTimeoutMs: 50 }), /appReloadTimeoutMs/);
+    assert.throws(() => load({ appReloadTimeoutMs: 999_999 }), /appReloadTimeoutMs/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('CLI apps migrate --config converts legacy configs with loadConfig verification and CLI validate passes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-cli-migrate-'));
+  try {
+    const example = JSON.parse(readFileSync(new URL('../config.example.json', import.meta.url), 'utf8'));
+    writeFileSync(join(dir, 'persona.md'), 'Qiuyue');
+    const dbPath = join(dir, 'data', 'life.sqlite');
+    mkdirSync(join(dir, 'data'), { recursive: true });
+    const seedStore = new Store(dbPath);
+    seedStore.close();
+
+    const { apps: _a, appsDirectory: _ad, appsDataDirectory: _add, appReloadTimeoutMs: _ar, ...core } = example;
+    const configPath = join(dir, 'config.json');
+    const legacyRaw = {
+      ...core,
+      personaFile: 'persona.md',
+      database: 'data/life.sqlite',
+      socket: 'data/control.sock',
+      model: {
+        provider: 'test-gw',
+        id: 'vision-1',
+        api: 'openai-completions',
+        apiKeyEnv: 'MODEL_API_KEY',
+        baseUrl: 'https://api.example.com/v1',
+        input: ['text', 'image'],
+        contextWindow: 131072,
+        maxTokens: 32768,
+      },
+      adapters: [
+        { id: 'qq_main', driver: 'snowluma', accountId: '123456789', url: 'ws://127.0.0.1:3001', tokenEnv: 'SNOWLUMA_TOKEN', groups: [100] },
+      ],
+      plugins: { gallery: true, 'qq-main-qq-stickers': false },
+      web: { enabled: true, searchUrl: 'https://api.deepseek.com/v1/tools/search', searchApiKeyEnv: 'DEEPSEEK_API_KEY' },
+      drawing: { enabled: false, baseUrl: 'https://api.openai.com/v1', model: 'img-1', apiKeyEnv: 'MODEL_API_KEY', dir: 'data/drawings' },
+    };
+    writeFileSync(configPath, JSON.stringify(legacyRaw, null, 2));
+
+    // Dry run reports plan without mutating legacy config.
+    const dry = runCli(['apps', 'migrate', '--dry-run', '--config', configPath]);
+    assert.equal(dry.status, 0, dry.stderr);
+    assert.match(dry.stdout, /qq_main/);
+    assert.ok('adapters' in JSON.parse(readFileSync(configPath, 'utf8')));
+
+    // Real migration rewrites config, validates via loadConfig, and allows CLI validate to succeed.
+    const mig = runCli(['apps', 'migrate', '--config', configPath]);
+    assert.equal(mig.status, 0, mig.stderr);
+    const migrated = loadConfig(configPath);
+    assert.equal(migrated.apps.qq_main?.app, 'snowluma');
+    assert.equal((migrated.apps.qq_main?.settings.features as Record<string, unknown>)?.stickers, false);
+
+    const validated = runCli(['validate', '--config', configPath], {
+      MODEL_API_KEY: 'test-model-key',
+      SNOWLUMA_TOKEN: 'test-qq-token',
+      DEEPSEEK_API_KEY: 'test-search-key',
+    });
+    assert.equal(validated.status, 0, `${validated.stdout}\n${validated.stderr}`);
+    assert.match(validated.stdout, /qq_main/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -208,5 +432,104 @@ test('timeZone, tiered group debounce, reflectionMaxHours, and conversation poli
     assert.throws(() => load({ policies: { conversations: { group: 'silent' } } }), /mode must be normal, addressed-only, or observe-only/);
     assert.throws(() => load({ policies: { conversations: { group: { mode: 'normal', extra: 1 } } } }), /Unknown field/);
     assert.throws(() => load({ policies: { ignoredActors: ['12345'] } }), /Invalid policies\.ignoredActors/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('resolveDrawingsDirectory and resolveDefaultGalleryDirectory avoid double data/ paths and keep gallery fallback decoupled from gallery.settings.dir', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-gallery-dir-'));
+  try {
+    const base = JSON.parse(readFileSync(new URL('../config.example.json', import.meta.url), 'utf8'));
+    writeFileSync(join(dir, base.personaFile), 'Qiuyue');
+    const path = join(dir, 'config.json');
+    const writeAndLoad = (apps: Record<string, unknown>) => {
+      writeFileSync(path, JSON.stringify({ ...base, apps }));
+      return loadConfig(path);
+    };
+
+    // 1. Omitted drawing + omitted gallery.settings.dir must resolve to <base>/data/drawings even when baseDir is omitted.
+    const minimal = writeAndLoad({ gallery: true });
+    assert.equal(resolveDrawingsDirectory(minimal), join(dir, 'data', 'drawings'));
+    assert.equal(resolveDefaultGalleryDirectory(minimal), join(dir, 'data', 'drawings'));
+    assert.equal(resolveDrawingsDirectory(minimal, dir), join(dir, 'data', 'drawings'));
+    assert.equal(resolveDefaultGalleryDirectory(minimal, dir), join(dir, 'data', 'drawings'));
+
+    // 2. resolveDefaultGalleryDirectory ignores apps.gallery.settings.dir and follows apps.drawing.settings.dir (or default).
+    const withOverride = writeAndLoad({
+      gallery: { enabled: true, settings: { dir: 'data/old-gallery' } },
+      drawing: { enabled: false, settings: { dir: 'data/art-dir' } },
+    });
+    assert.equal(resolveDrawingsDirectory(withOverride), join(dir, 'data', 'old-gallery'));
+    assert.equal(resolveDefaultGalleryDirectory(withOverride), join(dir, 'data', 'art-dir'));
+
+    const galleryOnlyOverride = writeAndLoad({
+      gallery: { enabled: true, settings: { dir: 'data/only-gallery' } },
+    });
+    assert.equal(resolveDrawingsDirectory(galleryOnlyOverride), join(dir, 'data', 'only-gallery'));
+    assert.equal(resolveDefaultGalleryDirectory(galleryOnlyOverride), join(dir, 'data', 'drawings'));
+
+    // 3. Hot-reloading gallery after removing gallery.settings.dir or changing drawing.settings.dir reads the fresh config.
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+    const idOld = `drawing:${crypto.randomUUID()}`;
+    const idArt1 = `drawing:${crypto.randomUUID()}`;
+    const idArt2 = `drawing:${crypto.randomUUID()}`;
+    const store = new Store(':memory:');
+    try {
+      await new DrawingLibrary(store.db, join(dir, 'data', 'old-gallery')).save(idOld, png, 'png', { prompt: 'old', model: 'test', createdAt: 1, sources: [] });
+      await new DrawingLibrary(store.db, join(dir, 'data', 'art-1')).save(idArt1, png, 'png', { prompt: 'art1', model: 'test', createdAt: 2, sources: [] });
+      await new DrawingLibrary(store.db, join(dir, 'data', 'art-2')).save(idArt2, png, 'png', { prompt: 'art2', model: 'test', createdAt: 3, sources: [] });
+
+      let activeConfig = writeAndLoad({
+        gallery: { enabled: true, settings: { dir: 'data/old-gallery' } },
+        drawing: { enabled: false, settings: { dir: 'data/art-1' } },
+      });
+      const host = new AppHost();
+      const registry = new AppRegistry({
+        builtins: createBuiltinAppRegistrations({
+          store,
+          host,
+          baseDir: dir,
+          defaultGalleryDir: () => resolveDefaultGalleryDirectory(activeConfig, dir),
+        }),
+        appsDirectory: activeConfig.appsDirectory,
+      });
+      const manager = new AppManager({
+        config: activeConfig,
+        registry,
+        host,
+        store,
+        readConfig: () => (activeConfig = loadConfig(path)),
+      });
+      try {
+        await manager.start();
+        const eventFor = (id: string) => ({ id: `e:${id}`, key: `k:${id}`, kind: 'app:drawing:drawing', at: Date.now(), text: 'done', payload: { drawingId: id }, status: 'pending' as const });
+        // Initially reads from gallery.settings.dir (data/old-gallery), not art-1.
+        assert.ok(await host.images(eventFor(idOld))[0]!.load());
+        assert.equal(await host.images(eventFor(idArt1))[0]!.load(), undefined);
+
+        // Remove gallery.settings.dir override -> inherits drawing.settings.dir (data/art-1), NOT stale data/old-gallery!
+        writeFileSync(path, JSON.stringify({
+          ...base,
+          apps: {
+            gallery: true,
+            drawing: { enabled: false, settings: { dir: 'data/art-1' } },
+          },
+        }));
+        assert.equal((await manager.reload('gallery')).status, 'done');
+        assert.ok(await host.images(eventFor(idArt1))[0]!.load());
+        assert.equal(await host.images(eventFor(idOld))[0]!.load(), undefined);
+
+        // Update drawing.settings.dir to data/art-2 and reload gallery -> switches to data/art-2!
+        writeFileSync(path, JSON.stringify({
+          ...base,
+          apps: {
+            gallery: true,
+            drawing: { enabled: false, settings: { dir: 'data/art-2' } },
+          },
+        }));
+        assert.equal((await manager.reload('gallery')).status, 'done');
+        assert.ok(await host.images(eventFor(idArt2))[0]!.load());
+        assert.equal(await host.images(eventFor(idArt1))[0]!.load(), undefined);
+      } finally { await manager.stop(); }
+    } finally { store.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -1484,3 +1484,6 @@ export async function migrateApps(configPath: string, options: MigrateAppsOption
     }
   }
 }
+
+/** Alias exported for CLI and design-doc terminology consistency. */
+export const migrateToApps = migrateApps;

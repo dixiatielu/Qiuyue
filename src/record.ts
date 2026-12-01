@@ -21,7 +21,7 @@ import {
   type ChatRecordPage,
   type ChatRecordSession,
 } from './record-format.js';
-import { builtinRecordFormatters } from './adapters/record.js';
+import { builtinRecordFormatters } from './apps/index.js';
 
 export {
   DEFAULT_TIME_ZONE,

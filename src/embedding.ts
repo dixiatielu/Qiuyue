@@ -1,4 +1,6 @@
-import { environmentCredential, type CredentialReader } from './credentials.js';
+import type { CredentialReader } from './credentials.js';
+
+const environmentCredential: CredentialReader = name => process.env[name];
 import type { Config } from './config.js';
 import type { EnvironmentEvent } from './domain.js';
 

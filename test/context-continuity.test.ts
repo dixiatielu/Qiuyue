@@ -13,9 +13,9 @@ const isSummary = (messages: Message[]) => messages.at(-1)?.role === 'user' && t
 function smallWindow(f: ReturnType<typeof fixture>) {
   // The faux provider's usage omits tool schemas. Keep this pressure fixture
   // small and test the complete catalog separately at the actual request seam.
-  f.cfg.adapters[0]!.tools = { allow: ['send_group_msg', 'send_private_msg', 'set_group_reaction', 'group_poke', 'get_msg', 'get_group_member_info'], deny: [] };
+  f.cfg.apps.qq_main!.tools = { allow: ['send_group_msg', 'send_private_msg', 'set_group_reaction', 'group_poke', 'get_msg', 'get_group_member_info'], deny: [] };
   // This fixed-size pressure scenario exercises core exchanges, independently of optional gallery tools.
-  f.cfg.plugins.gallery = false;
+  f.cfg.apps.gallery!.enabled = false;
   f.restart();
   // Keep a fixed amount of conversation space above instructions and schemas.
   // Prompt edits must not turn the fixture's idle threshold into permanent pressure.

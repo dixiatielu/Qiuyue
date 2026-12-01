@@ -60,7 +60,7 @@ function tgJsonResponse(result: unknown): Response {
 
 function bindAppHost(store: Store, host: AppHost) {
   const cfg = makeBaseConfig();
-  cfg.adapters = [];
+  cfg.apps = {};
   const thought: ThoughtContext = {
     generation: store.settings().generation,
     sources: new Set(),

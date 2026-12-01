@@ -5,11 +5,11 @@ import type { Model } from '@earendil-works/pi-ai';
 import type { Config } from './config.js';
 import { environmentCredential, type CredentialReader } from './credentials.js';
 import { errorText, type Memory } from './domain.js';
-import { conversationRef } from './identity.js';
+import { conversationRef, personRef, type EventSource } from './identity.js';
 import { createModelBackend, loadsToolsOnDemand, modelUse, type ModelConfig } from './model.js';
-import { normalizeEvent } from './adapters/snowluma/index.js';
+import { AppHost, createAppInstanceSync } from './app-host.js';
+import { createSnowlumaApp, normalizeSnowlumaEvent } from './apps/snowluma/index.js';
 import type { SocialAdapter } from './platform.js';
-import { createPlugins } from './plugins/index.js';
 import { Store } from './store.js';
 import { createTools, forReview } from './tools.js';
 import { PiBrain } from './brain.js';
@@ -741,23 +741,28 @@ function buildEvalConfig(base: Config, model: ModelConfig): Config {
     database: ':memory:',
     socket: join(scratch, 'control.sock'),
     credentialsFile: join(scratch, 'credentials.json'),
-    adapters: [{
-      id: EVAL_ADAPTER_ID,
-      driver: 'snowluma',
-      accountId: EVAL_ACCOUNT_ID,
-      url: 'ws://127.0.0.1:0',
-      tokenEnv: 'EVAL_TOKEN',
-      groups: [EVAL_GROUP_ID],
-      tools: { allow: '*', deny: [] },
-      maxStreamBytes: 10_000_000,
-      maxFileBytes: 50_000_000,
-      receive: 'polling',
-    }],
+    appsDirectory: join(scratch, 'apps'),
+    appsDataDirectory: join(scratch, 'app-data'),
+    apps: {
+      [EVAL_ADAPTER_ID]: {
+        app: 'snowluma',
+        enabled: true,
+        accountId: EVAL_ACCOUNT_ID,
+        tokenEnv: 'EVAL_TOKEN',
+        tools: { allow: '*', deny: [] },
+        settings: {
+          url: 'ws://127.0.0.1:0',
+          groups: [EVAL_GROUP_ID],
+          maxStreamBytes: 10_000_000,
+          features: { stickers: true, faces: true, qzoneShare: true },
+        },
+      },
+      gallery: { app: 'gallery', enabled: false, tools: { allow: '*', deny: [] }, settings: {} },
+      drawing: { app: 'drawing', enabled: false, tools: { allow: '*', deny: [] }, settings: { dir: join(scratch, 'drawings') } },
+      'web-reader': { app: 'web-reader', enabled: false, tools: { allow: '*', deny: [] }, settings: {} },
+      'web-search': { app: 'web-search', enabled: false, tools: { allow: '*', deny: [] }, settings: {} },
+    },
     embedding: { ...base.embedding, enabled: false },
-    web: { ...base.web, enabled: false },
-    drawing: { ...base.drawing, dir: join(scratch, 'drawings') },
-    extensions: { ...base.extensions, directory: join(scratch, 'plugins'), dataDirectory: join(scratch, 'plugin-data') },
-    plugins: { ...base.plugins, gallery: false, 'online-reading': false, drawing: false },
     life: { ...base.life, enabled: true },
     limits: {
       ...base.limits,
@@ -769,8 +774,8 @@ function buildEvalConfig(base: Config, model: ModelConfig): Config {
   };
 }
 
-function seedEvents(store: Store, config: Config, specs: readonly EvalEventSpec[], processed = false) {
-  const account = config.adapters[0]!;
+function seedEvents(store: Store, _config: Config, specs: readonly EvalEventSpec[], processed = false) {
+  const account = { platform: 'qq', accountId: EVAL_ACCOUNT_ID } as const;
   const now = Date.now();
   let messageSeq = 1000;
   for (let i = 0; i < specs.length; i++) {
@@ -795,11 +800,31 @@ function seedEvents(store: Store, config: Config, specs: readonly EvalEventSpec[
       message: segments,
       raw_message: spec.text,
     };
-    const normalized = normalizeEvent(native, account, () => false)!;
+    const normalized = normalizeSnowlumaEvent(native, EVAL_ACCOUNT_ID, () => false)!;
+    const source: EventSource = {
+      ...account,
+      instance: EVAL_ADAPTER_ID,
+      own: normalized.own ?? false,
+      addressed: normalized.addressed ?? false,
+      attention: normalized.attention ?? 'normal',
+      ...(normalized.actor !== undefined ? { actor: personRef('qq', normalized.actor), ...(normalized.actorName ? { actorName: normalized.actorName } : {}) } : {}),
+      ...(normalized.messageId !== undefined ? { messageId: normalized.messageId } : {}),
+      ...(normalized.ephemeral ? { ephemeral: true } : {}),
+      ...(normalized.conversation
+        ? {
+            conversation: conversationRef(account, normalized.conversation.type, normalized.conversation.id),
+            conversationType: normalized.conversation.type,
+            ...(normalized.conversationName ? { conversationName: normalized.conversationName } : {}),
+          }
+        : {}),
+    };
     store.receive({
-      ...normalized,
       key: `eval:${crypto.randomUUID()}`,
+      kind: normalized.kind,
       at: now - offset * 1000,
+      text: normalized.text,
+      payload: normalized.payload ?? {},
+      source,
     }, processed);
   }
 }
@@ -851,12 +876,33 @@ export async function evalModel(options: EvalOptions): Promise<EvalReport> {
       },
     };
 
+    let host: AppHost | undefined;
     try {
       item.setup?.(store, evalConfig);
       const beforeMemoryIds = new Set(store.search('', 200, [], true).map(memory => memory.id));
-      const plugins = createPlugins(evalConfig, store, undefined, credential, () => mockAdapter);
+      const qqEntry = evalConfig.apps[EVAL_ADAPTER_ID]!;
+      const qqInstance = createAppInstanceSync({
+        definition: createSnowlumaApp({
+          store,
+          social: mockAdapter,
+          timeZone: evalConfig.timeZone,
+          actionsPerHour: evalConfig.limits.actionsPerHour,
+        }),
+        instanceId: EVAL_ADAPTER_ID,
+        account: { platform: 'qq', accountId: EVAL_ACCOUNT_ID },
+        tokenEnv: qqEntry.tokenEnv,
+        settings: qqEntry.settings,
+        permissions: qqEntry.tools,
+        directory: evalConfig.appsDirectory,
+        dataDirectory: join(evalConfig.appsDataDirectory, EVAL_ADAPTER_ID),
+        store,
+        credential,
+        activate: true,
+        skipStartHooks: true,
+      });
+      host = new AppHost([qqInstance]);
       let brain!: PiBrain;
-      const baseTools = createTools(evalConfig, store, () => brain.thought, undefined, plugins);
+      const baseTools = createTools(evalConfig, store, () => brain.thought, undefined, host);
       const tools = caseRole === 'review' ? forReview(baseTools) : baseTools;
       brain = new PiBrain(evalConfig, store, tools, backend, undefined, undefined, credential, caseRole);
 
@@ -949,6 +995,7 @@ export async function evalModel(options: EvalOptions): Promise<EvalReport> {
         failure: errorText(error),
       });
     } finally {
+      await host?.stop().catch(() => {});
       store.close();
     }
   }

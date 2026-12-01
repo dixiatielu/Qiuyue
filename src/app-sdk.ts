@@ -274,7 +274,7 @@ export interface AppInspector {
 export interface AppCall {
   readonly signal: AbortSignal;
   readonly reviewing: boolean;
-  record(kind: string, result: unknown): { sourceId: string; result: unknown };
+  record(kind: string, result: unknown, options?: { sourceIds?: readonly string[]; origin?: 'self' | 'external' }): { sourceId: string; result: unknown };
   /** Attach actual images to this tool response. URLs must occur in a source recorded by this invocation. */
   attachImages(sourceId: string, urls: string[]): Promise<AttachImagesResult>;
   /** Attach a local binary image block (`{ type: 'image', data, mimeType }`) to this tool response without placing base64 in JSON text. */
@@ -336,6 +336,8 @@ export interface AppActivity {
   /** Stable activity guidance, injected into system instructions while available. No persona or changing state. */
   instructions?: string;
   insertBefore?: string;
+  /** Optional readout of the latest successful arguments for a state-setting tool (shown in life wakes). */
+  currentValue?: { tool: string; read: (args: Record<string, unknown>) => unknown };
 }
 
 /** Unified runtime context supplied to `AppDefinition.setup(ctx)`. */
@@ -373,6 +375,19 @@ export interface AppContext {
   recordFormatter(formatter: ChatRecordFormatter): void;
   encodeMedia(encoder: (asset: AppMediaAsset) => unknown): void;
   resolveMedia(resolver: (ref: string) => string | ResolvedMedia | undefined): void;
+  /** Optional hook mapping a folded image label back to the tool instruction used to view it again. */
+  imageViewer?(resolver: (label: string) => string | undefined): void;
+  /** Optional hook mapping an app-owned media reference (e.g. `drawing:<uuid>`) to a browser-safe preview URL. */
+  mediaPreviewUrl?(resolver: (ref: string) => string | undefined): void;
+  /** Optional hook supplying platform system emoji/face names for chat records and recall embeddings. */
+  emojiNames?(provider: {
+    known(): Record<string, string>;
+    load?(events?: readonly AppEvent[], signal?: AbortSignal): Record<string, string> | Promise<Record<string, string>>;
+  }): void;
+  /** Optional hook formatting a custom caption for an action in chat records. */
+  actionCaption?(formatter: (action: Action) => string | undefined): void;
+  /** Optional operator-only management command handler (dispatched by daemon control; never exposed as a model tool). */
+  manage?(handler: (command: string, args: Record<string, any>) => unknown): void;
 
   // 3. Lifecycle and background work
   onStart(work: () => void | Promise<void>): void;

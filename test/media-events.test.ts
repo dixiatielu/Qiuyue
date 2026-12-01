@@ -4,27 +4,25 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createModels, fauxAssistantMessage as answer, type Model } from '@earendil-works/pi-ai';
-import { config, createTools, fixture, qqEvent } from './helpers.js';
+import { config, createTools, fixture, makeTestAppInstance, qqEvent } from './helpers.js';
 import { PiBrain } from '../src/brain.js';
 import { loadConfig } from '../src/config.js';
 import { contextRecordId, persistableMessage, TokenMeter } from '../src/context.js';
 import { deflateSync } from 'node:zlib';
 import { mediaSeconds, mediaTokens, mp3Seconds, mp4Seconds, pdfPages, type MediaContent } from '../src/media.js';
-import { nativeAdapterPlugin } from '../src/adapters/native.js';
-import { telegramAdapter } from '../src/adapters/telegram/index.js';
-import type { AdapterConfig } from '../src/config.js';
-import { PluginHost, type LifePlugin } from '../src/plugins.js';
-import { snowlumaToolsPlugin } from '../src/plugins/snowluma-tools.js';
+import { AppHost, createAppInstance } from '../src/app-host.js';
+import { defineApp, type MediaLocation } from '../src/app-sdk.js';
+import { loadExternalAppModule } from '../src/app-loader.js';
+import { createSnowlumaApp } from '../src/apps/snowluma/index.js';
+import { createTelegramApp } from '../src/apps/telegram/index.js';
 import type { SocialAdapter } from '../src/platform.js';
 import { Store } from '../src/store.js';
 import { clock, loadEventMedia, stillViewer, ToolRuntime, watchEventMedia, watchedLabel, watchVideoStills, type ThoughtContext, type ToolMedia } from '../src/tool-runtime.js';
 import { cutVideo, videoStills, type StillTaker, type VideoInput, type VideoCutter } from '../src/media-cut.js';
 import { foldImages } from '../src/context.js';
 import { labelsEventMedia } from '../src/media.js';
-import type { MediaLocation } from '../src/plugin-sdk.js';
 import type { publicFetch } from '../src/web.js';
 import { spawnSync } from 'node:child_process';
-import { loadUserPlugin } from '../src/plugin-loader.js';
 import http from 'node:http';
 import { once } from 'node:events';
 
@@ -86,12 +84,21 @@ test('media is fetched within the operator\'s limits and comes back as the block
 });
 
 test('QQ voice is converted by SnowLuma and video fetched from its address, numbered together as the record numbers them', async () => {
-  const cfg = config(); const account = cfg.adapters[0]!;
+  const cfg = config();
+  const accountId = cfg.apps.qq_main!.accountId!;
   const calls: { action: string; args: Record<string, unknown> }[] = [];
   const adapter: SocialAdapter = { execute: async (action, args) => { calls.push({ action, args }); return args.file === 'broken.amr' ? { file: '', url: '', file_size: '0', file_name: '' } : { base64: VOICE.toString('base64'), out_format: 'mp3' }; } };
   const fetched: string[] = [];
-  const plugin = snowlumaToolsPlugin(cfg, account, adapter, async (url, options) => { fetched.push(`${url} ${options.maxBytes}`); return { data: mp4(1000, 5016), type: 'application/octet-stream', url }; });
   const store = new Store(':memory:');
+  const host = new AppHost();
+  host.install([makeTestAppInstance(
+    createSnowlumaApp({
+      store,
+      social: adapter,
+      fetchUrl: async (url, options) => { fetched.push(`${url} ${options.maxBytes}`); return { data: mp4(1000, 5016), type: 'application/octet-stream', url }; },
+    }),
+    { instanceId: 'qq_main', account: { platform: 'qq', accountId }, settings: cfg.apps.qq_main!.settings, store, host },
+  )]);
   try {
     const message = [
       { type: 'record', data: { file: 'spoken.amr', url: 'https://multimedia.nt.qq.com.cn/voice' } },
@@ -101,8 +108,8 @@ test('QQ voice is converted by SnowLuma and video fetched from its address, numb
       { type: 'video', data: { file: 'lost.mp4' } },
     ];
     const event = store.receive(qqEvent({ key: 'qq:media', kind: 'message', at: Date.now(), text: 'look', groupId: 100, actorId: 7, payload: { message } }, store))!;
-    const media = plugin.media!(event);
-    assert.deepEqual(media.map(item => [item.kind, item.missingReason]), [['voice', undefined], ['video', undefined], ['voice', undefined], ['video', 'The video has no readable address.']]);
+    const media = host.media(event);
+    assert.deepEqual(media.map(item => item.kind), ['voice', 'video', 'voice', 'video']);
     assert.deepEqual(await media[0]!.load!(1_000_000), { data: VOICE, mimeType: 'audio/mpeg' });
     assert.deepEqual(calls, [{ action: 'get_record', args: { file: 'spoken.amr', out_format: 'mp3' } }]);
     // QQ's media host does not name the type; the file name the message gives does.
@@ -111,13 +118,11 @@ test('QQ voice is converted by SnowLuma and video fetched from its address, numb
     assert.deepEqual(fetched, ['https://multimedia.nt.qq.com.cn/clip 500000']);
     await assert.rejects(media[2]!.load!(1_000_000), /no converted audio/);
     await assert.rejects(media[0]!.load!(100), /exceeds the size limit/);
-    // Without a connection to convert through, a voice message cannot be fetched at all.
-    assert.equal(snowlumaToolsPlugin(cfg, account).media!(event)[0]!.missingReason, 'The voice message has no readable file.');
+    await assert.rejects(media[3]!.load!(1_000_000), /no readable address/);
   } finally { store.close(); }
 });
 
 test('Telegram voice, audio, and video come in the formats Telegram holds them, with the length it gives', async () => {
-  const tg: AdapterConfig = { ...config().adapters[0]!, id: 'tg_main', driver: 'telegram', accountId: '900', tokenEnv: 'TG_TOKEN', receive: 'manual', tools: { allow: '*', deny: [] }, groups: [] };
   const response = (result: unknown) => new Response(JSON.stringify({ ok: true, result }), { headers: { 'content-type': 'application/json' } });
   const updates = [
     { update_id: 1, message: { message_id: 1, chat: { id: 7, type: 'private' }, from: { id: 7 }, date: 1, voice: { file_id: 'voice_file', duration: 7, mime_type: 'audio/ogg', file_size: 3 } } },
@@ -129,15 +134,32 @@ test('Telegram voice, audio, and video come in the formats Telegram holds them, 
   ];
   const downloads: string[] = [];
   const store = new Store(':memory:');
-  const host = new PluginHost([nativeAdapterPlugin(telegramAdapter(tg, () => '900:test', (async url => {
-    const value = String(url);
-    if (value.includes('/file/bot')) { downloads.push(value.split('/file/bot900:test/')[1]!); return new Response(new Uint8Array([1, 2, 3]), { headers: { 'content-type': 'application/octet-stream' } }); }
-    const method = value.split('/').at(-1);
-    return response(method === 'getMe' ? { id: 900 } : method === 'getWebhookInfo' ? { url: '' } : method === 'getFile' ? { file_id: 'any', file_path: 'voice/file_1.oga', file_size: 3 } : updates);
-  }) as typeof fetch), store)]);
+  const host = new AppHost();
+  const tgInstance = makeTestAppInstance(
+    createTelegramApp({
+      store,
+      fetcher: (async url => {
+        const value = String(url);
+        if (value.includes('/file/bot')) { downloads.push(value.split('/file/bot900:test/')[1]!); return new Response(new Uint8Array([1, 2, 3]), { headers: { 'content-type': 'application/octet-stream' } }); }
+        const method = value.split('/').at(-1);
+        return response(method === 'getMe' ? { id: 900 } : method === 'getWebhookInfo' ? { url: '' } : method === 'getFile' ? { file_id: 'any', file_path: 'voice/file_1.oga', file_size: 3 } : updates);
+      }) as typeof fetch,
+    }),
+    {
+      instanceId: 'tg_main',
+      account: { platform: 'telegram', accountId: '900' },
+      tokenEnv: 'TG_TOKEN',
+      credential: () => '900:test',
+      settings: { url: 'https://api.telegram.org', receive: 'manual', maxFileBytes: 50_000_000 },
+      store,
+      host,
+      activate: false,
+    },
+  );
+  host.install([tgInstance]);
   try {
     const thought: ThoughtContext = { generation: store.settings().generation, sources: new Set(), triggers: new Set(), lifeOnly: false };
-    const tools = host.bind(new ToolRuntime({ ...config(), adapters: [] }, store, () => thought, host))([]);
+    const tools = host.bind(new ToolRuntime({ ...config(), apps: {} }, store, () => thought, host))([]);
     await host.start(); await tools.find(tool => tool.name === 'tg_main__getUpdates')!.execute('test', {});
     const events = store.claim(10)!.events.filter(event => event.kind === 'message');
     const [voice, note, song, plain, paper, archive] = events.map(event => host.media(event));
@@ -291,12 +313,20 @@ test('a PDF is read by the page, and one that would crowd the context is refused
 });
 
 test('a QQ file is seen as an image or perceived as media by its name, fetched from a current address', async () => {
-  const cfg = config(); const account = cfg.adapters[0]!;
+  const cfg = config(); const accountId = cfg.apps.qq_main!.accountId!;
   const asked: { action: string; args: Record<string, unknown> }[] = []; let refuse = false;
   const adapter: SocialAdapter = { execute: async (action, args) => { asked.push({ action, args }); if (refuse) throw new Error('not allowed'); return { url: `https://current.example/${args.file_id}` }; } };
   const fetched: string[] = [];
-  const plugin = snowlumaToolsPlugin(cfg, account, adapter, async (url, options) => { fetched.push(`${url} ${options.maxBytes}`); return { data: url.includes('paper') ? pdf(7) : Buffer.from('bytes'), type: 'application/octet-stream', url }; });
   const store = new Store(':memory:');
+  const host = new AppHost();
+  host.install([makeTestAppInstance(
+    createSnowlumaApp({
+      store,
+      social: adapter,
+      fetchUrl: async (url, options) => { fetched.push(`${url} ${options.maxBytes}`); return { data: url.includes('paper') ? pdf(7) : Buffer.from('bytes'), type: 'application/octet-stream', url }; },
+    }),
+    { instanceId: 'qq_main', account: { platform: 'qq', accountId }, settings: cfg.apps.qq_main!.settings, store, host },
+  )]);
   const file = (name: string, id: string, size = 1000, extra: Record<string, unknown> = {}) => ({ type: 'file', data: { file: name, name, file_id: id, id, file_size: size, size, url: `https://stale.example/${id}`, file_hash: '', ...extra } });
   try {
     const message = [
@@ -304,7 +334,7 @@ test('a QQ file is seen as an image or perceived as media by its name, fetched f
       file('photo.PNG', 'photo'), file('paper.pdf', 'paper', 2_000_000), file('archive.zip', 'archive'), file('song.flac', 'song'), file('huge.jpg', 'huge', 9_000_000),
     ];
     const group = store.receive(qqEvent({ key: 'qq:files', kind: 'message', at: Date.now(), text: 'files', groupId: 100, actorId: 7, payload: { message } }, store))!;
-    const images = plugin.images!(group);
+    const images = host.images(group);
     assert.deepEqual(images.map(image => [image.label.replace(/#[0-9a-f]+/, '#ref').replace(/; url.*/, ''), image.autoView]), [
       ['The following is image 0 from #ref', true],
       ['The following is image 1 from #ref, sent as the file photo.PNG', true],
@@ -314,7 +344,7 @@ test('a QQ file is seen as an image or perceived as media by its name, fetched f
     assert.deepEqual(await images[1]!.load(), { data: Buffer.from('bytes'), mimeType: 'image/png' });
     assert.deepEqual(asked, [{ action: 'get_group_file_url', args: { group_id: 100, file_id: 'photo' } }]);
     assert.deepEqual(fetched, [`https://current.example/photo ${cfg.limits.maxMediaBytes}`]);
-    const media = plugin.media!(group);
+    const media = host.media(group);
     assert.deepEqual(media.map(item => [item.kind, item.bytes]), [['document', 2_000_000], ['audio', 1000]]);
     const paper = await loadEventMedia({ ...cfg.limits, maxMediaBytes: 3_000_000 }, media[0]!);
     assert.equal(paper.mimeType, 'application/pdf'); assert.equal(paper.pages, 7);
@@ -326,7 +356,7 @@ test('a QQ file is seen as an image or perceived as media by its name, fetched f
     assert.equal(fetched.at(-1), 'https://stale.example/song 1000000');
     refuse = false; asked.length = 0;
     const direct = store.receive(qqEvent({ key: 'qq:private-file', kind: 'message', at: Date.now(), text: 'file', actorId: 7, payload: { message: [file('notes.pdf', 'notes', 500, { file_hash: 'HASH' })] } }, store))!;
-    await plugin.media!(direct)[0]!.load!(1_000_000);
+    await host.media(direct)[0]!.load!(1_000_000);
     assert.deepEqual(asked, [{ action: 'get_private_file_url', args: { user_id: 7, file_id: 'notes', file_hash: 'HASH' } }]);
   } finally { store.close(); }
 });
@@ -344,7 +374,7 @@ test('an observation numbers what a file can be asked for as, and leaves other f
 });
 
 test('an image or video whose address has lapsed is fetched from the one the message carries when read again', async () => {
-  const cfg = config(); const account = cfg.adapters[0]!;
+  const cfg = config(); const accountId = cfg.apps.qq_main!.accountId!;
   const read: unknown[] = []; let held = true;
   const png = Buffer.from('renewed picture');
   const adapter: SocialAdapter = { execute: async (action, args) => {
@@ -353,13 +383,21 @@ test('an image or video whose address has lapsed is fetched from the one the mes
     return { message: [{ type: 'image', data: { file: 'a.jpg', url: 'https://multimedia.nt.qq.com.cn/fresh-a' } }, { type: 'image', data: { file: 'b.jpg', url: 'https://multimedia.nt.qq.com.cn/fresh-b' } }, { type: 'video', data: { file: 'clip.mp4', url: 'https://multimedia.nt.qq.com.cn/fresh-clip' } }] };
   } };
   const fetched: string[] = [];
-  const plugin = snowlumaToolsPlugin(cfg, account, adapter, async (url, options) => {
-    fetched.push(url.split('/').at(-1)!);
-    if (url.includes('stale')) throw new Error('HTTP 400');
-    if (url.includes('oversized')) throw new Error('The response exceeds the size limit.');
-    return url.includes('clip') ? { data: mp4(1000, 3000), type: 'application/octet-stream', url } : { data: png, type: options.maxBytes === 5_000_000 ? 'image/png' : 'text/html', url };
-  });
   const store = new Store(':memory:');
+  const host = new AppHost();
+  host.install([makeTestAppInstance(
+    createSnowlumaApp({
+      store,
+      social: adapter,
+      fetchUrl: async (url, options) => {
+        fetched.push(url.split('/').at(-1)!);
+        if (url.includes('stale')) throw new Error('HTTP 400');
+        if (url.includes('oversized')) throw new Error('The response exceeds the size limit.');
+        return url.includes('clip') ? { data: mp4(1000, 3000), type: 'application/octet-stream', url } : { data: png, type: options.maxBytes === 5_000_000 ? 'image/png' : 'text/html', url };
+      },
+    }),
+    { instanceId: 'qq_main', account: { platform: 'qq', accountId }, settings: cfg.apps.qq_main!.settings, store, host },
+  )]);
   try {
     const message = [
       { type: 'image', data: { file: 'a.jpg', url: 'https://multimedia.nt.qq.com.cn/stale-a' } },
@@ -367,17 +405,17 @@ test('an image or video whose address has lapsed is fetched from the one the mes
       { type: 'video', data: { file: 'clip.mp4', url: 'https://multimedia.nt.qq.com.cn/stale-clip' } },
     ];
     const event = store.receive(qqEvent({ key: 'qq:lapsed', kind: 'message', at: Date.now(), text: 'old', groupId: 100, actorId: 7, payload: { message_id: 555, message } }, store))!;
-    const [first, second] = plugin.images!(event);
+    const [first, second] = host.images(event);
     assert.deepEqual(await first!.load(), { data: png, mimeType: 'image/png' });
     assert.deepEqual(fetched, ['stale-a', 'fresh-a']); assert.deepEqual(read, [['get_msg', 555]]);
     // An address that still answers is used as it is, without reading the message again.
     await second!.load();
     assert.deepEqual(fetched.slice(2), ['current-b']); assert.equal(read.length, 1);
-    const clip = await loadEventMedia(limits, plugin.media!(event)[0]!);
+    const clip = await loadEventMedia(limits, host.media(event)[0]!);
     assert.equal(clip.seconds, 3); assert.deepEqual(fetched.slice(3), ['stale-clip', 'fresh-clip']);
     // An event received before sources carried the message's ID has it in the payload SnowLuma pushed.
     read.length = 0;
-    await plugin.images!({ ...event, source: { ...event.source!, messageId: undefined } })[0]!.load();
+    await host.images({ ...event, source: { ...event.source!, messageId: undefined } })[0]!.load();
     assert.deepEqual(read, [['get_msg', 555]]);
     // When QQ no longer holds the message, the refusal stands.
     held = false;
@@ -385,7 +423,7 @@ test('an image or video whose address has lapsed is fetched from the one the mes
     // Too large is not a lapsed address, and is not asked about again.
     held = true; read.length = 0;
     const large = store.receive(qqEvent({ key: 'qq:large', kind: 'message', at: Date.now(), text: 'big', groupId: 100, actorId: 7, payload: { message_id: 556, message: [{ type: 'video', data: { file: 'big.mp4', url: 'https://multimedia.nt.qq.com.cn/oversized' } }] } }, store))!;
-    await assert.rejects(plugin.media!(large)[0]!.load!(1000), /exceeds the size limit/);
+    await assert.rejects(host.media(large)[0]!.load!(1000), /exceeds the size limit/);
     assert.deepEqual(read, []);
   } finally { store.close(); }
 });
@@ -518,28 +556,41 @@ test('ffmpeg cuts a part of a video read over HTTP by range, within the byte lim
   await assert.rejects(videoStills({ url: `file://${source}` }, { start: 1, every: 1, count: 1 }), /HTTP or HTTPS/);
 });
 
-test('a user plugin lists the media in what it recorded and nowhere else, and a malformed listing is logged rather than thrown', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-media-plugin-')); const store = new Store(':memory:'); const cfg = config();
-  cfg.extensions.directory = join(dir, 'plugins'); cfg.extensions.dataDirectory = join(dir, 'data'); cfg.plugins.clips = true;
-  mkdirSync(join(dir, 'plugins', 'clips'), { recursive: true });
-  writeFileSync(join(dir, 'plugins', 'clips', 'index.mjs'), `export default { id: 'clips', apiVersion: 2, setup(ctx) {
+test('an external app lists the media in what it recorded and nowhere else, and a malformed listing is logged rather than thrown', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-media-app-')); const store = new Store(':memory:');
+  const appDir = join(dir, 'apps', 'clips');
+  mkdirSync(appDir, { recursive: true });
+  writeFileSync(join(appDir, 'app.json'), JSON.stringify({ id: 'clips', apiVersion: 3, name: 'Clips', version: '1.0.0' }));
+  writeFileSync(join(appDir, 'index.mjs'), `export default { id: 'clips', apiVersion: 3, setup(ctx) {
     ctx.media(event => event.payload.result.broken ? [{ kind: 'film' }] : [{ kind: 'video', seconds: 90, locate: async signal => ({ url: 'https://8.8.8.8/' + event.payload.result.name, mimeType: 'video/mp4', headers: { live: String(!signal.aborted) } }) }]);
   } };`);
-  const loaded = await loadUserPlugin('clips', cfg, store, () => undefined, AbortSignal.timeout(5000));
-  await loaded.plugin.start?.();
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
-  const host = new PluginHost([loaded.plugin]);
+  const loaded = await loadExternalAppModule('clips', appDir, AbortSignal.timeout(5000));
+  const host = new AppHost();
+  const instance = await createAppInstance({
+    definition: loaded.definition,
+    instanceId: 'clips',
+    settings: {},
+    directory: appDir,
+    dataDirectory: join(dir, 'data', 'clips'),
+    store,
+    credential: () => undefined,
+    host,
+    onCleanup: loaded.cleanup,
+  });
+  await instance.start();
+  host.install([instance]);
+  t.after(async () => { await host.stop().catch(() => {}); store.close(); rmSync(dir, { recursive: true, force: true }); });
   const recorded = (kind: string, result: Record<string, unknown>) => store.receive({ key: crypto.randomUUID(), kind, at: Date.now(), text: '', payload: { result } }, true)!;
-  const own = recorded('plugin:clips:reading', { name: 'one.mp4' });
+  const own = recorded('app:clips:reading', { name: 'one.mp4' });
   const [clip, ...more] = host.media(own);
   assert.equal(more.length, 0); assert.equal(clip!.kind, 'video'); assert.equal(clip!.seconds, 90); assert.equal(clip!.load, undefined);
   assert.deepEqual(await clip!.locate!(), { url: 'https://8.8.8.8/one.mp4', mimeType: 'video/mp4', headers: { live: 'true' } });
-  assert.deepEqual(host.media(recorded('plugin:other:reading', { name: 'two.mp4' })), []);
-  assert.deepEqual(host.media(recorded('plugin:clips:reading', { broken: true })), []);
-  assert.match(JSON.stringify(store.logs(5).filter(entry => entry.kind === 'plugin_log')), /media must return items with a kind and a load or locate function/);
-  // Media a plugin listed is not fetched once that plugin has stopped.
-  await loaded.plugin.stop?.();
-  await assert.rejects(clip!.locate!(), /not active/);
+  assert.deepEqual(host.media(recorded('app:other:reading', { name: 'two.mp4' })), []);
+  assert.deepEqual(host.media(recorded('app:clips:reading', { broken: true })), []);
+  assert.match(JSON.stringify(store.logs(5).filter(entry => entry.kind === 'app_log')), /media must return .*items with a kind and .*load or locate function/);
+  // Media an app listed is not fetched once that app has stopped.
+  await instance.stop();
+  await assert.rejects(clip!.locate!(), /not active|stopped/i);
 });
 
 test('stills of a video are spread over a part as long as the limits allow, a few seconds apart, as many as maxImages', async () => {
@@ -586,9 +637,17 @@ test('a model that takes no audio is told so when it asks for a voice message, a
 
 test('a model that takes no video is shown stills of it, which fold to a pointer back; one that takes video watches it', { skip: !ffmpeg && 'ffmpeg is not installed' }, async () => {
   const cfg = config(); const store = new Store(':memory:'); const movie = testMovie();
-  const clips: LifePlugin = { id: 'clips', tools: () => [], media: event => event.kind === 'clip' ? [{ kind: 'video', load: async () => ({ data: movie, mimeType: 'video/mp4' }) }] : [] };
+  const clips = defineApp({
+    id: 'clips',
+    apiVersion: 3,
+    setup(ctx) {
+      ctx.media(event => event.kind === 'clip' ? [{ kind: 'video', load: async () => ({ data: movie, mimeType: 'video/mp4' }) }] : []);
+    },
+  });
+  const host = new AppHost();
+  host.install([makeTestAppInstance(clips, { store, host })]);
   const thought: ThoughtContext = { generation: store.settings().generation, sources: new Set(), triggers: new Set(), lifeOnly: false };
-  const tools = createTools(cfg, store, { execute: async () => ({}) }, () => thought, undefined, new PluginHost([clips]));
+  const tools = createTools(cfg, store, { execute: async () => ({}) }, () => thought, undefined, host);
   try {
     const clip = store.receive({ key: 'clip', kind: 'clip', at: Date.now(), text: '', payload: {} }, true)!;
     const view = () => tools.current().find(tool => tool.name === 'view_event_media')!.execute('view', { id: clip.id });

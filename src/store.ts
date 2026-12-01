@@ -3,8 +3,7 @@ import { mkdirSync, existsSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { validateSource, type ConversationType, type PlatformIdentity } from './identity.js';
-import { isHeartbeat, type Action, type EnvironmentEvent, type LifeSettings, type Memory, type MemoryKind, type Pursuit, type RestWatch, type Wake } from './domain.js';
-import { conversationPolicyMode, isIgnoredActor, type PoliciesConfig } from './config.js';
+import { conversationPolicyMode, isHeartbeat, isIgnoredActor, type Action, type EnvironmentEvent, type LifeSettings, type Memory, type MemoryKind, type PoliciesConfig, type Pursuit, type RestWatch, type Wake } from './domain.js';
 import { DEFAULT_TIME_ZONE } from './record-format.js';
 import { contextRecordId, persistableMessage, type ContextCheckpoint } from './context.js';
 import {

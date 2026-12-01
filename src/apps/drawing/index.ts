@@ -9,7 +9,9 @@ import {
   type JsonSchema,
 } from '../../app-sdk.js';
 import type { BuiltinAppRegistration } from '../../app-registry.js';
-import { environmentCredential, type CredentialReader } from '../../credentials.js';
+import type { CredentialReader } from '../../credentials.js';
+
+const environmentCredential: CredentialReader = name => process.env[name];
 import { errorText } from '../../domain.js';
 import { eventRef, type Store } from '../../store.js';
 import {

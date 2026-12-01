@@ -43,10 +43,31 @@ export interface Brain {
  * seamlessly, stripping foreign signatures and resetting the token meter on restore.
  */
 export function contextIdentity(config: Config, tools: ToolSet) {
-  const contracts = tools.plugins.installed().filter(plugin => plugin.contextVersion !== undefined && (plugin.enabled?.() ?? true)).map(plugin => [plugin.id, plugin.contextVersion]);
+  const activeInstances = tools.plugins.installed().filter(instance => instance.enabled());
+  const contracts = activeInstances
+    .filter(instance => instance.contextVersion !== undefined)
+    .map(instance => [instance.instanceId, instance.contextVersion]);
+  const accounts = activeInstances
+    .filter(instance => instance.account !== undefined)
+    .map(instance => ({
+      instanceId: instance.instanceId,
+      appId: instance.appId,
+      platform: instance.account!.platform,
+      accountId: instance.account!.accountId,
+    }));
   const current = tools.current();
-  const instructions = systemInstructions(config, tools.plugins.activityPrompts(new Set(current.map(tool => tool.name))), tools.deferred(), tools.plugins.platformNotes());
-  return digest({ instructions, accounts: config.adapters.map(({ id, driver, accountId }) => ({ id, driver, accountId })), tools: current.map(toToolDeclaration), ...(contracts.length ? { plugins: contracts } : {}) });
+  const instructions = systemInstructions(
+    config,
+    tools.plugins.activityPrompts(new Set(current.map(tool => tool.name))),
+    tools.deferred(),
+    tools.plugins.platformNotes(),
+  );
+  return digest({
+    instructions,
+    accounts,
+    tools: current.map(toToolDeclaration),
+    ...(contracts.length ? { apps: contracts } : {}),
+  });
 }
 
 export class PiBrain implements Brain {

@@ -14,7 +14,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { Config } from './config.js';
+import { resolveDrawingsDirectory, type Config } from './config.js';
 import type { Store } from './store.js';
 
 export interface BackupManifest {
@@ -126,8 +126,9 @@ export function createBackup(
   }
   const resolvedConfigPath = resolve(configPath);
   const configBase = dirname(resolvedConfigPath);
+  const drawingsDir = resolveDrawingsDirectory(config, configBase);
   const rootDir = resolve(destDir ?? join(configBase, 'data', 'backups'));
-  if (existsSync(config.drawing.dir) && isSubPath(config.drawing.dir, rootDir)) {
+  if (existsSync(drawingsDir) && isSubPath(drawingsDir, rootDir)) {
     throw new Error('Backup destination directory must not be inside drawing.dir.');
   }
   const isCredential = createCredentialGuard(config.credentialsFile);
@@ -184,7 +185,7 @@ export function createBackup(
       }
     }
 
-    const drawings = copyDrawingsRecursive(config.drawing.dir, join(backupDir, 'drawings'), isCredential);
+    const drawings = copyDrawingsRecursive(drawingsDir, join(backupDir, 'drawings'), isCredential);
 
     const manifest: BackupManifest = {
       version: 1,

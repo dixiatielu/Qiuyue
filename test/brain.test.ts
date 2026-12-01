@@ -9,6 +9,7 @@ import { ActionNotDispatchedError } from '../src/platform.js';
 import { eventRef, type Store } from '../src/store.js';
 import { ChatRecord } from '../src/record.js';
 import { handleControl } from '../src/control.js';
+import { defineApp } from '../src/app-sdk.js';
 
 /** A private message from person 7. */
 const say = (store: Store, text: string) => store.receive(qqEvent({ key: crypto.randomUUID(), kind: 'message', at: Date.now(), text, actorId: 7, payload: { message_type: 'private', message: [{ type: 'text', data: { text } }] } }, store))!;
@@ -287,7 +288,7 @@ test('life wakes report per-group quiet duration for configured groups with hist
   t.mock.timers.enable({ apis: ['Date'], now });
   const f = fixture();
   try {
-    f.cfg.adapters[0]!.groups = [100, 200, 300, 400];
+    f.cfg.apps.qq_main!.settings.groups = [100, 200, 300, 400];
     f.restart();
     f.store.setSetting('lifeEnabled', true);
     f.store.receive(qqEvent({ key: 'g100', kind: 'message', at: now - 18 * 60_000, text: 'hi', payload: { message_type: 'group', group_id: 100, group_name: 'Tech', user_id: 1, raw_message: 'hi' } }, f.store), true);
@@ -587,8 +588,23 @@ test('a message that arrives while tools run skips sends to that chat not yet ma
 
 test('a message whose observation is still being prepared when the tools finish stops the call that decides without it', async () => {
   const poked = deferred(); const release = deferred(); const preparing = deferred(); const prepared = deferred(); const deciding = deferred(); const giveUp = deferred(); const sent: unknown[] = [];
-  // Preparing an observation can take seconds while its images download; here a plugin hook stands in for the download.
-  const slow = { id: 'slow', tools: () => [], emojiNames: async (events?: { text: string }[]) => { if (events?.some(event => event.text === 'It was hotpot') && !f.store.logs().some(log => log.kind === 'thought_preempted' && (log.data as { phase: string }).phase !== 'acting')) { preparing.resolve(); await prepared.promise; } return {}; } };
+  // Preparing an observation can take seconds while its images download; here an app hook stands in for the download.
+  const slow = defineApp({
+    id: 'slow',
+    apiVersion: 3,
+    setup(ctx) {
+      ctx.emojiNames?.({
+        known: () => ({}),
+        load: async events => {
+          if (events?.some(event => event.text === 'It was hotpot') && !f.store.logs().some(log => log.kind === 'thought_preempted' && (log.data as { phase: string }).phase !== 'acting')) {
+            preparing.resolve();
+            await prepared.promise;
+          }
+          return {};
+        },
+      });
+    },
+  });
   const f = fixture({ execute: async (kind, args) => { sent.push(args.message ?? kind); if (kind === 'send_poke') { poked.resolve(); await release.promise; } return { message_id: -42 }; } }, undefined, undefined, () => [slow]);
   try {
     say(f.store, 'Guess what I had');

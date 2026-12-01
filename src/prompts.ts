@@ -1,12 +1,12 @@
 import { readFileSync } from 'node:fs';
-import type { UserActivity } from './plugin-sdk.js';
+import type { AppActivity } from './app-sdk.js';
 
 export interface PromptConfig {
   persona: string;
   life: { allowFiction: boolean };
   systemPrompt?: string;
 }
-export interface ActivityPrompt extends UserActivity { plugin: string; instructions: string }
+export interface ActivityPrompt extends AppActivity { plugin: string; instructions: string }
 
 export const builtinSystemPrompt = readFileSync(new URL('./prompts/system.md', import.meta.url), 'utf8');
 // Separates operator instructions from generated runtime state.

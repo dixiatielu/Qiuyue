@@ -9,7 +9,7 @@ import { Store, type StoreNotice } from './store.js';
 import { parseConversationRef } from './identity.js';
 import { describeMedia, isMedia } from './media.js';
 import { projectActionDisplay, projectEventDisplay, type DisplayMessage, type DisplayProjector, type MediaPreviewResolver } from './display-message.js';
-import { builtinDisplayProjectors } from './adapters/display.js';
+import { builtinDisplayProjectors } from './apps/index.js';
 
 export interface DisplayItem {
   id: string; at: number;
@@ -235,7 +235,9 @@ export class Monitor {
       if (record.message.role === 'assistant') for (const block of record.message.content) if (block.type === 'toolCall' && !block.id.startsWith('seed_') && !this.items.has(`tool:${block.id}`)) this.put({ id: `tool:${block.id}`, at: record.at, type: 'tool', title: block.name, text: this.describe(block.arguments), state: 'interrupted' }, false);
       if (record.message.role === 'toolResult' && !record.message.toolCallId.startsWith('seed_')) {
         const id = `tool:${record.message.toolCallId}`;
-        this.put({ id, at: record.at, type: 'tool', title: record.message.toolName, text: this.items.get(id)?.text ?? ui('Previous tool result', '历史工具结果'), details: textContent(record.message), state: record.message.isError ? 'error' : 'done' }, false);
+        const outcome = (record.message.details as { outcome?: unknown } | undefined)?.outcome;
+        const failed = record.message.isError || outcome === 'failed' || outcome === 'unknown';
+        this.put({ id, at: record.at, type: 'tool', title: record.message.toolName, text: this.items.get(id)?.text ?? ui('Previous tool result', '历史工具结果'), details: textContent(record.message), state: failed ? 'error' : 'done' }, false);
       }
     }
     for (const action of history.actions) this.action(action, false);
@@ -341,10 +343,12 @@ export class Monitor {
       if (event.type === 'tool_execution_end' && this.busy && !['done', 'error'].includes(old?.state ?? '')) {
         this.busy = { ...this.busy, completedTools: (this.busy.completedTools ?? 0) + 1, lastCompletedTool: event.toolName };
       }
+      const outcome = event.type === 'tool_execution_end' ? (event.result?.details as { outcome?: unknown } | undefined)?.outcome : undefined;
+      const toolError = event.type === 'tool_execution_end' && (event.isError || outcome === 'failed' || outcome === 'unknown');
       this.put({ id, at: old?.at ?? Date.now(), type: 'tool', title: event.toolName, runId: this.runId,
         startedAt, durationMs: event.type === 'tool_execution_end' ? event.durationMs ?? (startedAt === undefined ? undefined : Math.max(0, now - startedAt)) : undefined,
         text: event.type === 'tool_execution_end' ? old?.text ?? '' : this.describe(event.args),
-        state: event.type === 'tool_execution_end' ? event.isError ? 'error' : 'done' : 'running',
+        state: event.type === 'tool_execution_end' ? toolError ? 'error' : 'done' : 'running',
         details: event.type === 'tool_execution_end' ? this.describe({ result: event.result.content, durationMs: event.durationMs }) : event.type === 'tool_execution_update' ? this.describe(event.partialResult?.content ?? []) : undefined,
       }); this.refresh();
     }

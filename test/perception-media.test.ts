@@ -3,19 +3,17 @@ import assert from 'node:assert/strict';
 import sharp from 'sharp';
 import { fauxAssistantMessage as answer } from '@earendil-works/pi-ai';
 import { prepareModelImage, sampleAnimationFrames } from '../src/image.js';
-import { formatQqJsonCardSummary, parseQqJsonCard, snowlumaMessageParts } from '../src/adapters/snowluma/display.js';
-import { formatForwardMessages, snowlumaChatRecordFormatter } from '../src/adapters/snowluma/record.js';
-import { qqFileKind } from '../src/adapters/snowluma/files.js';
-import { CHAT_TEXT_FILE_CHUNK_CHARS, MAX_CHAT_TEXT_FILE_BYTES, snowlumaToolsPlugin } from '../src/plugins/snowluma-tools.js';
-import { scopePlugin } from '../src/adapters/scope.js';
-import { getSnowLumaCatalog } from '../src/adapters/snowluma/catalog.js';
-import { PluginHost } from '../src/plugins.js';
+import { formatQqJsonCardSummary, parseQqJsonCard, snowlumaMessageParts } from '../src/apps/snowluma/display.js';
+import { formatForwardMessages, snowlumaChatRecordFormatter } from '../src/apps/snowluma/record.js';
+import { CHAT_TEXT_FILE_CHUNK_CHARS, MAX_CHAT_TEXT_FILE_BYTES, qqFileKind } from '../src/apps/snowluma/files.js';
+import { createSnowlumaApp } from '../src/apps/snowluma/index.js';
+import { AppHost } from '../src/app-host.js';
 import { createTools, forReview, isLookup } from '../src/tools.js';
 import { resolveEventImage, urlsIn, type ThoughtContext } from '../src/tool-runtime.js';
 import { ChatRecord } from '../src/record.js';
 import { Store } from '../src/store.js';
 import type { SocialAdapter } from '../src/platform.js';
-import { config, fixture, qqEvent } from './helpers.js';
+import { config, fixture, makeTestAppInstance, qqEvent } from './helpers.js';
 
 /** Build an animated GIF or WebP whose frames each have a distinct solid RGB color. */
 async function animatedColors(format: 'gif' | 'webp', width: number, height: number, colors: readonly [number, number, number][]): Promise<Buffer> {
@@ -208,14 +206,23 @@ test('parseQqJsonCard parses common QQ Ark/JSON cards, sanitizes URLs, truncates
 
 test('QQ card preview images are numbered with message images, inspectable via view_event_image, and SSRF-protected', async () => {
   const cfg = config();
-  const account = cfg.adapters[0]!;
+  const accountId = cfg.apps.qq_main!.accountId!;
   const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: { r: 20, g: 120, b: 220 } } }).png().toBuffer();
   const fetched: string[] = [];
-  const plugin = snowlumaToolsPlugin(cfg, account, { execute: async () => ({}) }, async url => {
-    fetched.push(url);
-    return { data: png, type: 'image/png', url };
-  });
   const store = new Store(':memory:');
+  const host = new AppHost();
+  const plugin = makeTestAppInstance(
+    createSnowlumaApp({
+      store,
+      social: { execute: async () => ({}) },
+      fetchUrl: async url => {
+        fetched.push(url);
+        return { data: png, type: 'image/png', url };
+      },
+    }),
+    { instanceId: 'qq_main', account: { platform: 'qq', accountId }, settings: cfg.apps.qq_main!.settings, store, host },
+  );
+  host.install([plugin]);
   try {
     const biliCard = JSON.stringify({
       app: 'com.tencent.miniapp_01',
@@ -241,7 +248,7 @@ test('QQ card preview images are numbered with message images, inspectable via v
     const session = snowlumaChatRecordFormatter.create({
       store,
       conversation: ev.source!.conversation!,
-      identity: { platform: 'qq', accountId: account.accountId, type: 'group', id: '100' },
+      identity: { platform: 'qq', accountId, type: 'group', id: '100' },
       faces: {},
       observed: { limit: 500 },
     });
@@ -254,11 +261,11 @@ test('QQ card preview images are numbered with message images, inspectable via v
     assert.doesNotMatch(recordText, /, image 1/);
 
     // Plugin images: regular image autoViews, card preview is on-demand (autoView: false) at index 1.
-    const images = plugin.images!(ev);
+    const images = host.images(ev);
     assert.equal(images.length, 2);
     assert.equal(images[0]!.autoView, true);
     assert.equal(images[1]!.autoView, false);
-    const resolved = resolveEventImage(store, { images: item => plugin.images!(item) }, { id: ev.id, index: 1 });
+    const resolved = resolveEventImage(store, host, { id: ev.id, index: 1 });
     assert.deepEqual(await resolved.load(), { data: png, mimeType: 'image/png' });
     assert.deepEqual(fetched, ['https://i0.hdslb.com/bfs/sky.png']);
 
@@ -275,7 +282,11 @@ test('QQ card preview images are numbered with message images, inspectable via v
     assert.ok(urlsIn(escapedEvent.payload).has('https://cdn.example.com/thumb.png'));
 
     // Default publicFetch SSRF protection blocks localhost/private card preview URLs.
-    const defaultPlugin = snowlumaToolsPlugin(cfg, account, { execute: async () => ({}) });
+    const defaultHost = new AppHost();
+    defaultHost.install([makeTestAppInstance(
+      createSnowlumaApp({ store, social: { execute: async () => ({}) } }),
+      { instanceId: 'qq_main', account: { platform: 'qq', accountId }, settings: cfg.apps.qq_main!.settings, store, host: defaultHost },
+    )]);
     const ssrfEvent = store.receive(qqEvent({
       key: 'qq:card:ssrf',
       kind: 'message',
@@ -285,7 +296,7 @@ test('QQ card preview images are numbered with message images, inspectable via v
       actorId: 7,
       payload: { message: [{ type: 'json', data: { data: JSON.stringify({ meta: { news: { title: 'Internal', preview: 'http://127.0.0.1:8080/secret.png' } } }) } }] },
     }, store))!;
-    const ssrfResolved = resolveEventImage(store, { images: item => defaultPlugin.images!(item) }, { id: ssrfEvent.id, index: 0 });
+    const ssrfResolved = resolveEventImage(store, defaultHost, { id: ssrfEvent.id, index: 0 });
     await assert.rejects(ssrfResolved.load(), /local, private network, or reserved addresses/);
   } finally { store.close(); }
 });
@@ -344,7 +355,7 @@ test('UTF-8 text/code extensions are recognized in file lines without disturbing
 
 test('read_chat_file reads group/private UTF-8 files in chunks, records provenance, is review-allowed, and rejects binary/oversized/SSRF inputs', async () => {
   const cfg = config();
-  const account = cfg.adapters[0]!;
+  const accountId = cfg.apps.qq_main!.accountId!;
   const store = new Store(':memory:');
   const asked: { action: string; args: Record<string, unknown> }[] = [];
   const filesByUrl = new Map<string, Buffer>();
@@ -356,18 +367,20 @@ test('read_chat_file reads group/private UTF-8 files in chunks, records provenan
       return {};
     },
   };
-  const scoped = scopePlugin(
-    snowlumaToolsPlugin(cfg, account, adapter, async (url, options) => {
-      const data = filesByUrl.get(url);
-      if (!data) throw new Error('HTTP 404');
-      if (data.byteLength > options.maxBytes) throw new Error('The response exceeds the size limit.');
-      return { data, type: 'application/octet-stream', url };
+  const host = new AppHost();
+  host.install([makeTestAppInstance(
+    createSnowlumaApp({
+      store,
+      social: adapter,
+      fetchUrl: async (url, options) => {
+        const data = filesByUrl.get(url);
+        if (!data) throw new Error('HTTP 404');
+        if (data.byteLength > options.maxBytes) throw new Error('The response exceeds the size limit.');
+        return { data, type: 'application/octet-stream', url };
+      },
     }),
-    account.id,
-    getSnowLumaCatalog().actions,
-    adapter,
-  );
-  const host = new PluginHost([scoped]);
+    { instanceId: 'qq_main', account: { platform: 'qq', accountId }, settings: cfg.apps.qq_main!.settings, store, host },
+  )]);
   const thought: ThoughtContext = { generation: store.settings().generation, sources: new Set(), triggers: new Set(), lifeOnly: false };
   const tools = createTools(cfg, store, () => thought, undefined, host);
   const reviewTools = forReview(tools);
@@ -463,7 +476,11 @@ test('read_chat_file reads group/private UTF-8 files in chunks, records provenan
     await assert.rejects(readFile.execute('r8', { id: pdfEvent.id }), /use view_event_media instead/);
 
     // Default publicFetch enforces SSRF protection when falling back to message URL
-    const defaultHost = new PluginHost([scopePlugin(snowlumaToolsPlugin(cfg, account, { execute: async () => { throw new Error('denied'); } }), account.id, getSnowLumaCatalog().actions, { execute: async () => ({}) })]);
+    const defaultHost = new AppHost();
+    defaultHost.install([makeTestAppInstance(
+      createSnowlumaApp({ store, social: { execute: async () => { throw new Error('denied'); } } }),
+      { instanceId: 'qq_main', account: { platform: 'qq', accountId }, settings: cfg.apps.qq_main!.settings, store, host: defaultHost },
+    )]);
     const defaultTools = createTools(cfg, store, () => thought, undefined, defaultHost);
     const defaultReadFile = defaultTools.current().find(tool => tool.name === 'qq_main__read_chat_file')!;
     const ssrfFileEvent = store.receive(qqEvent({

@@ -35,8 +35,16 @@ import {
   AppHost,
   createAppInstance,
   createDisabledAppInstance,
+  type ActivityPrompt,
   type AppRuntimeInstance,
 } from './app-host.js';
+
+const SNOWLUMA_EXTRA_OPERATIONS: ReadonlySet<string> = new Set([
+  'read_chat_file',
+  'search_stickers',
+  'view_face',
+  'share_qzone_post',
+]);
 
 export interface AppInstanceConfig {
   /** Target App ID. Optional for singleton apps (defaults to the instance key). */
@@ -154,6 +162,7 @@ export class AppManager {
   private readonly errors = new Map<string, string>();
   private gate?: AppMaintenanceGate;
   private refresh?: () => boolean;
+  private prompts?: () => ActivityPrompt[];
   private activeReload?: Promise<AppReloadResult>;
   private reloadController?: AbortController;
   private ready = false;
@@ -170,10 +179,51 @@ export class AppManager {
     this.readCredentials = options.readCredentials ?? (() => this.credential);
   }
 
-  /** Connect the thought-boundary maintenance gate (e.g. `LifeRuntime`) and working-context refresh callback. */
-  connect(gate: AppMaintenanceGate, refresh?: () => boolean): void {
+  /** Connect the thought-boundary maintenance gate (e.g. `LifeRuntime`), working-context refresh callback, and optional prompt preview callback. */
+  connect(gate: AppMaintenanceGate, refresh?: () => boolean, prompts?: () => ActivityPrompt[]): void {
     this.gate = gate;
     this.refresh = refresh;
+    this.prompts = prompts;
+  }
+
+  /** Wait for any in-flight reload operation to finish. */
+  async settled(): Promise<void> {
+    await this.activeReload?.catch(() => {});
+  }
+
+  /** Control-socket command dispatcher for `apps list|status|reload|prompts|notes|manage`. */
+  request(args: string[]): unknown {
+    const [sub, target, ...rest] = args;
+    if (sub === 'list') {
+      if (target !== undefined) throw new Error('Usage: apps list');
+      return this.list();
+    }
+    if (sub === 'status') {
+      if (target !== undefined) throw new Error('Usage: apps status');
+      return this.status();
+    }
+    if (sub === 'prompts') {
+      if (target !== undefined) throw new Error('Usage: apps prompts');
+      return this.prompts?.() ?? [];
+    }
+    if (sub === 'notes') {
+      if (target !== undefined) throw new Error('Usage: apps notes');
+      return this.host.platformNotes();
+    }
+    if (sub === 'manage') {
+      const [command, payload] = rest;
+      if (!target || !command || rest.length > 2) throw new Error('Usage: apps manage <instanceId> <command> [json]');
+      const parsed = payload ? JSON.parse(payload) : {};
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Management arguments must be a JSON object.');
+      }
+      return this.host.manage(target, command, parsed as Record<string, any>);
+    }
+    if (sub === 'reload') {
+      if (rest.length > 0) throw new Error('Usage: apps reload [instanceId|all]');
+      return this.reload(target ?? 'all');
+    }
+    throw new Error('Usage: apps list | apps status | apps reload [instanceId|all]');
   }
 
   private planInstance(instanceId: string, raw: AppInstanceEntryConfig): ResolvedInstancePlan {
@@ -227,7 +277,7 @@ export class AppManager {
 
       const permissions = normalizeToolPermissions(obj.tools);
       if (enabled && entry.catalog) {
-        validateToolPermissions(permissions, entry.catalog);
+        validateToolPermissions(permissions, entry.catalog, entry.id === 'snowluma' ? SNOWLUMA_EXTRA_OPERATIONS : undefined);
       }
 
       let account: AppAccount | undefined;
@@ -326,27 +376,29 @@ export class AppManager {
     credential: CredentialReader,
     signal: AbortSignal,
   ): Promise<InstalledRecord> {
-    if (plan.validationError) {
-      throw new Error(plan.validationError);
-    }
-    const entry = plan.entry!;
     const dataDirectory = join(cfg.appsDataDirectory, plan.instanceId);
 
     if (!plan.enabled) {
+      const manifest = plan.entry?.manifest ?? { id: plan.appId, apiVersion: 3 as const };
       return {
         instance: createDisabledAppInstance({
           instanceId: plan.instanceId,
-          manifest: entry.manifest,
-          traits: entry.traits,
+          manifest,
+          traits: plan.entry?.traits,
           essential: plan.essential,
           account: plan.account,
           dataDirectory,
         }),
-        origin: entry.origin,
+        origin: plan.entry?.origin ?? 'external',
         loadedAt: Date.now(),
         fingerprint: plan.fingerprint,
       };
     }
+
+    if (plan.validationError) {
+      throw new Error(plan.validationError);
+    }
+    const entry = plan.entry!;
 
     let definition: AppDefinition;
     let sourceHash: string | undefined;

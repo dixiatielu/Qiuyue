@@ -79,8 +79,8 @@ function brains(independentSummary = true, sameSummaryId = false) {
   if (independentSummary) cfg.compaction.model = selectedSummary;
   cfg.compaction.contextTokens = 131072;
   cfg.compaction.summaryMaxTokens = 512; cfg.compaction.retries = 0; cfg.compaction.keepRecentTokens = 1500;
-  cfg.adapters[0]!.tools = { allow: ['send_group_msg', 'send_private_msg', 'get_msg'], deny: [] };
-  cfg.plugins.gallery = false;
+  cfg.apps.qq_main!.tools = { allow: ['send_group_msg', 'send_private_msg', 'get_msg'], deny: [] };
+  cfg.apps.gallery!.enabled = false;
   const scripts = { main: fauxProvider(), review: fauxProvider(), summary: fauxProvider() };
   const requests: { target: string; messages: Message[]; options: any }[] = [];
   const backend = (name: keyof typeof scripts, selected: ModelConfig) => {

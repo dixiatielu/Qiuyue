@@ -1,22 +1,19 @@
-import { inspectPluginManifests, pluginCredentialReferences } from '../plugin-manifest.js';
-import { CredentialConflictError } from '../credentials.js';
+import { CredentialConflictError, appCredentialReferences, coreCredentialFields } from '../credentials.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { dirname, extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, webuiSettings, type Config } from '../config.js';
+import { createConfigAppRegistry, loadConfig, webuiSettings, type Config } from '../config.js';
 import { modelReadiness, modelUse } from '../model.js';
 import { probeModel } from '../probe.js';
 import { builtinEvalCases, builtinReviewEvalCases, evalModel } from '../eval.js';
 import { callControl } from '../control.js';
 import { canonicalLinkPair } from '../store/person-links.js';
 import { errorText } from '../domain.js';
-import { adapterCatalog, configuredPluginIds, pluginIds } from '../plugins/index.js';
-import { builtinCredentialFields } from '../plugins/metadata.js';
-import { discoverPlugins } from '../plugin-loader.js';
-import type { PluginManager } from '../plugin-manager.js';
-import type { ActivityPrompt } from '../plugins.js';
+import type { ActivityPrompt } from '../app-host.js';
+import type { AppManagerStatus } from '../app-manager.js';
+import { BUILTIN_APP_IDS } from '../apps/index.js';
 import { systemInstructions } from '../prompts.js';
 import { ui } from '../ui-language.js';
 import { LiveMirror, ServiceJobs, alive, busyReasons, changedSince, processStartedAt, serviceCommand, serviceState } from './daemon.js';
@@ -26,7 +23,7 @@ import { ProviderProfiles, catalog, remoteModels, testEmbedding, testModel, type
 import { LifeReader, type AnalyticsWindow } from './reader.js';
 import { EvalHistoryStore, PricingStore, ReplayDraftStore, toReplayCases } from './workbench.js';
 import { loginPage } from './login.js';
-import { drawingIdPattern, validateDrawingPatch, validateDrawingQuery, type DrawingQuery } from '../plugins/gallery-store.js';
+import { drawingIdPattern, validateDrawingPatch, validateDrawingQuery, type DrawingQuery } from '../apps/gallery/store.js';
 
 const publicDir = resolve(fileURLToPath(new URL('./public/', import.meta.url)));
 const modulesDir = resolve(fileURLToPath(new URL('../../node_modules/', import.meta.url)));
@@ -114,10 +111,18 @@ export class WebUi {
     const key = hash(JSON.stringify(config) + credentials.revision);
     if (this.inspected?.key !== key) this.inspected = { key, result: inspectConfig(config, credentials.get) };
     const result = this.inspected.result;
-    // A user plugin's tools are known only once its code runs, which the page never does; one that is off, in the configuration or by its own default, adds none.
-    const manifests = inspectPluginManifests(config.extensions.directory).metadata;
-    const userPlugins = discoverPlugins(config.extensions.directory).some(id => !(pluginIds as readonly string[]).includes(id) && (config.plugins[id] ?? manifests[id]?.defaultEnabled ?? true));
-    return { continues: userPlugins ? null : Boolean(saved?.current && result.identities.includes(saved.identity)), unknown: userPlugins, saved: saved ? { at: saved.updatedAt, current: saved.current } : null, plugins: result.plugins, tools: result.tools.length, credentials: result.credentials, models: result.models };
+    // An external app's tools are known only once its code runs, which the page never does (ADR-0020).
+    const externalActive = result.hasExternalApps;
+    return {
+      continues: externalActive ? null : Boolean(saved?.current && result.identities.includes(saved.identity)),
+      unknown: externalActive,
+      saved: saved ? { at: saved.updatedAt, current: saved.current } : null,
+      plugins: result.plugins,
+      apps: result.apps,
+      tools: result.tools.length,
+      credentials: result.credentials,
+      models: result.models,
+    };
   }
   private on(method: string, path: string, handler: Handler) {
     this.routes.push({ method, pattern: new RegExp(`^${path.replace(/:\w+/g, '([^/]+)')}$`), handler });
@@ -213,11 +218,11 @@ export class WebUi {
       const template = typeof body.template === 'string' ? body.template : config?.systemPrompt;
       let activities: ActivityPrompt[] = [], platformNotes: string[] = [], pluginSource: 'running' | 'builtin' | 'unavailable' = 'unavailable';
       try {
-        activities = await callControl(this.paths.socket, { args: ['plugins', 'prompts'] }) as ActivityPrompt[];
-        try { platformNotes = await callControl(this.paths.socket, { args: ['plugins', 'notes'] }) as string[]; } catch { platformNotes = []; }
+        activities = await callControl(this.paths.socket, { args: ['apps', 'prompts'] }) as ActivityPrompt[];
+        try { platformNotes = await callControl(this.paths.socket, { args: ['apps', 'notes'] }) as string[]; } catch { platformNotes = []; }
         pluginSource = 'running';
       } catch {
-        // Never import user code in the management process just to render a preview.
+        // Never import external app code in the management process just to render a preview.
         if (config) {
           const inspected = inspectConfig(config, this.files.credentials().get);
           activities = inspected.activityPrompts;
@@ -229,28 +234,58 @@ export class WebUi {
       return { text, chars: text.length, activities, platformNotes, pluginSource };
     });
 
-    this.on('GET', '/api/plugins', async () => {
+    const listApps = async () => {
       const { raw, config, error } = this.current();
-      let running: ReturnType<PluginManager['status']> | null = null, runtimeError: string | undefined;
-      try { running = await callControl(this.paths.socket, { args: ['plugins', 'list'] }) as ReturnType<PluginManager['status']>; }
-      catch (error) { runtimeError = errorText(error); }
-      const discovered = config ? discoverPlugins(config.extensions.directory) : [];
-      const manifests = config ? inspectPluginManifests(config.extensions.directory) : { metadata: {}, errors: {} };
-      const builtins = config ? configuredPluginIds(config) : pluginIds;
-      return { ids: [...new Set([...builtins, ...discovered, ...running?.plugins.map(plugin => plugin.id) ?? []])], ...manifests, builtinIds: builtins, switches: raw.plugins ?? {}, inspected: config ? this.continuity(config) : null, error: error ?? null, running, runtimeError, directory: config?.extensions.directory };
-    });
-    this.on('POST', '/api/plugins/reload', ({ body }) => {
-      const id = body.id ?? 'all';
-      if (typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(id)) throw new HttpError(400, 'Invalid plugin ID.');
-      return callControl(this.paths.socket, { args: ['plugins', 'reload', id] });
-    });
-    this.on('GET', '/api/adapters/:driver/catalog', ({ params }) => {
-      const driver = decoded(params[0]!);
-      const catalog = driver ? adapterCatalog(driver) : undefined;
-      if (!catalog) throw new HttpError(404, 'Unknown adapter driver.');
+      let running: AppManagerStatus | null = null;
+      let runtimeError: string | undefined;
+      try { running = await callControl(this.paths.socket, { args: ['apps', 'status'] }) as AppManagerStatus; }
+      catch (err) { runtimeError = errorText(err); }
+      const appsDir = config?.appsDirectory ?? resolve(dirname(this.files.configPath), typeof raw.appsDirectory === 'string' && raw.appsDirectory.trim() ? raw.appsDirectory : 'apps');
+      const registry = createConfigAppRegistry(appsDir);
+      const discoveredEntries = registry.list();
+      const metadata = Object.fromEntries(discoveredEntries.map(entry => [entry.id, entry.manifest]));
+      const errors = Object.fromEntries(registry.diagnostics().map(diag => [diag.id, diag.error]));
+      const configuredInstances = Object.keys(config?.apps ?? (raw.apps && typeof raw.apps === 'object' && !Array.isArray(raw.apps) ? raw.apps : {}));
+      const ids = [...new Set([...BUILTIN_APP_IDS, ...discoveredEntries.map(entry => entry.id), ...configuredInstances, ...(running?.apps.map(app => app.instanceId) ?? [])])];
+      return {
+        ids,
+        metadata,
+        errors,
+        builtinIds: [...BUILTIN_APP_IDS],
+        discovered: discoveredEntries,
+        configured: config?.apps ?? raw.apps ?? {},
+        switches: config?.apps ?? raw.apps ?? {},
+        inspected: config ? this.continuity(config) : null,
+        error: error ?? null,
+        running,
+        runtimeError,
+        directory: appsDir,
+      };
+    };
+
+    const reloadApps = ({ body }: { body: any }) => {
+      const target = body.id ?? body.target ?? 'all';
+      if (typeof target !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(target)) throw new HttpError(400, 'Invalid app or instance ID.');
+      return callControl(this.paths.socket, { args: ['apps', 'reload', target] });
+    };
+
+    const loadCatalog = (appId: string | undefined) => {
+      if (!appId) throw new HttpError(404, 'Unknown app.');
+      const { raw, config } = this.current();
+      const appsDir = config?.appsDirectory ?? resolve(dirname(this.files.configPath), typeof raw.appsDirectory === 'string' && raw.appsDirectory.trim() ? raw.appsDirectory : 'apps');
+      const registry = createConfigAppRegistry(appsDir);
+      const catalog = registry.catalog(appId);
+      if (!catalog) throw new HttpError(404, `No static catalog available for app "${appId}".`);
       return catalog;
-    });
-    this.on('GET', '/api/snowluma', () => adapterCatalog('snowluma')!);
+    };
+
+    this.on('GET', '/api/apps', listApps);
+    this.on('GET', '/api/plugins', listApps);
+    this.on('POST', '/api/apps/reload', reloadApps);
+    this.on('POST', '/api/plugins/reload', reloadApps);
+    this.on('GET', '/api/apps/:appId/catalog', ({ params }) => loadCatalog(decoded(params[0]!)));
+    this.on('GET', '/api/adapters/:driver/catalog', ({ params }) => loadCatalog(decoded(params[0]!)));
+    this.on('GET', '/api/snowluma', () => loadCatalog('snowluma'));
 
     this.on('GET', '/api/gallery', ({ url }) => {
       const query: DrawingQuery = { limit: 24 };
@@ -435,15 +470,23 @@ export class WebUi {
     return value as HistoryKind;
   }
   private drawingDirectory() {
-    let dir = 'data/drawings'; try { dir = this.files.raw().drawing?.dir ?? dir; } catch { /* saved runtime directory remains readable */ }
+    let dir = 'data/drawings';
+    try {
+      const raw = this.files.raw();
+      const galleryDir = raw.apps?.gallery && typeof raw.apps.gallery === 'object' ? raw.apps.gallery.settings?.dir : undefined;
+      const drawingDir = raw.apps?.drawing && typeof raw.apps.drawing === 'object' ? raw.apps.drawing.settings?.dir : undefined;
+      dir = (typeof galleryDir === 'string' && galleryDir.trim() ? galleryDir : undefined)
+        ?? (typeof drawingDir === 'string' && drawingDir.trim() ? drawingDir : undefined)
+        ?? dir;
+    } catch { /* saved runtime directory remains readable */ }
     return resolve(dirname(this.files.configPath), dir);
   }
   private async manageDrawing(command: string, id: string, body: any) {
     if (!drawingIdPattern.test(id) || !Number.isSafeInteger(body.revision)) throw new HttpError(400, 'A drawing ID and revision are required.');
-    try { return await callControl(this.paths.socket, { args: ['plugins', 'manage', 'gallery', command, JSON.stringify({ id, revision: body.revision, changes: body.changes })] }); }
+    try { return await callControl(this.paths.socket, { args: ['apps', 'manage', 'gallery', command, JSON.stringify({ id, revision: body.revision, changes: body.changes })] }); }
     catch (error) {
       if (/drawing changed/i.test(errorText(error))) throw new HttpError(409, errorText(error));
-      if (['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code ?? '')) throw new HttpError(409, 'Start the daemon with the gallery plugin to organize works. Browsing remains available.');
+      if (['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code ?? '')) throw new HttpError(409, 'Start the daemon with the gallery app to organize works. Browsing remains available.');
       throw error;
     }
   }
@@ -459,8 +502,7 @@ export class WebUi {
     try { ({ raw, config } = this.current()); } catch { /* still allow credentials while repairing config */ }
     const usedBy = new Map<string, string[]>();
     const use = (name: unknown, by: string) => { if (typeof name === 'string' && name) usedBy.set(name, [...usedBy.get(name) ?? [], by]); };
-    for (const adapter of config?.adapters ?? []) use(adapter.tokenEnv, `adapter:${adapter.id}`);
-    for (const [section, field] of builtinCredentialFields) use((config as any)?.[section]?.[field] ?? raw[section]?.[field], section);
+    for (const [section, field] of coreCredentialFields) use((config as any)?.[section]?.[field] ?? raw[section]?.[field], section);
     if (config) {
       for (const owner of ['main', 'review'] as const) {
         const assigned = modelUse(config, owner);
@@ -471,7 +513,11 @@ export class WebUi {
       use(raw.review?.model?.apiKeyEnv, 'review.model');
       use(raw.compaction?.model?.apiKeyEnv, 'compaction.model');
     }
-    for (const { name, plugin } of pluginCredentialReferences(config?.extensions)) use(name, plugin);
+    const appsDirectory = config?.appsDirectory ?? resolve(dirname(this.files.configPath), typeof raw.appsDirectory === 'string' && raw.appsDirectory.trim() ? raw.appsDirectory : 'apps');
+    const appsMap = config?.apps ?? (raw.apps && typeof raw.apps === 'object' && !Array.isArray(raw.apps) ? raw.apps : {});
+    for (const ref of appCredentialReferences({ appsDirectory, apps: appsMap })) {
+      use(ref.name, `app:${ref.instanceId ?? ref.appId}`);
+    }
     try { for (const profile of this.providers.list(raw)) use(profile.apiKeyEnv, `provider:${profile.name}`); } catch { /* unreadable providers add no names */ }
     const credentials = this.files.credentials();
     return { file: credentials.paths.file, revision: credentials.revision, entries: credentials.list([...usedBy.keys()]).map(item => ({ ...item, usedBy: [...new Set(usedBy.get(item.name) ?? [])] })) };

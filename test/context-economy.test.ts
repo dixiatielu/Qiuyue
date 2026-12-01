@@ -3,9 +3,8 @@ import { qqEvent } from './helpers.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fauxAssistantMessage as answer, fauxText, fauxThinking, fauxToolCall as call, getCurrentSystemPrompt, getCurrentTools, toToolDeclaration, type Message } from '@earendil-works/pi-ai';
-import { deferred, fixture, event, textMsg } from './helpers.js';
+import { deferred, fixture, event, normalizeQqInbound, textMsg } from './helpers.js';
 import { LifeRuntime } from '../src/runtime.js';
-import { normalizeEvent } from '../src/adapters/snowluma/index.js';
 import { textTokens, toModelMessages } from '../src/context.js';
 import { digest } from '../src/store.js';
 import type { ContextCheckpoint } from '../src/context.js';
@@ -66,7 +65,7 @@ test('new observations and restart append only changed runtime fields and action
       assert.deepEqual(context.messages.slice(0, prefix.length), prefix);
       const delta = updates(context.messages).at(-1);
       assert.equal(delta.format, 'delta'); assert.equal(delta.settings, undefined);
-      assert.equal(delta.adapters, undefined);
+      assert.equal(delta.apps, undefined);
       assert.deepEqual(delta.actualActions.upsert.map((action: any) => action.id), [second.id]);
       assert.ok(textTokens(JSON.stringify(delta)) < 1000);
       return answer('Continue');
@@ -123,7 +122,7 @@ test('obsolete identity checkpoints reset conversation while retaining full acti
     const messages = structuredClone(f.brain.agent.state.messages);
     const legacyInstructions = getCurrentSystemPrompt(toModelMessages(messages)).split('\nruntime_data format=')[0]!;
     const initialTools = f.tools.current().map(toToolDeclaration);
-    const identity = digest({ instructions: legacyInstructions, model: f.cfg.model, selfId: f.cfg.adapters[0]!.accountId, tools: initialTools });
+    const identity = digest({ instructions: legacyInstructions, model: f.cfg.model, selfId: f.cfg.apps.qq_main!.accountId, tools: initialTools });
     const snapshot = updates(toModelMessages(messages))[0]; delete snapshot.format;
     snapshot.actualActions = f.store.actions(10);
     for (const message of messages) {
@@ -153,7 +152,7 @@ test('heartbeats are persisted but never wake, steer, recall or trigger memory m
   try {
     runtime.start();
     for (let index = 0; index < 5; index++) {
-      const input = normalizeEvent({ self_id: 900, post_type: 'meta_event', meta_event_type: 'heartbeat', time: 100 + index, status: { online: true } }, f.cfg.adapters[0]!)!;
+      const input = normalizeQqInbound({ self_id: 900, post_type: 'meta_event', meta_event_type: 'heartbeat', time: 100 + index, status: { online: true } }, f.cfg.apps.qq_main!.accountId)!;
       const saved = f.store.receive(qqEvent(input, f.store))!;
       assert.equal(saved.status, 'processed'); assert.equal(f.store.event(saved.id)?.payload.status != null, true);
       await runtime.tick(); await runtime.idle();

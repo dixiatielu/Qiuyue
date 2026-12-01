@@ -1,14 +1,12 @@
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Type } from 'typebox';
 import { fauxAssistantMessage as answer } from '@earendil-works/pi-ai';
 import { builtinSystemPrompt, checkSystemPrompt, systemInstructions } from '../src/prompts.js';
-import { scopePlugin } from '../src/adapters/scope.js';
-import { PluginHost, type LifePlugin } from '../src/plugins.js';
-import { createPlugins } from '../src/plugins/index.js';
+import { AppHost } from '../src/app-host.js';
+import { defineApp } from '../src/app-sdk.js';
 import { Store } from '../src/store.js';
-import { config, event, fixture } from './helpers.js';
+import { config, createPlugins, event, fixture, makeTestAppInstance } from './helpers.js';
 
 test('activity instructions are literal additions to built-in and custom templates', () => {
   const cfg = config();
@@ -26,13 +24,24 @@ test('activity instructions are literal additions to built-in and custom templat
 });
 
 test('ordinary thoughts receive activity guidance, life wakes add state without repeating it, and unavailable activities disappear', async () => {
-  let available = true, enabled = true;
+  let available = true;
   const instructions = 'Reading-room instructions: follow whatever book catches your interest.';
-  const f = fixture(undefined, undefined, undefined, () => [{
-    id: 'reading-room', enabled: () => enabled,
-    tools: runtime => [{ ...runtime.jsonTool('read_book', 'Read a book', Type.Object({}), () => ({})), available: () => available }],
-    activities: [{ activity: 'Read a book', tools: ['read_book', 'missing_tool'], instructions }],
-  }]);
+  const readingRoom = defineApp({
+    id: 'reading-room',
+    apiVersion: 3,
+    setup(ctx) {
+      ctx.tool({
+        name: 'read_book',
+        description: 'Read a book',
+        readOnly: true,
+        parameters: { type: 'object', properties: {} },
+        available: () => available,
+        execute: () => ({}),
+      });
+      ctx.activity({ activity: 'Read a book', tools: ['read_book', 'missing_tool'], instructions });
+    },
+  });
+  const f = fixture(undefined, undefined, undefined, () => [readingRoom]);
   try {
     assert.deepEqual(f.brain.activityPrompts().find(item => item.plugin === 'reading-room')?.tools, ['read_book']);
     f.faux.setResponses([context => {
@@ -55,18 +64,33 @@ test('ordinary thoughts receive activity guidance, life wakes add state without 
     assert.ok(!f.brain.agent.state.systemPrompt.includes(instructions));
     assert.ok(!f.plugins.activities([], new Set(f.tools.current().map(tool => tool.name))).some(item => item.activity === 'Read a book'));
     available = true; f.brain.refreshTools();
-    enabled = false; f.brain.refreshTools();
+    await f.plugins.get('reading-room')!.stop();
+    f.brain.refreshTools();
     assert.ok(!f.brain.agent.state.systemPrompt.includes(instructions));
   } finally { f.store.close(); }
 });
 
 test('activity guidance names the correct adapter account and filters its unavailable tools', () => {
-  const plugin: LifePlugin = { id: 'reading', tools: () => [], activities: [{ activity: 'Read a book', tools: ['read_book', 'save_book'], instructions: 'Use read_book when curious.' }] };
-  const actions = ['read_book', 'save_book'].map(name => ({ name, inputSchema: Type.Object({}), readOnly: true, invariants: [] }));
-  const adapter = { execute: async () => ({}) };
-  const host = new PluginHost([scopePlugin(plugin, 'first', actions, adapter), scopePlugin(plugin, 'second', actions, adapter)]);
-  const prompts = host.activityPrompts(new Set(['second__read_book']));
-  assert.deepEqual(prompts, [{ plugin: 'second-reading', activity: 'Read a book', tools: ['second__read_book'], instructions: 'Use second__read_book when curious.' }]);
+  const store = new Store(':memory:');
+  try {
+    const readingApp = defineApp({
+      id: 'reading',
+      apiVersion: 3,
+      traits: { multiInstance: true, account: { platform: 'books', required: true } },
+      setup(ctx) {
+        ctx.tool({ name: 'read_book', description: 'Read', readOnly: true, parameters: { type: 'object', properties: {} }, execute: () => ({}) });
+        ctx.tool({ name: 'save_book', description: 'Save', parameters: { type: 'object', properties: {} }, execute: () => ({}) });
+        ctx.activity({ activity: 'Read a book', tools: ['read_book', 'save_book'], instructions: `Use ${ctx.instanceId}__read_book when curious.` });
+      },
+    });
+    const host = new AppHost();
+    host.install([
+      makeTestAppInstance(readingApp, { instanceId: 'first', account: { platform: 'books', accountId: '1' }, store, host }),
+      makeTestAppInstance(readingApp, { instanceId: 'second', account: { platform: 'books', accountId: '2' }, store, host }),
+    ]);
+    const prompts = host.activityPrompts(new Set(['second__read_book']));
+    assert.deepEqual(prompts, [{ plugin: 'second', activity: 'Read a book', tools: ['second__read_book'], instructions: 'Use second__read_book when curious.' }]);
+  } finally { store.close(); }
 });
 
 test('built-in system prompt and example persona preserve prompt markers and render cleanly', () => {
@@ -90,29 +114,34 @@ test('built-in system prompt and example persona preserve prompt markers and ren
   assert.ok(!builtinSystemPrompt.includes('Telegram upload objects'));
 });
 
-test('adapter platform notes are injected dynamically, deduplicated, and kept literal', () => {
+test('adapter platform notes are injected dynamically, deduplicated, and kept literal', async () => {
   const store = new Store(':memory:');
   try {
     const qqOnly = config();
-    const qqHost = createPlugins(qqOnly, store, undefined, () => undefined, () => ({ execute: async () => ({}) }));
+    const qqHost = createPlugins(qqOnly, store, { execute: async () => ({}) }, undefined, () => undefined);
     assert.ok(qqHost.platformNotes().some(note => note.includes('SnowLuma')));
     assert.ok(!qqHost.platformNotes().some(note => note.includes('Telegram')));
 
     const tgOnly = config();
-    tgOnly.adapters = [{
-      id: 'tg_main', driver: 'telegram', accountId: '42', url: 'https://api.telegram.org',
-      tokenEnv: 'TG_TOKEN', groups: [], tools: { allow: '*', deny: [] }, maxStreamBytes: 10_000_000, maxFileBytes: 50_000_000, receive: 'polling',
-    }];
-    const tgHost = createPlugins(tgOnly, store, undefined, () => undefined);
+    tgOnly.apps.qq_main!.enabled = false;
+    tgOnly.apps.telegram_main!.enabled = true;
+    tgOnly.apps.telegram_main!.accountId = '42';
+    const tgHost = createPlugins(tgOnly, store, undefined, undefined, () => '42:test');
     assert.ok(tgHost.platformNotes().some(note => note.includes('Telegram')));
     assert.ok(!tgHost.platformNotes().some(note => note.includes('SnowLuma')));
 
     // Deduplication and literal rendering (no {{persona}} expansion inside platform notes).
-    const host = new PluginHost([
-      { id: 'a', tools: () => [], promptNotes: ['Note for {{persona}}.', 'Shared note.'] },
-      { id: 'b', tools: () => [], promptNotes: ['Shared note.'] },
-      { id: 'c', enabled: () => false, tools: () => [], promptNotes: ['Disabled note.'] },
-    ]);
+    const host = new AppHost();
+    const noteApp = (id: string, notes: string[]) => defineApp({
+      id,
+      apiVersion: 3,
+      setup(ctx) { for (const note of notes) ctx.promptNote(note); },
+    });
+    const instA = makeTestAppInstance(noteApp('a', ['Note for {{persona}}.', 'Shared note.']), { store, host });
+    const instB = makeTestAppInstance(noteApp('b', ['Shared note.']), { store, host });
+    const instC = makeTestAppInstance(noteApp('c', ['Disabled note.']), { store, host });
+    await instC.stop();
+    host.install([instA, instB, instC]);
     assert.deepEqual(host.platformNotes(), ['Note for {{persona}}.', 'Shared note.']);
     const rendered = systemInstructions(qqOnly, [], [], host.platformNotes());
     assert.ok(rendered.includes('## Platform Notes'));

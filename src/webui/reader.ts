@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { alive } from './process.js';
 import { developmentKinds, isDevelopment, type Memory, type MemoryKind } from '../domain.js';
 import type { Config } from '../config.js';
-import { DrawingLibrary, type DrawingQuery } from '../plugins/gallery-store.js';
+import { DrawingLibrary, type DrawingQuery } from '../apps/gallery/store.js';
 import {
   readConversationName,
   readDaemonActivity,

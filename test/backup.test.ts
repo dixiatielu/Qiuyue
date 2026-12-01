@@ -43,7 +43,13 @@ function setupWorkspace() {
     credentialsFile,
     database: 'data/life.sqlite',
     socket: 'data/control.sock',
-    drawing: { ...base.drawing, dir: 'data/drawings' },
+    apps: {
+      ...base.apps,
+      drawing: {
+        ...base.apps.drawing,
+        settings: { ...base.apps.drawing.settings, dir: 'data/drawings' },
+      },
+    },
   }));
   const cfg = loadConfig(configPath);
   return { dir, configPath, cfg };

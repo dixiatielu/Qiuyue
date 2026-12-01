@@ -6,7 +6,7 @@ import type { EnvironmentEvent } from './domain.js';
 import { actionSummary } from './runtime-context.js';
 import { ChatRecord } from './record.js';
 import type { SemanticRecall } from './recall.js';
-import { PluginHost, type PluginTool } from './plugins.js';
+import { AppHost, type PluginTool } from './app-host.js';
 import { ensureCurrent, jsonResult, kindModality, stillLabel, ToolRuntime, watchEventMedia, watchedLabel, watchVideoStills, type ThoughtContext } from './tool-runtime.js';
 import { mediaCarriage } from './model-config.js';
 import type { Api, Model } from '@earendil-works/pi-ai';
@@ -35,7 +35,7 @@ export interface ToolSet {
   only(keep: (tool: AgentTool) => boolean, owner: ModelOwner): ToolSet;
   /** Name the model the thinking process holding these tools uses, so that media it cannot take is not fetched for it (ADR-0029). */
   perceiveWith(model: Pick<Model<Api>, 'api' | 'input'>): void;
-  readonly plugins: PluginHost;
+  readonly plugins: AppHost;
 }
 /** A review reads what happened and keeps what it learns, and schedules a commitment it finds still owed; it sends nothing, and activity and life plans stay with the conversations (ADR-0012). */
 const reviewTools = new Set(['read_chat_record', 'read_context', 'read_event', 'view_event_image', 'view_event_media', 'recall', 'inspect_actions', 'remember', 'retire_memory', 'schedule_activity', FIND_TOOLS]);
@@ -49,7 +49,7 @@ export function forReview(tools: ToolSet): ToolSet {
   return tools.only(tool => reviewTools.has(tool.name) || tools.plugins.reviewAllowed(tool.name), 'review');
 }
 
-export function createTools(config: Config, store: Store, context: () => ThoughtContext, recall?: SemanticRecall, plugins: PluginHost = new PluginHost([])): ToolSet {
+export function createTools(config: Config, store: Store, context: () => ThoughtContext, recall?: SemanticRecall, plugins: AppHost = new AppHost([])): ToolSet {
   /** What bounds her own writes; operator corrections pass none. */
   const limits = { ...config.development, experienceChars: config.memory.experienceChars };
   const runtime = new ToolRuntime(config, store, context, plugins);
@@ -277,7 +277,7 @@ export function createTools(config: Config, store: Store, context: () => Thought
     return {
       plugins, current: all,
       declared: () => { const tools = all(); const waiting = deferrable(tools); return tools.filter(item => !waiting.has(item.name) || loaded.has(item.name)); },
-      deferred: () => { const tools = all(); const waiting = deferrable(tools); return tools.filter(item => waiting.has(item.name)).map(item => ({ name: item.name, summary: item.description.split('\n', 1)[0]!.slice(0, 120) })); },
+      deferred: () => { const tools = all(); const waiting = deferrable(tools); return tools.filter(item => waiting.has(item.name)).map(item => ({ name: item.name, summary: item.description.split('\n', 1)[0]!.replace(/^\[[^\]]+\]\s+/, '').slice(0, 120) })); },
       loading: {
         enabled, add,
         restore: declared => { const waiting = deferrable(all()); loaded.clear(); for (const name of declared) if (waiting.has(name)) loaded.add(name); },

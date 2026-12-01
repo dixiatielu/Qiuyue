@@ -14,7 +14,7 @@ import { inspectHealth } from './health.js';
 export interface ControlRequest { args: string[]; yes?: boolean; cursor?: DisplayCursor }
 export interface ControlContext { config?: Config; configPath?: string }
 /** The management commands the daemon, or the store without one, answers. */
-export const controlCommands = ['status', 'logs', 'pause', 'resume', 'life', 'memory', 'person', 'plugins', 'backup', 'health'];
+export const controlCommands = ['status', 'logs', 'pause', 'resume', 'life', 'memory', 'person', 'apps', 'backup', 'health'];
 export type ControlServer = Server & { closeClients(): void };
 
 function parseBackupArgs(args: string[]): { out?: string; keep?: number } {
@@ -38,11 +38,11 @@ function parseBackupArgs(args: string[]): { out?: string; keep?: number } {
   return { ...(out !== undefined ? { out } : {}), ...(keep !== undefined ? { keep } : {}) };
 }
 
-export function handleControl(store: Store, request: ControlRequest, runtime?: LifeRuntime, plugins?: { request(args: string[]): unknown }, context?: ControlContext): unknown {
+export function handleControl(store: Store, request: ControlRequest, runtime?: LifeRuntime, apps?: { request(args: string[]): unknown }, context?: ControlContext): unknown {
   const [command, sub, ...rest] = request.args;
-  if (command === 'plugins') {
-    if (!plugins) throw new Error('Plugin management requires a running daemon with plugin reload support.');
-    return plugins.request(request.args.slice(1));
+  if (command === 'apps') {
+    if (!apps) throw new Error('App management requires a running daemon with AppManager support.');
+    return apps.request(request.args.slice(1));
   }
   if (command === 'status') return store.status(context?.config?.timeZone);
   if (command === 'logs') return store.logs();
@@ -171,6 +171,7 @@ export async function serveControl(path: string, handler: (request: ControlReque
           return;
         }
         if (request.args[0] === 'backup') socket.setTimeout(60_000);
+        else if (request.args[0] === 'apps' && request.args[1] === 'reload') socket.setTimeout(910_000);
         Promise.resolve(handler(request)).then(
           result => socket.end(JSON.stringify({ ok: true, result }) + '\n'),
           error => socket.end(JSON.stringify({ ok: false, error: errorText(error) }) + '\n'),
@@ -196,7 +197,12 @@ export async function requestControl(config: Config, request: ControlRequest, co
 export function callControl(path: string, request: ControlRequest): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const socket = createConnection(path); let output = '';
-    socket.setTimeout(request.args[0] === 'backup' ? 60_000 : 6000, () => socket.destroy(new Error('Management request timed out.')));
+    const timeoutMs = request.args[0] === 'apps' && request.args[1] === 'reload'
+      ? 910_000
+      : request.args[0] === 'backup'
+        ? 60_000
+        : 6000;
+    socket.setTimeout(timeoutMs, () => socket.destroy(new Error('Management request timed out.')));
     socket.on('connect', () => socket.write(JSON.stringify(request) + '\n'));
     socket.on('error', reject);
     socket.on('data', chunk => { output += chunk; });
