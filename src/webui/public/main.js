@@ -3,23 +3,49 @@ import { api, Badge, html, setLang, t, Toasts, useEffect, useState } from './lib
 import { Appearance } from './appearance.js';
 import { Icon } from './icons.js';
 import { Overview } from './pages/overview.js';
-import { ConfigPage } from './pages/config.js';
-import { PluginsPage } from './pages/plugins.js';
-import { PersonaPage } from './pages/persona.js';
-import { PromptPage } from './pages/prompt.js';
-import { ModelsPage } from './pages/models.js';
+import { MemoriesPage } from './pages/memories.js';
 import { GalleryPage } from './pages/gallery.js';
+import { PersonaPage } from './pages/persona.js';
+import { AnalyticsPage } from './pages/analytics.js';
+import { WorkbenchPage } from './pages/workbench.js';
+import { ModelsPage } from './pages/models.js';
+import { PluginsPage } from './pages/plugins.js';
+import { ConfigPage } from './pages/config.js';
 
-const pages = () => [
-  ['overview', t('Overview', '状态总览'), Overview],
-  ['gallery', t('Gallery', '作品库'), GalleryPage],
-  ['config', t('Configuration', '运行配置'), ConfigPage],
-  ['plugins', t('Capabilities', '能力与插件'), PluginsPage],
-  ['persona', t('Persona & growth', '人格与成长'), PersonaPage],
-  ['prompt', t('System prompt', '系统提示词'), PromptPage],
-  ['models', t('Models & connections', '模型与连接'), ModelsPage],
+const navGroups = () => [
+  {
+    label: t('LIFE & OBSERVATION', '日常与观察'),
+    items: [
+      ['overview', t('Overview & live', '总览与动态'), Overview],
+      ['memories', t('Memories & people', '记忆与人物'), MemoriesPage],
+      ['gallery', t('Gallery', '作品画廊'), GalleryPage],
+    ],
+  },
+  {
+    label: t('IDENTITY & INSIGHT', '人格与分析'),
+    items: [
+      ['persona', t('Persona & prompt', '人格与提示词'), PersonaPage],
+      ['analytics', t('Cost & cache', '用量与缓存'), AnalyticsPage],
+      ['workbench', t('Eval & health', '评测与诊断'), WorkbenchPage],
+    ],
+  },
+  {
+    label: t('SYSTEM', '系统与设定'),
+    items: [
+      ['models', t('Models & keys', '模型与凭据'), ModelsPage],
+      ['plugins', t('Capabilities', '能力与插件'), PluginsPage],
+      ['config', t('Configuration', '运行配置'), ConfigPage],
+    ],
+  },
 ];
-const route = () => location.hash.replace(/^#\/?/, '').split('/')[0] || 'overview';
+
+function parseRoute() {
+  const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
+  const head = parts[0] || 'overview';
+  // Backwards-compatible alias for bookmarks pointing at #/prompt.
+  if (head === 'prompt') return { id: 'persona', subtab: 'prompt' };
+  return { id: head, subtab: parts[1] || '' };
+}
 
 /** The overview, polled, and the daemon's live view, pushed: every page reads both. */
 function useLive() {
@@ -45,10 +71,16 @@ function useLive() {
 }
 
 function App({ initial }) {
-  const [page, setPage] = useState(route());
+  const [route, setRoute] = useState(parseRoute);
   const [overview, setOverview] = useState(initial);
   const live = useLive();
-  useEffect(() => { const change = () => setPage(route()); addEventListener('hashchange', change); return () => removeEventListener('hashchange', change); }, []);
+
+  useEffect(() => {
+    const change = () => setRoute(parseRoute());
+    addEventListener('hashchange', change);
+    return () => removeEventListener('hashchange', change);
+  }, []);
+
   const refresh = () => api('/api/overview').then(setOverview, () => {});
   // A tab nobody is looking at asks nothing; it catches up when it is shown again.
   useEffect(() => {
@@ -57,32 +89,65 @@ function App({ initial }) {
     document.addEventListener('visibilitychange', shown);
     return () => { clearInterval(timer); document.removeEventListener('visibilitychange', shown); };
   }, []);
-  const entry = pages().find(([id]) => id === page) ?? pages()[0];
-  const Page = entry[2];
+
+  const groups = navGroups();
+  const flat = groups.flatMap(g => g.items.map(item => ({ group: g.label, id: item[0], label: item[1], Page: item[2] })));
+  const current = flat.find(item => item.id === route.id) ?? flat[0];
+  const Page = current.Page;
   const daemon = overview.daemon;
+  const paused = live.status?.paused ?? overview.status?.paused;
   const pending = daemon.running && daemon.changed.length > 0;
+
   return html`<div class="shell">
     <aside class="side">
-      <a class="brand" href="#/overview"><span class="brand-moon" aria-hidden="true"></span><span>${t('Qiuyue', '洛秋月')}<small>A CONTINUING LIFE</small></span></a>
+      <a class="brand" href="#/overview">
+        <span class="brand-moon" aria-hidden="true"></span>
+        <span>${t('Qiuyue', '洛秋月')}<small>QUIET MOON WORKBENCH</small></span>
+      </a>
       <nav aria-label=${t('Main navigation', '主导航')}>
-        ${pages().map(([id, label], index) => html`<${Fragment} key=${id}>
-          ${index === 0 || id === 'config' ? html`<div class="nav-label">${index === 0 ? t('DAY TO DAY', '日常与观察') : t('SETTINGS', '设定与管理')}</div>` : null}
-          <a href=${`#/${id}`} class=${id === entry[0] ? 'active' : ''} aria-current=${id === entry[0] ? 'page' : undefined}><${Icon} name=${id} />${label}</a>
+        ${groups.map(group => html`<${Fragment} key=${group.label}>
+          <div class="nav-label">${group.label}</div>
+          ${group.items.map(([id, label]) => html`
+            <a key=${id} href=${`#/${id}`} class=${id === current.id ? 'active' : ''} aria-current=${id === current.id ? 'page' : undefined}>
+              <${Icon} name=${id} /><span>${label}</span>
+            </a>`)}
         <//>`)}
       </nav>
       <div class="side-foot">
-        <div class="row"><span class=${`dot ${daemon.running ? (live.connected ? 'ok' : 'warn') : 'bad'}`}></span>${daemon.running ? t('Service running', '服务运行中') : t('Service stopped', '服务未运行')}</div>
-        <span class="side-muted">${live.connected ? t('Live updates connected', '实时动态已连接') : t('Live updates disconnected', '实时动态未连接')}</span>
-        ${pending ? html`<a href="#/overview"><${Badge} kind="warn">${t('Restart needed', '待重启')}<//></a>` : null}
-        ${!overview.config.valid ? html`<a href="#/config"><${Badge} kind="bad">${t('Config invalid', '配置无效')}<//></a>` : null}
-        <div class="operator"><span class="operator-mark">Q</span><span>${t('Operator space', '管理者空间')}<small>${t('Digital life management', '数字生命管理')}</small></span></div>
+        <div class="side-status-card">
+          <div class="row">
+            <span class=${`dot ${daemon.running ? (paused ? 'warn' : live.connected ? 'ok' : 'warn') : 'bad'}`}></span>
+            <strong>${!daemon.running ? t('Daemon stopped', '服务未运行') : paused ? t('Paused', '思考已暂停') : t('Daemon running', '服务运行中')}</strong>
+          </div>
+          <span class="side-muted">${live.connected ? t('Live telemetry connected', '实时动态流已连接') : t('Read-only database view', '数据库只读视图可用')}</span>
+          ${pending || !overview.config.valid ? html`<div class="row wrap" style="margin-top:6px">
+            ${pending ? html`<a href="#/overview"><${Badge} kind="warn">${t('Restart needed', '待重启')}<//></a>` : null}
+            ${!overview.config.valid ? html`<a href="#/config"><${Badge} kind="bad">${t('Config invalid', '配置无效')}<//></a>` : null}
+          </div>` : null}
+        </div>
       </div>
     </aside>
+
     <div class="workspace">
-      <header class="topbar"><div class="breadcrumb"><span>${t('Qiuyue’s space', '秋月的管理空间')}</span><span>/</span><strong>${entry[1]}</strong></div>
-        <div class="row wrap"><${Badge} kind=${live.connected ? 'ok' : 'warn'}>${live.connected ? t('Live', '实时连接') : t('Disconnected', '连接中断')}<//><${Appearance} /></div>
+      <header class="topbar">
+        <div class="breadcrumb">
+          <span class="crumb-root">${t('Qiuyue', '洛秋月')}</span>
+          <span class="crumb-sep">/</span>
+          <span class="crumb-group">${current.group}</span>
+          <span class="crumb-sep">/</span>
+          <strong>${current.label}</strong>
+        </div>
+        <div class="row wrap topbar-right">
+          <${Badge} kind=${!daemon.running ? 'bad' : paused ? 'warn' : live.connected ? 'ok' : 'warn'}>
+            <span class=${`dot ${!daemon.running ? 'bad' : paused ? 'warn' : live.connected ? 'ok' : 'warn'}`}></span>
+            ${!daemon.running ? t('Offline', '离线') : paused ? t('Paused', '已暂停') : live.connected ? t('Live', '实时') : t('Reconnecting', '重连中')}
+          <//>
+          <${Appearance} />
+        </div>
       </header>
-      <main class="content"><${Page} overview=${overview} live=${live} refresh=${refresh} /></main>
+      <main class="content">
+        <${Page} overview=${overview} live=${live} refresh=${refresh} subtab=${route.subtab} />
+      </main>
     </div>
     <${Toasts} />
   </div>`;
@@ -91,6 +156,6 @@ function App({ initial }) {
 const root = document.getElementById('app');
 api('/api/overview').then(initial => {
   setLang(initial.lang);
-  document.title = t('Qiuyue management', '秋月管理');
+  document.title = t('Qiuyue · Operator Workbench', '洛秋月 · 运营工作台');
   render(html`<${App} initial=${initial} />`, root);
 }, error => { root.textContent = error.message; });

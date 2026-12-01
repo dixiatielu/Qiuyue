@@ -101,7 +101,10 @@ export function ConfigPage() {
   if (!form.state.data) return html`<${Loading} state=${form.state} />`;
   const all = sections();
   return html`
-    <${PageHeader} title=${t('Configuration', '运行配置')} eyebrow="CONFIGURATION" description=${t('Connections, daily rhythm and operating limits.', '把连接、生活节奏与运行边界，整理在一起。')} />
+    <${PageHeader} title=${t('Configuration', '运行配置')} eyebrow="CONFIGURATION" description=${t('Connections, daily rhythm, memory budgets, and operating limits.', '把连接、生活节奏、记忆容量与运行边界整理在一起。')}>
+      <a class="button ghost" href="#/plugins">${t('Capabilities ↗', '能力与插件 ↗')}</a>
+      <a class="button ghost" href="#/models">${t('Models & keys ↗', '模型与凭据 ↗')}</a>
+    <//>
     ${form.error ? html`<p class="note error">${t('The configuration on disk does not load: ', '磁盘上的配置无法加载：')}${form.error}</p>` : null}
     <p class="muted small">${t('Saved changes take effect when the daemon restarts. Grey values are defaults; ↺ goes back to one.', '保存后在常驻进程重启时生效。灰色的值是默认值，↺ 恢复默认。')}
       ${' '}${t('Models and endpoints are on the models page; plugins and QQ interface permissions on the plugins page.', '模型和各个端点在模型页；插件和 QQ 接口权限在插件页。')}</p>

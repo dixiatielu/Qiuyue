@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, webuiSettings, type Config } from '../config.js';
 import { modelReadiness, modelUse } from '../model.js';
 import { probeModel } from '../probe.js';
-import { evalModel } from '../eval.js';
+import { builtinEvalCases, evalModel } from '../eval.js';
 import { callControl } from '../control.js';
 import { errorText } from '../domain.js';
 import { adapterCatalog, configuredPluginIds, pluginIds } from '../plugins/index.js';
@@ -22,7 +22,8 @@ import { LiveMirror, ServiceJobs, alive, busyReasons, changedSince, processStart
 import { ConflictError, OperatorFiles, hash, historyKinds, type HistoryKind } from './files.js';
 import { inspectConfig } from './inspect.js';
 import { ProviderProfiles, catalog, remoteModels, testEmbedding, testModel, type ProviderProfile } from './providers.js';
-import { LifeReader } from './reader.js';
+import { LifeReader, type AnalyticsWindow } from './reader.js';
+import { EvalHistoryStore, PricingStore, ReplayDraftStore, toReplayCases } from './workbench.js';
 import { loginPage } from './login.js';
 import { drawingIdPattern, validateDrawingPatch, validateDrawingQuery, type DrawingQuery } from '../plugins/gallery-store.js';
 
@@ -68,6 +69,9 @@ export class WebUi {
   readonly mirror: LiveMirror;
   readonly jobs: ServiceJobs;
   readonly providers: ProviderProfiles;
+  readonly pricing: PricingStore;
+  readonly evalHistory: EvalHistoryStore;
+  readonly replayDrafts: ReplayDraftStore;
   private routes: { method: string; pattern: RegExp; handler: Handler }[] = [];
   private inspected?: { key: string; result: ReturnType<typeof inspectConfig> };
   private page?: { html: string; csp: string };
@@ -77,6 +81,9 @@ export class WebUi {
     this.mirror = new LiveMirror(paths.socket);
     this.jobs = new ServiceJobs(this.mirror, this.reader);
     this.providers = new ProviderProfiles(resolve(this.files.dataDir, 'providers.json'));
+    this.pricing = new PricingStore(resolve(this.files.dataDir, 'pricing.json'));
+    this.evalHistory = new EvalHistoryStore(resolve(this.files.dataDir, 'eval-history.json'));
+    this.replayDrafts = new ReplayDraftStore(resolve(this.files.dataDir, 'replay-drafts.json'));
     this.register();
   }
   static paths(configPath: string): Paths {
@@ -147,7 +154,15 @@ export class WebUi {
     });
     this.on('DELETE', '/api/service/job', () => this.jobs.cancel() ?? null);
     this.on('GET', '/api/logs', ({ url }) => ({ text: tail(this.paths.log, Math.min(Math.max(1, Number(url.searchParams.get('lines')) || 200), 2000)), trace: this.reader.trace(Math.min(Math.max(1, Number(url.searchParams.get('trace')) || 50), 500)) }));
-    this.on('GET', '/api/model-usage', () => this.reader.modelUsage());
+    this.on('GET', '/api/events/recent', ({ url }) => ({ items: this.reader.recentEvents(Math.min(Math.max(1, Number(url.searchParams.get('limit')) || 40), 150)) }));
+    this.on('GET', '/api/model-usage', ({ url }) => {
+      const rawWindow = url.searchParams.get('window');
+      const window: AnalyticsWindow = rawWindow === '7d' || rawWindow === '30d' ? rawWindow : '24h';
+      return this.reader.modelUsage(Date.now(), { window, pricing: this.pricing.read() });
+    });
+    this.on('GET', '/api/pricing', () => this.pricing.read());
+    this.on('PUT', '/api/pricing', ({ body }) => this.pricing.save(body));
+    this.on('GET', '/api/health', () => this.reader.health(this.current().config));
     this.on('POST', '/api/models/resolve', ({ body }) => {
       const config = this.files.check(body.raw);
       return { main: modelUse(config, 'main'), review: modelUse(config, 'review'), readiness: modelReadiness(config, this.files.credentials().get) };
@@ -244,13 +259,68 @@ export class WebUi {
     this.on('DELETE', '/api/gallery/:id', ({ params, body }) => this.manageDrawing('delete', decodeURIComponent(params[0]!), body));
 
     this.on('GET', '/api/development', () => this.reader.development());
-    this.on('GET', '/api/memory/:id', ({ params }) => this.reader.memory(decodeURIComponent(params[0]!)) ?? null);
+    this.on('GET', '/api/memories', ({ url }) => {
+      const activeRaw = url.searchParams.get('active');
+      const active = activeRaw === 'inactive' || activeRaw === 'all' ? activeRaw : 'active';
+      const fictionalRaw = url.searchParams.get('fictional');
+      const fictional = fictionalRaw === 'real' || fictionalRaw === 'fiction' ? fictionalRaw : 'all';
+      return this.reader.memories({
+        kind: url.searchParams.get('kind') ?? undefined,
+        scope: url.searchParams.get('scope') ?? undefined,
+        query: url.searchParams.get('query') ?? undefined,
+        active,
+        fictional,
+        limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : 40,
+        offset: url.searchParams.has('offset') ? Number(url.searchParams.get('offset')) : 0,
+      });
+    });
+    this.on('GET', '/api/diary', ({ url }) => this.reader.diary({
+      query: url.searchParams.get('query') ?? undefined,
+      includeFiction: url.searchParams.get('includeFiction') !== 'false',
+      includeHistorical: url.searchParams.get('includeHistorical') === 'true',
+      limit: url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : 30,
+      offset: url.searchParams.has('offset') ? Number(url.searchParams.get('offset')) : 0,
+    }));
+    this.on('GET', '/api/people', ({ url }) => {
+      const { config } = this.current();
+      return this.reader.people({
+        query: url.searchParams.get('query') ?? undefined,
+        personChars: config?.development.personChars,
+        scopeChars: config?.development.scopeChars,
+      });
+    });
+    this.on('GET', '/api/people/:ref', ({ params }) => {
+      const ref = decoded(params[0]!);
+      if (!ref) throw new HttpError(400, 'Invalid person reference.');
+      const { config } = this.current();
+      const detail = this.reader.personDetail(ref, {
+        personChars: config?.development.personChars,
+        scopeChars: config?.development.scopeChars,
+      });
+      if (!detail) throw new HttpError(404, 'Person not found.');
+      return detail;
+    });
+    this.on('GET', '/api/memory/:id', ({ params }) => {
+      const id = decoded(params[0]!);
+      if (!id) throw new HttpError(400, 'Invalid memory ID.');
+      return this.reader.memory(id) ?? null;
+    });
     this.on('POST', '/api/memory/:id/correct', ({ params, body }) => {
       if (typeof body.content !== 'string' || !body.content.trim()) throw new HttpError(400, 'Correction content is required.');
-      return this.control(['memory', 'correct', decodeURIComponent(params[0]!), body.content]);
+      const id = decoded(params[0]!);
+      if (!id) throw new HttpError(400, 'Invalid memory ID.');
+      return this.control(['memory', 'correct', id, body.content]);
     });
-    this.on('POST', '/api/memory/:id/retire', ({ params }) => this.control(['memory', 'retire', decodeURIComponent(params[0]!)]));
-    this.on('POST', '/api/memory/:id/forget', ({ params, body }) => this.control(['memory', 'forget', decodeURIComponent(params[0]!)], body.yes === true));
+    this.on('POST', '/api/memory/:id/retire', ({ params }) => {
+      const id = decoded(params[0]!);
+      if (!id) throw new HttpError(400, 'Invalid memory ID.');
+      return this.control(['memory', 'retire', id]);
+    });
+    this.on('POST', '/api/memory/:id/forget', ({ params, body }) => {
+      const id = decoded(params[0]!);
+      if (!id) throw new HttpError(400, 'Invalid memory ID.');
+      return this.control(['memory', 'forget', id], body.yes === true);
+    });
 
     this.on('GET', '/api/providers', () => ({ providers: this.providers.list(this.files.raw()) }));
     this.on('PUT', '/api/providers', ({ body }) => ({ providers: this.providers.save(body.providers) }));
@@ -264,6 +334,31 @@ export class WebUi {
         checkMidConvoTools: body.checkMidConvoTools !== false,
       });
     });
+    this.on('GET', '/api/eval/cases', () => ({
+      cases: builtinEvalCases.map(item => ({ id: item.id, category: item.category, description: item.description })),
+    }));
+    this.on('GET', '/api/eval/history', () => ({ entries: this.evalHistory.list() }));
+    this.on('DELETE', '/api/eval/history/:id', ({ params }) => {
+      const id = decoded(params[0]!);
+      if (!id) throw new HttpError(400, 'Invalid eval run ID.');
+      if (!this.evalHistory.remove(id)) throw new HttpError(404, 'Eval history entry not found.');
+      return { removed: true, runId: id };
+    });
+    this.on('POST', '/api/eval/run', async ({ body }) => {
+      const { config } = this.current();
+      if (!config) throw new HttpError(400, 'Fix configuration errors before running behavioral evaluation.');
+      const role = body.role === 'review' ? 'review' : 'main';
+      const caseIds = Array.isArray(body.caseIds) ? body.caseIds.map(String) : undefined;
+      const report = await evalModel({
+        config,
+        role,
+        ...(body.model ? { modelOverride: body.model } : {}),
+        credential: this.files.credentials().get,
+        ...(caseIds?.length ? { caseIds } : {}),
+      });
+      const entry = this.evalHistory.record(role, report, caseIds);
+      return { entry, report };
+    });
     this.on('POST', '/api/eval/model', ({ body }) => {
       const { config } = this.current();
       if (!config) throw new HttpError(400, 'Fix configuration errors before running behavioral evaluation.');
@@ -276,6 +371,23 @@ export class WebUi {
         credential: this.files.credentials().get,
         ...(caseIds?.length ? { caseIds } : {}),
       });
+    });
+
+    this.on('GET', '/api/replay-drafts', () => {
+      const drafts = this.replayDrafts.list();
+      return { drafts, exportCases: toReplayCases(drafts) };
+    });
+    this.on('POST', '/api/replay-drafts', ({ body }) => ({ draft: this.replayDrafts.save(body) }));
+    this.on('PUT', '/api/replay-drafts/:id', ({ params, body }) => {
+      const id = decoded(params[0]!);
+      if (!id) throw new HttpError(400, 'Invalid replay draft ID.');
+      return { draft: this.replayDrafts.save(body, id) };
+    });
+    this.on('DELETE', '/api/replay-drafts/:id', ({ params }) => {
+      const id = decoded(params[0]!);
+      if (!id) throw new HttpError(400, 'Invalid replay draft ID.');
+      if (!this.replayDrafts.remove(id)) throw new HttpError(404, 'Replay draft not found.');
+      return { removed: true, id };
     });
     this.on('POST', '/api/test/embedding', ({ body }) => {
       return testEmbedding({ enabled: true, apiKeyEnv: 'MODEL_API_KEY', threshold: 0.65, searchThreshold: 0.55, limit: 3, stickerThreshold: 0.65, stickerLimit: 3, timeoutMs: 15_000, selfNames: [], ...body.embedding }, this.files.credentials().get);
@@ -402,6 +514,13 @@ export class WebUi {
         if (origin && new URL(origin).host !== request.headers.host) throw new HttpError(403, 'Cross-site requests are refused.');
       }
       if (url.pathname === '/api/live' && method === 'GET') return this.live(request, response);
+      if (url.pathname === '/api/replay-drafts/export' && method === 'GET') {
+        const exported = toReplayCases(this.replayDrafts.list());
+        const headers: Record<string, string> = url.searchParams.get('download') === 'true'
+          ? { 'Content-Disposition': 'attachment; filename="replay-cases.json"' }
+          : {};
+        return send(response, 200, JSON.stringify(exported, null, 2) + '\n', 'application/json; charset=utf-8', headers);
+      }
       const drawingImage = /^\/api\/gallery\/([^/]+)\/image$/.exec(url.pathname);
       if (drawingImage && method === 'GET') {
         const id = decodeURIComponent(drawingImage[1]!);

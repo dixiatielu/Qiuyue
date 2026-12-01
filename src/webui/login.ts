@@ -25,7 +25,7 @@ export function loginPage(failed: boolean, tokenEnv: string) {
         <div class="login-scene-copy"><h2 id="login-scene-title">${ui('A familiar place.<br>A continuing life.', '与秋月的日常，<br>从这里继续。')}</h2>
           <p>${ui('Follow her days, shape her world,<br>and make room for what comes next.', '看看她的近况，调整生活的细节，<br>也为新的故事留一点空间。')}</p>
         </div>
-        <div class="login-scene-foot">${ui('Activity · Configuration · Persona · Models', '状态 · 配置 · 人格 · 模型')}</div>
+        <div class="login-scene-foot">${ui('Live · Memories · Analytics · Workbench · Models', '动态 · 记忆 · 分析 · 工作台 · 模型')}</div>
       </section>
       <section class="login-panel" aria-labelledby="login-title">
         <div class="eyebrow">WELCOME BACK</div>

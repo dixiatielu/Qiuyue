@@ -3,6 +3,7 @@ import { html } from 'htm/preact';
 export { html, useCallback, useEffect, useMemo, useRef, useState };
 
 let lang = 'en';
+export const getLang = () => lang;
 export const setLang = value => { lang = value; document.documentElement.lang = value === 'zh' ? 'zh-CN' : 'en'; };
 /** Every string in both languages, as the daemon's own ui() does. */
 export const t = (en, zh) => lang === 'zh' ? zh : en;
@@ -22,7 +23,7 @@ let toastSeq = 0;
 export function toast(text, kind = 'info') {
   const item = { id: ++toastSeq, text: String(text), kind };
   for (const listener of toastListeners) listener(items => [...items, item]);
-  setTimeout(() => { for (const listener of toastListeners) listener(items => items.filter(other => other.id !== item.id)); }, kind === 'error' ? 8000 : 3500);
+  setTimeout(() => { for (const listener of toastListeners) listener(items => items.filter(other => other.id !== item.id)); }, kind === 'error' ? 8000 : 3800);
 }
 export const failed = error => toast(error?.message ?? error, 'error');
 export function Toasts() {
@@ -39,9 +40,19 @@ export function time(ms, seconds = true) {
   const day = date.toDateString() === now.toDateString() ? '' : `${pad(date.getMonth() + 1)}-${pad(date.getDate())} `;
   return `${day}${pad(date.getHours())}:${pad(date.getMinutes())}${seconds ? `:${pad(date.getSeconds())}` : ''}`;
 }
+export function fullDate(ms) {
+  if (!ms) return '—';
+  const date = new Date(ms);
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+export function editorialDate(ms) {
+  if (!ms) return '—';
+  const date = new Date(ms);
+  return date.toLocaleDateString(t('en-US', 'zh-CN'), { year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' });
+}
 export function duration(ms) {
   if (ms == null || !Number.isFinite(ms)) return '—';
-  const s = Math.round(ms / 1000);
+  const s = Math.max(0, Math.round(ms / 1000));
   if (s < 60) return t(`${s}s`, `${s} 秒`);
   const m = Math.floor(s / 60);
   if (m < 60) return t(`${m}m ${s % 60}s`, `${m} 分 ${s % 60} 秒`);
@@ -51,6 +62,33 @@ export function duration(ms) {
 }
 export const ago = ms => ms ? t(`${duration(Date.now() - ms)} ago`, `${duration(Date.now() - ms)}前`) : '—';
 export const number = value => value == null ? '—' : Number(value).toLocaleString();
+export function compactNumber(value) {
+  if (value == null || !Number.isFinite(Number(value))) return '—';
+  const n = Number(value);
+  if (Math.abs(n) >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (Math.abs(n) >= 10_000) return `${(n / 1_000).toFixed(1)}K`;
+  if (Math.abs(n) >= 1_000) return `${(n / 1_000).toFixed(2)}K`;
+  return String(Math.round(n));
+}
+export function formatBytes(value) {
+  if (value == null || !Number.isFinite(Number(value))) return '—';
+  const n = Number(value);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(2)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+export function percent(value, digits = 1) {
+  if (value == null || !Number.isFinite(Number(value))) return '—';
+  return `${(Number(value) * 100).toFixed(digits)}%`;
+}
+export function money(value, currency = 'USD') {
+  if (value == null || !Number.isFinite(Number(value))) return '—';
+  const n = Number(value);
+  const symbol = currency === 'CNY' || currency === 'RMB' || currency === 'JPY' ? '¥' : currency === 'EUR' ? '€' : currency === 'GBP' ? '£' : currency === 'USD' ? '$' : `${currency} `;
+  const decimals = n === 0 ? 2 : n < 0.01 ? 4 : n < 1 ? 3 : 2;
+  return `${symbol}${n.toFixed(decimals)}`;
+}
 
 // --- paths in the configuration object ---
 export function getPath(object, path) { return path.split('.').reduce((value, key) => value == null ? undefined : value[key], object); }
@@ -65,12 +103,17 @@ export function setPath(object, path, value) {
 // --- data loading ---
 export function useAsync(load, deps = []) {
   const [state, setState] = useState({ loading: true });
+  const seq = useRef(0);
   const reload = useCallback(() => {
+    const id = ++seq.current;
     setState(previous => ({ ...previous, loading: true }));
-    return load().then(data => setState({ data }), error => setState({ error }));
+    return load().then(
+      data => { if (seq.current === id) setState({ data, loading: false }); },
+      error => { if (seq.current === id) setState({ error, loading: false }); },
+    );
   }, deps);
-  useEffect(() => { reload(); }, [reload]);
-  return { ...state, reload, set: data => setState({ data }) };
+  useEffect(() => { reload(); return () => { seq.current++; }; }, [reload]);
+  return { ...state, reload, set: data => setState({ data, loading: false }) };
 }
 
 // --- line diff ---
@@ -118,15 +161,31 @@ export function DiffView({ before, after, context = 3 }) {
 }
 
 // --- building blocks ---
-export function Card({ title, actions, children, class: extra = '' }) {
-  return html`<section class=${`card ${extra}`}>${title || actions ? html`<header class="card-head"><h2>${title}</h2><div class="row">${actions}</div></header>` : null}${children}</section>`;
+export function Card({ title, subtitle, actions, children, class: extra = '' }) {
+  return html`<section class=${`card ${extra}`.trim()}>${title || actions ? html`<header class="card-head"><div class="card-head-title"><h2>${title}</h2>${subtitle ? html`<div class="card-subtitle">${subtitle}</div>` : null}</div><div class="row">${actions}</div></header>` : null}${children}</section>`;
 }
 export function Toggle({ value, onChange, disabled, label, id }) {
   return html`<label class=${`switch ${disabled ? 'disabled' : ''}`}><input id=${id} type="checkbox" checked=${Boolean(value)} disabled=${disabled} onChange=${event => onChange(event.currentTarget.checked)} /><span class="slider"></span>${label ? html`<span>${label}</span>` : null}</label>`;
 }
-export function Badge({ kind = '', children }) { return html`<span class=${`badge ${kind}`}>${children}</span>`; }
+export function Badge({ kind = '', children }) { return html`<span class=${`badge ${kind}`.trim()}>${children}</span>`; }
 export function PageHeader({ title, eyebrow, description, children }) {
-  return html`<header class="page-head"><div><div class="eyebrow">${eyebrow}</div><h1>${title}</h1>${description ? html`<p class="page-description">${description}</p>` : null}</div><div class="row wrap">${children}</div></header>`;
+  return html`<header class="page-head"><div class="page-head-copy"><div class="eyebrow">${eyebrow}</div><h1>${title}</h1>${description ? html`<p class="page-description">${description}</p>` : null}</div><div class="row wrap page-head-actions">${children}</div></header>`;
+}
+export function StatTile({ label, value, sub, kind = '', badge, meter }) {
+  return html`<div class=${`stat ${kind}`.trim()}>
+    <div class="stat-top"><span class="stat-label">${label}</span>${badge ?? null}</div>
+    <div class="stat-value">${value}</div>
+    ${meter != null ? html`<div class="meter"><span style=${`width:${Math.round(Math.min(1, Math.max(0, meter)) * 100)}%`}></span></div>` : null}
+    ${sub ? html`<div class="stat-sub">${sub}</div>` : null}
+  </div>`;
+}
+export function EmptyState({ icon, title, description, action, compact = false }) {
+  return html`<div class=${`empty-box ${compact ? 'compact' : ''}`}>
+    ${icon ? html`<div class="empty-box-icon" aria-hidden="true">${icon}</div>` : null}
+    <h3>${title}</h3>
+    ${description ? html`<p>${description}</p>` : null}
+    ${action ? html`<div class="empty-box-action">${action}</div>` : null}
+  </div>`;
 }
 export function Modal({ title, onClose, children, footer, wide, class: extra = '' }) {
   const dialog = useRef(null);
@@ -148,7 +207,7 @@ export function Modal({ title, onClose, children, footer, wide, class: extra = '
     addEventListener('keydown', key);
     return () => { removeEventListener('keydown', key); document.body.style.overflow = overflow; if (previous?.isConnected) previous.focus(); };
   }, []);
-  return html`<div class=${`modal-back ${extra}`} onClick=${event => { if (event.target === event.currentTarget) onClose(); }}>
+  return html`<div class=${`modal-back ${extra}`.trim()} onClick=${event => { if (event.target === event.currentTarget) onClose(); }}>
     <div ref=${dialog} class=${`modal ${wide ? 'wide' : ''}`} role="dialog" aria-modal="true" aria-label=${title}>
       <header class="card-head"><h2>${title}</h2><button class="ghost icon" onClick=${onClose} aria-label=${t('Close', '关闭')}>✕</button></header>
       <div class="modal-body">${children}</div>
@@ -162,11 +221,11 @@ export function Tabs({ tabs, value, onChange }) {
     if (next < 0) return;
     event.preventDefault(); onChange(tabs[next][0]); event.currentTarget.children[next]?.focus();
   };
-  return html`<div class="tabs" role="tablist" aria-label=${t('Sections', '页面分区')} onKeyDown=${move}>${tabs.map(([id, label]) => html`<button key=${id} role="tab" tabIndex=${value === id ? 0 : -1} aria-selected=${value === id} class=${value === id ? 'active' : ''} onClick=${() => onChange(id)}>${label}</button>`)}</div>`;
+  return html`<div class="tabs" role="tablist" aria-label=${t('Sections', '页面分区')} onKeyDown=${move}>${tabs.map(([id, label, count]) => html`<button key=${id} role="tab" tabIndex=${value === id ? 0 : -1} aria-selected=${value === id} class=${value === id ? 'active' : ''} onClick=${() => onChange(id)}><span>${label}</span>${count !== undefined && count !== null ? html`<span class="tab-count">${count}</span>` : null}</button>`)}</div>`;
 }
 export function Loading({ state }) {
-  if (state.error) return html`<div class="card"><p class="error">${state.error.message}</p><button onClick=${state.reload}>${t('Retry', '重试')}</button></div>`;
-  return html`<div class="card muted">${t('Loading…', '加载中…')}</div>`;
+  if (state?.error) return html`<div class="card error-card"><div class="row between wrap"><p class="error" style="margin:0">${state.error.message}</p><button onClick=${state.reload}>${t('Retry', '重试')}</button></div></div>`;
+  return html`<div class="card skeleton-card" aria-busy="true"><div class="skeleton-line short"></div><div class="skeleton-line"></div><div class="skeleton-line med"></div></div>`;
 }
 /** What saving means for the working context: kept across the restart, or begun afresh (persona, prompt, model, tools, and account make up its identity). */
 export function ContextNote({ context }) {
@@ -258,7 +317,7 @@ export function SaveBar({ form, onSaved, savedMessage }) {
     finally { setBusy(false); }
   };
   return html`
-    ${form.dirty ? html`<div class="savebar"><span>${t('Unsaved changes to config.json', 'config.json 有未保存的修改')}</span>
+    ${form.dirty ? html`<div class="savebar"><span class="row"><span class="dot warn"></span><strong>${t('Unsaved changes to config.json', 'config.json 有未保存的修改')}</strong></span>
       <div class="row"><button class="ghost" onClick=${form.discard}>${t('Discard', '放弃')}</button><button class="primary" disabled=${busy} onClick=${open}>${t('Review and save…', '检查并保存…')}</button></div></div>` : null}
     ${review ? html`<${Modal} wide title=${t('Save config.json', '保存 config.json')} onClose=${() => setReview(null)}
       footer=${html`<button class="ghost" onClick=${() => setReview(null)}>${t('Cancel', '取消')}</button><button class="primary" disabled=${busy || !review.valid} onClick=${save}>${t('Save', '保存')}</button>`}>

@@ -1,19 +1,17 @@
-import { ago, api, Badge, Card, ContextNote, duration, failed, html, Loading, Modal, number, PageHeader, Tabs, t, time, toast, useAsync, useState } from '../lib.js';
-
+import { ago, api, Badge, Card, ContextNote, duration, failed, html, Modal, number, PageHeader, StatTile, Tabs, t, time, toast, useAsync, useState } from '../lib.js';
+import { Icon } from '../icons.js';
 import { ActivityFeed } from '../activity-feed.js';
+import { ReplayCaptureModal } from '../replay-capture.js';
 
 const reasonLabel = reason => ({ thinking: t('a thought is under way', '正在思考'), reviewing: t('a memory review is under way', '正在整理记忆（review）'), calling: t('a model call is starting', '正在发起模型调用'), unknown: t('her state could not be read', '暂时读不到她的状态') })[reason] ?? reason;
 const fileLabel = name => ({ config: 'config.json', persona: t('persona file', '人格文件'), prompt: t('system prompt file', '系统提示词文件'), credentials: t('credentials', '凭据文件') })[name] ?? name;
 
 function recentActions(actions, liveItems) {
   const live = new Map(liveItems.map(item => [item.id, item]));
-  return (actions ?? []).slice(0, 15).map(action => live.get(action.id) ?? ({
+  return (actions ?? []).slice(0, 12).map(action => live.get(action.id) ?? ({
     id: action.id, at: action.createdAt, type: 'action', actionKind: action.kind, title: action.kind,
     text: JSON.stringify(action.args), state: action.status, source: action.conversation,
   }));
-}
-function Stat({ label, value, sub, kind = '' }) {
-  return html`<div class=${`stat ${kind}`}><div class="stat-label">${label}</div><div class="stat-value">${value}</div>${sub ? html`<div class="stat-sub">${sub}</div>` : null}</div>`;
 }
 
 function ServiceControls({ overview, refresh }) {
@@ -25,7 +23,7 @@ function ServiceControls({ overview, refresh }) {
     try { await api('/api/service', { method: 'POST', body: { action, whenIdle } }); refresh(); }
     catch (error) { failed(error); }
   };
-  if (!overview.service) return html`<span class="muted small">${t('Set webui.service to start and stop the daemon here.', '设置 webui.service 后可在这里启停常驻进程。')}</span>`;
+  if (!overview.service) return html`<span class="muted small">${t('Set webui.service to manage systemd here.', '设置 webui.service 后可在此启停常驻进程。')}</span>`;
   return html`
     ${overview.daemon.running
       ? html`<button disabled=${waiting} onClick=${() => setConfirm('restart')}>${t('Restart…', '重启…')}</button><button class="ghost" disabled=${waiting} onClick=${() => setConfirm('stop')}>${t('Stop…', '停止…')}</button>`
@@ -40,7 +38,7 @@ function ServiceControls({ overview, refresh }) {
 }
 
 function JobNote({ job }) {
-  if (!job || ['done', 'cancelled'].includes(job.state) && Date.now() - job.startedAt > 120_000) return null;
+  if (!job || (['done', 'cancelled'].includes(job.state) && Date.now() - job.startedAt > 120_000)) return null;
   const action = job.action === 'restart' ? t('Restart', '重启') : t('Stop', '停止');
   if (job.state === 'waiting') return html`<p class="note">${action} ${t('waits for: ', '等待中：')}${job.waitingFor.map(reasonLabel).join('、') || t('checking', '检查中')} · ${t('gives up at', '截止')} ${time(job.deadline, false)}</p>`;
   if (job.state === 'running') return html`<p class="note">${action} ${t('in progress…', '执行中…')}</p>`;
@@ -52,29 +50,37 @@ function JobNote({ job }) {
 function Logs() {
   const [data, setData] = useState(null);
   const load = () => api('/api/logs?lines=300&trace=80').then(setData, failed);
-  return html`<${Card} title=${t('Logs', '运行日志')} actions=${html`<button class="ghost" onClick=${load}>${data ? t('Refresh', '刷新') : t('Load', '加载')}</button>`}>
+  return html`<${Card} title=${t('Runtime log & trace', '运行日志与 Trace')} actions=${html`<button class="ghost" onClick=${load}>${data ? t('Refresh', '刷新') : t('Load logs', '加载日志')}</button>`}>
     ${data ? html`<details open><summary>runtime.log</summary><pre class="log">${data.text || t('(empty)', '（空）')}</pre></details>
-      <details><summary>trace</summary><table class="table small"><tbody>${data.trace.map(row => html`<tr><td class="mono nowrap">${time(row.at)}</td><td class="mono">${row.kind}</td><td class="mono clip">${row.data}</td></tr>`)}</tbody></table></details>` : html`<p class="muted small">${t('Loads the end of runtime.log and the latest trace rows.', '加载 runtime.log 末尾和最新的 trace 记录。')}</p>`}
+      <details open><summary>trace (${data.trace.length})</summary><div class="table-wrap"><table class="table small"><thead><tr><th>${t('Time', '时间')}</th><th>${t('Kind', '类型')}</th><th>${t('Payload', '数据')}</th></tr></thead><tbody>${data.trace.map(row => html`<tr key=${row.id}><td class="mono nowrap">${time(row.at)}</td><td class="mono nowrap">${row.kind}</td><td class="mono clip">${row.data}</td></tr>`)}</tbody></table></div></details>`
+      : html`<p class="muted small">${t('Loads the tail of runtime.log and the latest SQLite trace rows on demand.', '按需读取 runtime.log 末尾以及最新的数据库 trace 记录。')}</p>`}
   <//>`;
 }
 
-function ModelUsage() {
-  const state = useAsync(() => api('/api/model-usage'));
-  if (!state.data) return html`<${Loading} state=${state} />`;
-  const data = state.data;
-  const purpose = row => row.purpose === 'compaction' ? row.owner === 'main' ? t('Primary compaction', '主思考压缩') : t('Review compaction', '复盘压缩') : row.owner === 'main' ? t('Primary thinking', '主思考') : t('Memory review', '记忆复盘');
-  const tokens = (row, key) => row.measuredCalls ? number(row[key]) : '—';
-  return html`<${Card} title=${t('Model usage · last 24 hours', '模型用量 · 最近 24 小时')} actions=${html`<button class="ghost" disabled=${state.loading} onClick=${state.reload}>${t('Refresh', '刷新')}</button>`}>
-    <p class="muted small">${t(`${number(data.total)} attempts; ${number(data.unclassified)} older attempts have no purpose recorded. Costs are unknown; token totals include only requests with reported usage.`, `${number(data.total)} 次尝试；其中 ${number(data.unclassified)} 次旧记录没有用途信息。费用未知；token 总量仅包含返回了用量的请求。`)}</p>
-    ${data.groups.length ? html`<div class="table-wrap"><table class="table small"><thead><tr>
-      <th>${t('Purpose / model', '用途 / 模型')}</th><th>${t('Attempts', '尝试')}</th><th>${t('Input (uncached)', '输入（未缓存）')}</th><th>${t('Cache read / write', '缓存读 / 写')}</th><th>${t('Output', '输出')}</th><th>${t('Cache hit', '缓存命中')}</th><th>${t('Unknown usage', '用量未知')}</th>
-    </tr></thead><tbody>${data.groups.map(row => {
-      const input = row.input + row.cacheRead + row.cacheWrite;
-      return html`<tr><td><strong>${purpose(row)}</strong><div class="mono">${row.provider}/${row.model}</div></td>
-        <td>${number(row.calls)}<div class="muted">${t(`${row.errors} failed · ${row.aborted} aborted · ${row.unfinished} unfinished`, `${row.errors} 失败 · ${row.aborted} 中止 · ${row.unfinished} 未结束`)}</div></td>
-        <td>${tokens(row, 'input')}</td><td>${tokens(row, 'cacheRead')} / ${tokens(row, 'cacheWrite')}</td><td>${tokens(row, 'output')}${row.reasoning === null ? null : html`<div class="muted">${t('Reported reasoning', '报告的推理量')}: ${number(row.reasoning)}</div>`}</td>
-        <td>${input ? `${(row.cacheRead / input * 100).toFixed(1)}%` : '—'}</td><td>${number(row.unknownUsage)}</td></tr>`;
-    })}</tbody></table></div>` : html`<p class="muted">${t('No requests with purpose information yet.', '尚无按用途记录的请求。')}</p>`}
+function StoredRecentEvents() {
+  const state = useAsync(() => api('/api/events/recent?limit=12'));
+  const [seed, setSeed] = useState(null);
+  const items = state.data?.items ?? [];
+  if (!items.length) return null;
+  return html`<${Card} title=${t('Recent recorded events', '近期已保存事件')} subtitle=${t('Read directly from life.sqlite so you can inspect recent context and save replay cases even offline.', '直接只读自 life.sqlite，离线时也可回顾并收藏为回放用例。')}
+    actions=${html`<a class="button ghost tiny" href="#/workbench/replay">${t('Replay drafts ↗', '回放样本集 ↗')}</a>`}>
+    <div class="compact-list">
+      ${items.slice(0, 6).map(ev => html`<div key=${ev.id} class="compact-list-item">
+        <div class="row between wrap">
+          <span class="row wrap small">
+            <strong>${ev.actorName ?? ev.kind}</strong>
+            ${ev.conversationName ? html`<span class="muted">${ev.conversationName}</span>` : null}
+            <span class="mono muted">${time(ev.at, false)}</span>
+          </span>
+          <button type="button" class="feed-replay-btn" onClick=${() => setSeed({
+            triggers: [ev.id], at: ev.at, query: ev.text.slice(0, 160),
+            preview: { sender: ev.actorName ?? ev.kind, conversation: ev.conversation, conversationName: ev.conversationName, text: ev.text, eventKind: ev.kind },
+          })}><${Icon} name="bookmark" />${t('Save as replay case', '存为回放用例')}</button>
+        </div>
+        <p class="small muted clamp" style="margin:5px 0 0">${ev.text}</p>
+      </div>`)}
+    </div>
+    ${seed ? html`<${ReplayCaptureModal} seed=${seed} onClose=${() => setSeed(null)} />` : null}
   <//>`;
 }
 
@@ -93,47 +99,80 @@ export function Overview({ overview, live, refresh }) {
   const ratio = display.contextTokens != null ? Math.min(1, display.contextTokens / (display.inputBudget || display.contextLimit || 1)) : 0;
   const busy = display.busy;
   const available = daemon.running && live.connected;
+  const totalMemories = Object.values(overview.counts ?? {}).reduce((a, b) => a + b, 0);
+
   return html`
-    <${PageHeader} title=${t('Overview', '状态总览')} eyebrow="OVERVIEW" description=${t('The present moment, and a life that continues.', '她的当下，以及正在继续的生活。')}>
-      <button disabled=${!available} onClick=${() => control([paused ? 'resume' : 'pause'])}>${paused ? t('Resume thinking', '恢复思考') : t('Pause thinking', '暂停思考')}</button>
+    <${PageHeader} title=${t('Overview & live', '状态总览与动态')} eyebrow="QUIET MOON · OBSERVATORY" description=${t('The present moment, her continuing state, and live observations.', '她的此刻、正在继续的生活，以及实时流动的观察与行动。')}>
+      <button class=${paused ? 'primary' : ''} disabled=${!available} onClick=${() => control([paused ? 'resume' : 'pause'])}>${paused ? t('Resume thinking', '恢复思考') : t('Pause thinking', '暂停思考')}</button>
       <${ServiceControls} overview=${overview} refresh=${refresh} />
     <//>
     ${!overview.config.valid ? html`<p class="note error">${t('The configuration does not load: ', '配置无法加载：')}${overview.config.error} — <a href="#/config">${t('fix it', '去修复')}</a></p>` : null}
     ${daemon.running && daemon.changed.length ? html`<div class="note warn"><div>${t('Changed since the daemon started: ', '常驻进程启动后修改过：')}${daemon.changed.map(fileLabel).join('、')}${t('. A restart puts them to use.', '。重启后生效。')}</div><${ContextNote} context=${overview.context} /></div>` : null}
     <${JobNote} job=${overview.job} />
-    <${Tabs} value=${tab} onChange=${setTab} tabs=${[['now', t('Now', '此刻')], ['timeline', t('Live', '实时动态')], ['usage', t('Model usage', '模型用量')], ['logs', t('Logs', '运行日志')]]} />
-    ${tab === 'usage' ? html`<${ModelUsage} />` : null}
+
+    <${Tabs} value=${tab} onChange=${setTab} tabs=${[
+      ['now', t('Now', '此刻')],
+      ['timeline', t('Live activity', '实时动态'), live.items.length || undefined],
+      ['logs', t('Logs & trace', '日志与追踪')],
+    ]} />
+
     <div hidden=${tab !== 'now'} class="stack">
-      <section class="activity-hero"><div class="hero-copy">
-        <${Badge} kind=${!daemon.running ? 'bad' : !live.connected ? 'warn' : paused ? 'warn' : 'info'}>${!daemon.running ? t('Service stopped', '服务未运行') : !live.connected ? t('Reconnecting', '正在重新连接') : paused ? t('Thinking paused', '思考已暂停') : display.phase ?? t('Running', '运行中')}<//>
-        <h2>${!daemon.running ? t('Waiting to start.', '等待下一次启动。') : !live.connected ? t('Waiting for live updates.', '等待实时状态恢复。') : display.activity || status.activity || t('No current activity recorded.', '暂无当前活动记录。')}</h2>
-        <p>${busy ? t(`Working for ${duration(Date.now() - busy.since)} · ${busy.requestCount ?? 0} requests · ${busy.completedTools ?? 0} tools`, `已进行 ${duration(Date.now() - busy.since)} · ${busy.requestCount ?? 0} 次请求 · ${busy.completedTools ?? 0} 次工具调用`) : overview.activity.reviewing ? t('Consolidating memories', '正在整理记忆') : t('No thought or memory review in progress.', '当前没有正在进行的思考或记忆整理。')}</p>
-        <div class="row wrap"><${Badge}>${lifeEnabled ? t('Autonomous life on', '自主生活已开启') : t('Autonomous life off', '自主生活已关闭')}<//>
-          <button class="link" disabled=${!available} onClick=${() => control(['life', lifeEnabled ? 'off' : 'on'])}>${lifeEnabled ? t('Turn off', '关闭') : t('Turn on', '开启')}</button>
-          ${paused ? html`<span class="muted small">${t('Environment events are still received and saved.', '环境事件仍会接收并保存。')}</span>` : null}
+      <section class="activity-hero">
+        <div class="hero-copy">
+          <div class="row wrap">
+            <${Badge} kind=${!daemon.running ? 'bad' : !live.connected ? 'warn' : paused ? 'warn' : 'ok'}>
+              ${!daemon.running ? t('Service stopped', '服务未运行') : !live.connected ? t('Reconnecting', '正在重新连接') : paused ? t('Thinking paused', '思考已暂停') : display.phase ?? t('Active', '运行中')}
+            <//>
+            <${Badge}>${lifeEnabled ? t('Autonomous life on', '自主生活已开启') : t('Autonomous life off', '自主生活已关闭')}<//>
+            <button class="link small" disabled=${!available} onClick=${() => control(['life', lifeEnabled ? 'off' : 'on'])}>${lifeEnabled ? t('Turn off', '关闭') : t('Turn on', '开启')}</button>
+          </div>
+          <h2>${!daemon.running ? t('Waiting for the next awakening.', '静候下一次启动。') : !live.connected ? t('Waiting for live telemetry.', '等待实时连接恢复。') : display.activity || status.activity || t('Quietly observing her surroundings.', '正安静地留意周围的动静。')}</h2>
+          <p>${busy
+            ? t(`Working for ${duration(Date.now() - busy.since)} · ${busy.requestCount ?? 0} requests · ${busy.completedTools ?? 0} tools`, `已进行 ${duration(Date.now() - busy.since)} · ${busy.requestCount ?? 0} 次请求 · ${busy.completedTools ?? 0} 次工具调用`)
+            : overview.activity.reviewing
+              ? t('Consolidating recent experiences in background memory review.', '后台记忆复盘正在整理最近的经历。')
+              : paused
+                ? t('Thinking and automatic wakes are paused; incoming environment events continue to be saved.', '思考与自动唤醒已暂停；收到的环境事件仍会持续记录。')
+                : t('No thought or memory review is currently in flight.', '当前没有正在进行的思考或记忆整理。')}</p>
+          <div class="hero-shortcuts">
+            <a href="#/memories/diary"><${Icon} name="diary" />${t('Diary timeline', '翻阅日记')}</a>
+            <a href="#/memories/people"><${Icon} name="people" />${t('People & impressions', '人物图鉴')}</a>
+            <a href="#/analytics"><${Icon} name="analytics" />${t('Cost & cache trends', '用量与缓存')}</a>
+            <a href="#/workbench/health"><${Icon} name="health" />${t('Health check', '健康诊断')}</a>
+          </div>
         </div>
-      </div><div class="hero-orbit" aria-hidden="true"></div><div class="hero-moon" aria-hidden="true"></div></section>
+        <div class="hero-orbit" aria-hidden="true"></div>
+        <div class="hero-moon" aria-hidden="true"></div>
+      </section>
+
       <div class="stats">
-        <${Stat} label=${t('Model calls today', '今日模型调用')} value=${number(display.modelCallsToday ?? status.modelCallsToday)} />
-        <${Stat} label=${t('Actions this hour', '本小时行动')} value=${number(display.actionsThisHour ?? status.actionsThisHour)} />
-        <${Stat} label=${t('Pending events', '待处理事件')} value=${number(display.pendingEvents ?? status.pendingEvents)} />
-        <${Stat} label=${t('Working context', '工作上下文')} value=${context} sub=${html`<div class="meter"><span style=${`width:${Math.round(ratio * 100)}%`}></span></div>`} />
+        <${StatTile} label=${t('Model calls today', '今日模型调用')} value=${number(display.modelCallsToday ?? status.modelCallsToday)} sub=${html`<a class="small" href="#/analytics">${t('Open analytics ↗', '查看用量分析 ↗')}</a>`} />
+        <${StatTile} label=${t('Actions this hour', '本小时行动')} value=${number(display.actionsThisHour ?? status.actionsThisHour)} sub=${t('External platform actions', '平台对外行动计数')} />
+        <${StatTile} label=${t('Pending events', '待处理事件')} value=${number(display.pendingEvents ?? status.pendingEvents)} sub=${t('Queued observations', '队列中的待观察事件')} />
+        <${StatTile} label=${t('Working context', '工作上下文')} value=${context} meter=${ratio} sub=${overview.context?.continues === false ? t('Restart starts fresh context', '重启后将新建上下文') : t('Continuous across restarts', '跨重启连续保持')} />
       </div>
-      <div class="grid2 overview-grid">${tab === 'now' ? html`<${ActivityFeed} compact items=${live.items} connected=${live.connected} onExpand=${() => setTab('timeline')} />` : null}
-      <${Card} title=${t('Current activity and plans', '当前活动与计划')}>
-        <p class=${display.activity || status.activity ? '' : 'muted'}>${display.activity || status.activity || t('No activity set.', '没有记录当前活动。')}</p>
-        ${status.wakes?.length ? html`<table class="table"><tbody>${status.wakes.map(wake => html`<tr><td class="nowrap mono small">${time(wake.dueAt, false)}</td><td><${Badge} kind=${wake.kind === 'commitment' ? 'info' : ''}>${wake.kind === 'commitment' ? t('commitment', '承诺') : t('life', '生活')}<//>${wake.rest ? html` <${Badge} kind="warn">${t('rest', '休息')}<//>` : null}</td><td>${wake.title}</td></tr>`)}</tbody></table>` : html`<p class="muted small">${t('No scheduled wakes.', '没有安排的唤醒。')}</p>`}
-        ${status.pursuits?.length ? html`<h3>${t('Pursuits', '持续在做的事')}</h3><ul class="plain">${status.pursuits.map(pursuit => html`<li><strong>${pursuit.title}</strong>${pursuit.fictional ? html` <${Badge}>${t('fiction', '虚构')}<//>` : null}<div class="muted small">${pursuit.progress} · ${ago(pursuit.updatedAt)}</div></li>`)}</ul>` : null}
-      <//>
+
+      <div class="grid2 overview-grid">
+        ${tab === 'now' ? (live.items.length
+          ? html`<${ActivityFeed} compact items=${live.items} connected=${live.connected} onExpand=${() => setTab('timeline')} />`
+          : html`<${StoredRecentEvents} />`) : null}
+        <${Card} title=${t('Current activity & schedule', '当前活动与后续计划')} subtitle=${t('Self-directed wakes, commitments, and ongoing pursuits.', '自主安排的唤醒、对外承诺与持续在做的事。')}>
+          <p class=${display.activity || status.activity ? '' : 'muted small'}>${display.activity || status.activity || t('No active focus set.', '目前没有设定特定当前活动。')}</p>
+          ${status.wakes?.length ? html`<table class="table small"><tbody>${status.wakes.map(wake => html`<tr key=${wake.id}><td class="nowrap mono">${time(wake.dueAt, false)}</td><td><${Badge} kind=${wake.kind === 'commitment' ? 'info' : ''}>${wake.kind === 'commitment' ? t('commitment', '承诺') : t('life', '生活')}<//>${wake.rest ? html` <${Badge} kind="warn">${t('rest', '休息')}<//>` : null}</td><td>${wake.title}</td></tr>`)}</tbody></table>` : html`<p class="muted small">${t('No scheduled wakes.', '没有安排中的唤醒计划。')}</p>`}
+          ${status.pursuits?.length ? html`<h3>${t('Ongoing pursuits', '持续在做的事')}</h3><ul class="plain">${status.pursuits.map(pursuit => html`<li key=${pursuit.id}><strong>${pursuit.title}</strong>${pursuit.fictional ? html` <${Badge} kind="warn">${t('fiction', '虚构')}<//>` : null}<div class="muted small">${pursuit.progress} · ${ago(pursuit.updatedAt)}</div></li>`)}</ul>` : null}
+        <//>
       </div>
+
       <div class="stats secondary">
-        <${Stat} label=${t('Daemon', '常驻进程')} kind=${daemon.running ? 'ok' : 'bad'} value=${daemon.running ? t('Running', '运行中') : t('Stopped', '未运行')} sub=${daemon.running ? `PID ${daemon.pid} · ${duration(Date.now() - daemon.startedAt)}` : overview.service?.ActiveState} />
-        <${Stat} label=${t('QQ connection', 'QQ 连接')} kind=${live.connected ? '' : 'warn'} value=${display.connection ?? '—'} sub=${live.connected ? display.model : live.message} />
-        <${Stat} label=${t('Memory review', '记忆整理')} value=${overview.activity.reviewing ? t('Reviewing', '整理中') : t('Idle', '空闲')} sub=${overview.activity.reviewing ? duration(Date.now() - overview.activity.reviewing) : null} />
-        <${Stat} label=${t('Development records', '发展记录')} value=${number(Object.values(overview.counts).reduce((a, b) => a + b, 0))} sub=${['habit', 'practice', 'impression'].map(kind => `${({ habit: t('habits', '习惯'), practice: t('practices', '惯例'), impression: t('impressions', '印象') })[kind]} ${overview.counts[kind] ?? 0}`).join(' · ')} />
+        <${StatTile} label=${t('Daemon process', '常驻进程')} kind=${daemon.running ? 'ok' : 'bad'} value=${daemon.running ? t('Running', '运行中') : t('Stopped', '未运行')} sub=${daemon.running ? `PID ${daemon.pid} · ${duration(Date.now() - daemon.startedAt)}` : (overview.service?.ActiveState ?? t('Offline read-only mode', '离线只读浏览模式'))} />
+        <${StatTile} label=${t('Platform link', '平台连接')} kind=${live.connected ? '' : 'warn'} value=${display.connection ?? (live.connected ? t('Connected', '已连接') : t('Offline', '未连接'))} sub=${live.connected ? display.model : live.message} />
+        <${StatTile} label=${t('Memory review', '记忆整理')} value=${overview.activity.reviewing ? t('Reviewing', '整理中') : t('Idle', '空闲')} sub=${overview.activity.reviewing ? duration(Date.now() - overview.activity.reviewing) : overview.activity.lastTrace ? `${t('Last trace', '最近记录')} ${ago(overview.activity.lastTrace.at)}` : null} />
+        <${StatTile} label=${t('Active memories', '生效记忆总数')} value=${number(totalMemories)} sub=${html`<a class="small" href="#/memories/all">${['experience', 'note', 'impression', 'habit'].map(k => `${({ experience: t('exp', '经历'), note: t('notes', '日记'), impression: t('imp', '印象'), habit: t('hab', '习惯') })[k]} ${overview.counts?.[k] ?? 0}`).join(' · ')}</a>`} />
       </div>
-      ${tab === 'now' ? html`<${ActivityFeed} compact title=${t('Recent actions', '最近行动')} limit=${15} items=${recentActions(status.actions, live.items)} />` : null}
+
+      ${tab === 'now' && status.actions?.length ? html`<${ActivityFeed} compact title=${t('Recent actions', '最近行动')} limit=${12} items=${recentActions(status.actions, live.items)} />` : null}
     </div>
+
     ${tab === 'timeline' ? html`<${ActivityFeed} items=${live.items} connected=${live.connected} />` : null}
     <div hidden=${tab !== 'logs'}><${Logs} /></div>`;
 }
