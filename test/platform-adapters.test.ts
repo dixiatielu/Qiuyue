@@ -16,7 +16,7 @@ import { PluginHost } from '../src/plugins.js';
 import { ToolRuntime, type ThoughtContext } from '../src/tool-runtime.js';
 import { nativeAdapterPlugin, compactSchema } from '../src/adapters/native.js';
 import { telegramAdapter, telegramCatalog, TelegramClient } from '../src/adapters/telegram/index.js';
-import { NativeApiError, nativeToolName } from '../src/platform.js';
+import { ActionNotDispatchedError, definitelyFailed, isActionNotDispatched, isNativeApiError, NativeApiError, nativeErrorResult, nativeToolName } from '../src/platform.js';
 import { ChatRecord } from '../src/record.js';
 import { conversationRef } from '../src/identity.js';
 import { getSnowLumaCatalog } from '../src/adapters/snowluma/catalog.js';
@@ -547,4 +547,44 @@ test('Telegram group quietness, normalized conversation names in LifeReader, and
     await brain.run(store.claim(10)!);
     assert.ok(prompt.includes('Group chats right now: -100888 (Night Owls): quiet 25m.'));
   } finally { await host.stop(); store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('bundled cross-realm native errors classify definitelyFailed and preserve response while unknown errors stay unknown (ADR-0008)', () => {
+  // Simulate bundled external plugin classes that do not share instanceof with host src/platform.ts.
+  class BundledNotDispatched extends Error {
+    readonly dispatched = false;
+  }
+  class BundledNativeApiError extends Error {
+    constructor(readonly response: unknown, message: string, private readonly outcome: 'failed' | 'unknown') { super(message); }
+    definitelyFailed(): boolean { return this.outcome === 'failed'; }
+  }
+  class ThrowingClassifierError extends Error {
+    response = { status: 500 };
+    definitelyFailed(): boolean { throw new Error('broken classifier'); }
+  }
+
+  const hostNotDispatched = new ActionNotDispatchedError('invalid');
+  assert.equal(hostNotDispatched.dispatched, false);
+  assert.equal(isActionNotDispatched(hostNotDispatched), true);
+  assert.equal(definitelyFailed(hostNotDispatched), true);
+
+  const bundledNotDispatched = new BundledNotDispatched('missing upload');
+  assert.equal(isActionNotDispatched(bundledNotDispatched), true);
+  assert.equal(definitelyFailed(bundledNotDispatched), true);
+
+  const bundled4xx = new BundledNativeApiError({ status: 403, code: 50013 }, 'Forbidden', 'failed');
+  assert.equal(isNativeApiError(bundled4xx), true);
+  assert.equal(definitelyFailed(bundled4xx), true);
+  assert.deepEqual(nativeErrorResult(bundled4xx), { status: 403, code: 50013 });
+
+  const bundled5xx = new BundledNativeApiError({ status: 503 }, 'Service Unavailable', 'unknown');
+  assert.equal(isNativeApiError(bundled5xx), true);
+  assert.equal(definitelyFailed(bundled5xx), false);
+  assert.deepEqual(nativeErrorResult(bundled5xx), { status: 503 });
+
+  // Unrecognized errors, plain objects, and throwing classifiers stay conservatively unknown (ADR-0008).
+  assert.equal(definitelyFailed(new Error('network timeout')), false);
+  assert.equal(definitelyFailed({ dispatched: false }), false);
+  assert.equal(definitelyFailed(new ThrowingClassifierError('boom')), false);
+  assert.deepEqual(nativeErrorResult(new Error('plain error')), { message: 'plain error' });
 });

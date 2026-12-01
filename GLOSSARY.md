@@ -161,7 +161,7 @@ A life wake the program offers when the digital life's chats have been quiet for
 _Avoid_: a fixed-frequency timer, a reminder to do a particular activity
 
 **Rest**:
-A period the digital life marks for itself, until an activity it has scheduled, during which no free-time wake comes and group chat not addressed to it waits. Whenever something wakes its thinking, or the rest ends, the group chat still waiting comes together as a chat record.
+A period the digital life marks for itself, until an activity it has scheduled, during which no free-time wake comes and group chat not addressed to it waits. It may also name optional conditional `watch` cues (specific people, conversations, or keywords) that wake it early on a matching incoming event. Whenever something wakes its thinking, or the rest ends, the group chat still waiting comes together as a chat record.
 _Avoid_: quiet hours fixed by the operator, Agent pause
 
 **Generated Image**:
@@ -219,3 +219,11 @@ _Avoid_: a model tool, platform adapter
 **Conversation**:
 A social setting in which messages and other interactions take place, identified within a platform account. A conversation can be a private chat, group, channel, or thread; changing the program used to access it does not create a new social setting.
 _Avoid_: model session, adapter instance
+
+**Conversation Policy**:
+An operator-configured boundary (`normal`, `addressed-only`, or `observe-only`) for a canonical conversation or pattern, together with optional ignored actor references. Events in constrained conversations remain perceived and persisted, while unaddressed chatter does not wake thinking and outgoing social actions are blocked in `observe-only` settings without altering the core persona.
+_Avoid_: muting event perception, persona instruction to ignore a group
+
+**Person Link**:
+An operator-confirmed equivalence between canonical person references across different platforms or accounts, allowing impressions and recall to recognize the same contact under one unified Agent without guessing identity from display names.
+_Avoid_: automatic cross-platform profile merging, overwriting platform IDs

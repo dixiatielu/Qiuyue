@@ -1,17 +1,17 @@
 # 外部线上生活
 
-B 站、小红书、音乐与歌词以及开放联网搜索都是同一个秋月可以按兴趣使用的可选用户插件。平台插件提供发现、阅读、本地记录、媒体感知与按需分享；空闲时是否使用、记住什么、是否与别人分享，仍由主要思考过程决定。没有独立的平台 AI 会话或强制浏览定时器。
+B 站、小红书、音乐与歌词、开放联网搜索以及自定义语音合成都是同一个秋月可以按兴趣使用的可选用户插件。平台插件提供发现、阅读、本地记录、媒体感知与按需分享；空闲时是否使用、记住什么、是否与别人分享，仍由主要思考过程决定。没有独立的平台 AI 会话或强制浏览定时器。
 
 ## 启用
 
-可选用户插件的源码都在 `packages/` 下（`bilibili`、`xiaohongshu`、`music`、`searxng`），全部只通过公开 SDK v2 接入，且 `defaultEnabled: false`。它们不在核心内置清单里，不安装就不会出现在工具或生活活动中。
+可选用户插件的源码都在 `packages/` 下（能力插件 `bilibili`、`xiaohongshu`、`music`、`searxng`、`voice-tts`，以及外部平台适配器 `discord`，后者见[平台适配器](platform-adapters.md#optional-discord-adapter-plugin-packagesdiscord)），全部只通过公开 SDK v2 接入，且 `defaultEnabled: false`。它们不在核心内置清单里，不安装就不会出现在工具或生活活动中。
 
 先单独构建插件：
 
 ```sh
 npm run build:plugins
 # 也可以只构建指定的插件
-npm run build:plugins -- xiaohongshu bilibili music searxng
+npm run build:plugins -- xiaohongshu bilibili music searxng voice-tts
 ```
 
 产物在 `output/plugins/<id>/`，每个目录只需 `index.mjs` 和 `plugin.json`，不依赖源码目录或其他插件。将需要的目录复制到 `extensions.directory`（默认是 `config.json` 旁的 `plugins/`）。配置文件在项目根目录时，例如：
@@ -22,6 +22,7 @@ cp -R output/plugins/bilibili plugins/
 cp -R output/plugins/xiaohongshu plugins/
 cp -R output/plugins/music plugins/
 cp -R output/plugins/searxng plugins/
+cp -R output/plugins/voice-tts plugins/
 ```
 
 首次升级到支持插件清单和 SDK 图片附件的这一版主程序，需要 `npm run build` 并按原有方式重启常驻进程和管理网页一次。此后安装或更新这两个插件通常只需替换各自的文件并重载，不必改动或重编译主程序；需要新主程序能力的版本会注明，例如能观看视频的 B 站 0.5.0 和小红书 0.4.0（见[观看视频](#观看视频)）。之后的小红书 0.5.0（`xhs_share`）和 B 站 0.5.1 不需要新的主程序能力。在管理网页「能力与插件」中开启 **B 站** 或 **小红书**，保存后点击对应插件的「重载」。也可以合并以下配置：
@@ -103,6 +104,14 @@ npm run dev -- plugins reload xiaohongshu --config config.json
   - `tavily`、`bocha`、`brave`：固定请求各自官方 HTTPS 接口，凭据名称由 `apiKeyEnv`（`credential: true`）在模型页统一管理。
   - 与线上阅读插件共用限速、UTC 每日预算、403/412/429 冷却及 `call.record('search', ...)` 经历溯源。
 - **内置网页阅读（`web-reader` / `read_webpage`）**：继续通过 `publicFetch` 执行完整 SSRF 与重定向防护，改用 `@mozilla/readability` + `linkedom` + `turndown` 提取网页正文为干净 Markdown，返回 `{ url, title, byline?, siteName?, excerpt?, text, images, totalChars, offset, truncated, nextOffset }`，支持 `offset` 分页续读长文，保留 `text/plain` 与 `application/json` 文本直读，并将正文中的去重公开图片地址写入经历载荷，使 `view_event_image(id, url)` 可直接查看网页配图。
+
+### 自定义语音合成与语音库（`voice-tts`）
+
+可选用户插件 `packages/voice-tts/`（0.1.0，默认关闭）通过 OpenAI 兼容 `/audio/speech` 接口（如 OpenAI TTS、Fish Speech、GPT-SoVITS 或 CosyVoice 网关）提供异步自定义语音合成与本地语音库：
+
+- **端点与安全**：配置 `baseUrl`、`model`、`voice`、`format`（`mp3` / `ogg` / `wav`）、`speed` 与凭据名 `apiKeyEnv`（`credential: true`，默认 `VOICE_TTS_API_KEY`，无需鉴权的本地网关可留空凭据值）。`allowLocalBaseUrl` 默认 `false`（仅允许公网 IP 防止 SSRF）；对接本机或局域网自建网关时显式开启。内置 UTC 每日合成上限（`requestsPerDay`，默认 60）与音频魔数校验。
+- **异步合成与先听再发**：`voice_speak` 立即返回 `voice:<uuid>` 并在后台调用 TTS 接口，完成后以 `ready` 观察事件返回并将音频持久保存在插件数据目录中。插件通过 `ctx.media` 将合成片段暴露给宿主，支持音频输入的模型可先用 `view_event_media` 试听效果，再自行决定是否发送或仅留存本地。
+- **语音库与跨平台发送**：`voice_library`（只读、复盘可读）按关键词或音色检索最多 500 条本地语音片段及其发送历史；`voice_send` 在存在可用的 QQ 或 Telegram 适配器时将已保存的 `voice:<uuid>` 发到指定 QQ 群、好友或 Telegram 聊天（含话题 `message_thread_id` 与说明 `caption`），遵循统一动作账本与 ADR-0008 未知结果语义。
 
 ## 工具与连续性
 

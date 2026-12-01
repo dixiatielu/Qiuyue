@@ -1,6 +1,7 @@
 {
   "credentialsFile": "credentials.json",
   "uiLanguage": "en",
+  "timeZone": "Asia/Shanghai",
   "database": "data/life.sqlite",
   "socket": "data/control.sock",
   "personaFile": "persona.example.md",
@@ -41,11 +42,16 @@
     "outputReserveTokens": 32768,
     "contextSafetyTokens": 2048
   },
+  "policies": {
+    "conversations": {},
+    "ignoredActors": []
+  },
   "memory": {
     "retentionDays": 90,
     "recallLimit": 8,
     "recentEvents": 30,
     "reflectionEveryEvents": 100,
+    "reflectionMaxHours": 24,
     "experienceChars": 600,
     "revisitBatch": 4
   },
