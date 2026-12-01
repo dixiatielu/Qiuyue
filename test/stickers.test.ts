@@ -14,7 +14,7 @@ import { isLookup } from '../src/tools.js';
 import type { Embedder } from '../src/embedding.js';
 import { findSnowLumaAction } from '../src/adapters/snowluma/catalog.js';
 import { sanitizeToolSchema } from '../src/schema.js';
-import { deferred, event, fixture } from './helpers.js';
+import { deferred, event, fixture, textMsg } from './helpers.js';
 import { topics, embeddingConfig } from './embedding-helpers.js';
 
 const stickerAction = (store: Store, kind: string, args: Record<string, unknown>, result: unknown = null) => { const { action } = beginAction(store, crypto.randomUUID(), kind, args, []); store.finishAction(action.id, 'success', result); };
@@ -85,7 +85,7 @@ test('a sticker is described as it is saved, in the same call and batch as a sen
     let seen: Record<string, any>[] = [];
     event(f.store);
     f.faux.setResponses([
-      answer([call("qq_main__add_custom_face", { file: 'https://multimedia.nt.qq.com.cn/download?fileid=a&rkey=1', desc: '  A cat leaping, for happy moments ' }), call("qq_main__send_group_msg", { group_id: 100, message: 'Saved it!' })]),
+      answer([call("qq_main__add_custom_face", { file: 'https://multimedia.nt.qq.com.cn/download?fileid=a&rkey=1', desc: '  A cat leaping, for happy moments ' }), call("qq_main__send_group_msg", { group_id: 100, message: textMsg('Saved it!') })]),
       answer('Must not be called'),
     ]);
     await f.brain.run(f.store.claim(10)!);

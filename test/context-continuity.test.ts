@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../src/store.js';
 import { estimatedContextTokens, textTokens, estimateTokens } from '../src/context.js';
-import { deferred, event, fixture } from './helpers.js';
+import { deferred, event, fixture, textMsg } from './helpers.js';
 
 const snapshots = (messages: Message[]) => messages.filter(message => message.role === 'user' && typeof message.content === 'string' && message.content.startsWith('<runtime_data>'));
 const isSummary = (messages: Message[]) => messages.at(-1)?.role === 'user' && typeof messages.at(-1)?.content === 'string' && (messages.at(-1)!.content as string).startsWith('Internal working context consolidation:');
@@ -32,7 +32,7 @@ function smallWindow(f: ReturnType<typeof fixture>) {
  * previews, so a snapshot never shows it; a counter keeps each send its own.
  */
 let sends = 0;
-const longSend = (label: string, repeat = 1100) => answer(call('qq_main__send_group_msg', { group_id: 100, message: `${++sends} ${'old working fact '.repeat(repeat)}${label}` }));
+const longSend = (label: string, repeat = 1100) => answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg(`${++sends} ${'old working fact '.repeat(repeat)}${label}`) }));
 
 
 test('new runs preserve the exact preceding request prefix and what earlier replies did, not what they said', async () => {
@@ -514,12 +514,12 @@ test('background compaction preserves replies and runtime updates made while its
         assert.match(JSON.stringify(context.messages), /Judgment from the previous run/);
         return answer(call('set_activity', { activity: 'New activity during compaction' }));
       },
-      answer(call('qq_main__send_group_msg', { group_id: 100, message: 'Reply while summarizing' })),
+      answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg('Reply while summarizing') })),
     ]);
     background = f.brain.consolidate(); await entered.promise;
     const latest = event(f.store, 'Message arriving during compaction');
     await f.brain.run(f.store.claim(20)!);
-    assert.equal(f.sent.at(-1)?.args.message, 'Reply while summarizing');
+    assert.deepEqual(f.sent.at(-1)?.args.message, textMsg('Reply while summarizing'));
     assert.equal(f.store.event(latest.id)?.status, 'processed');
     release.resolve(); await background;
     const state = JSON.stringify(f.brain.agent.state.messages);
@@ -657,11 +657,11 @@ test('a fresh main working context seeds recent successful chat actions as alter
   const f = fixture();
   try {
     const first = event(f.store, 'Remember to study for math');
-    f.faux.setResponses([answer(call('qq_main__send_group_msg', { group_id: 100, message: 'Go cram now' }))]);
+    f.faux.setResponses([answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg('Go cram now') }))]);
     await f.brain.run(f.store.claim(20)!);
 
     const forgotten = event(f.store, 'Secret to forget completely');
-    f.faux.setResponses([answer(call('qq_main__send_group_msg', { group_id: 100, message: 'Secret reply to forget' }))]);
+    f.faux.setResponses([answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg('Secret reply to forget') }))]);
     await f.brain.run(f.store.claim(20)!);
     f.store.forget(forgotten.id);
 
@@ -689,7 +689,7 @@ test('a fresh main working context seeds recent successful chat actions as alter
       const seededResult = context.messages[3]!;
       assert.match(seededUser, /Remember to study for math/);
       assert.equal(seededAssistant.role, 'assistant');
-      assert.ok(seededAssistant.content.some(block => block.type === 'toolCall' && block.name === 'qq_main__send_group_msg' && (block.arguments as any).message === 'Go cram now'));
+      assert.ok(seededAssistant.content.some(block => block.type === 'toolCall' && block.name === 'qq_main__send_group_msg' && JSON.stringify((block.arguments as any).message) === JSON.stringify(textMsg('Go cram now'))));
       assert.equal(seededResult.role, 'toolResult');
       assert.equal(seededResult.isError, false);
       const allText = JSON.stringify(context.messages);
@@ -704,10 +704,10 @@ test('a fresh main working context seeds recent successful chat actions as alter
     const next = event(f.store, 'Reply to me directly');
     f.faux.setResponses([context => {
       assert.deepEqual(context.messages.slice(0, firstPrefix.length), firstPrefix);
-      return answer(call('qq_main__send_group_msg', { group_id: 100, message: 'Here!' }));
+      return answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg('Here!') }));
     }]);
     await f.brain.run(f.store.claim(20)!);
-    const sent = f.store.actions().find(action => action.args.message === 'Here!')!;
+    const sent = f.store.actions().find(action => JSON.stringify(action.args.message) === JSON.stringify(textMsg('Here!')))!;
     assert.ok(sent.sources.includes(next.id));
     assert.equal(f.store.event(fresh.id)?.status, 'processed');
   } finally { f.store.close(); }

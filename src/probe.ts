@@ -294,17 +294,23 @@ export async function probeModel(config: ModelConfig, options: ProbeOptions = {}
     }
   }
 
-  // 5. Multi-turn tool call + toolResult replay.
+  // 5. Multi-turn tool call (including structured array-of-objects parameter) + toolResult replay.
   {
     const echoTool: Tool = {
       name: 'probe_echo',
-      description: 'Echoes a short word back to the caller.',
-      parameters: Type.Object({ word: Type.String({ description: 'Word to echo' }) }),
+      description: 'Echoes a short word and a structured item array back to the caller.',
+      parameters: Type.Object({
+        word: Type.String({ description: 'Word to echo' }),
+        items: Type.Array(Type.Object({
+          type: Type.String({ description: 'Item type' }),
+          text: Type.String({ description: 'Item text' }),
+        }), { description: 'Structured array of items' }),
+      }),
     };
     const turn1Context = normalizeContext({
       systemPrompt: 'You must call probe_echo when asked.',
       tools: [echoTool],
-      messages: [{ role: 'user', content: 'Call probe_echo with word="ok". Do not answer without calling the tool.', timestamp: Date.now() }],
+      messages: [{ role: 'user', content: 'Call probe_echo with word="ok" and items=[{"type":"text","text":"hi"}]. Do not answer without calling the tool.', timestamp: Date.now() }],
     });
     try {
       const first = await callOnce(withCompat(), turn1Context, { maxTokens: basicMaxTokens, reasoning: configuredReasoning });
@@ -314,6 +320,12 @@ export async function probeModel(config: ModelConfig, options: ProbeOptions = {}
         const calls = first.reply.content.filter((block): block is ToolCall => block.type === 'toolCall');
         if (!calls.length) {
           checks.tools = { status: 'fail', ms: first.ms, error: `Model replied without calling probe_echo: "${replyText(first.reply).slice(0, 80)}"` };
+        } else if (!Array.isArray(calls[0]!.arguments?.items)) {
+          checks.tools = {
+            status: 'fail',
+            ms: first.ms,
+            error: `Tool parameter "items" arrived as ${typeof calls[0]!.arguments?.items} instead of array: ${JSON.stringify(calls[0]!.arguments).slice(0, 120)}`,
+          };
         } else {
           const results: ToolResultMessage[] = calls.map(toolCall => ({
             role: 'toolResult',

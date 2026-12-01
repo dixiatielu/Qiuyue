@@ -3,7 +3,7 @@ import { qqEvent } from './helpers.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fauxAssistantMessage as answer, fauxText, fauxThinking, fauxToolCall as call } from '@earendil-works/pi-ai';
-import { deferred, event, fixture } from './helpers.js';
+import { deferred, event, fixture, textMsg } from './helpers.js';
 import { LifeRuntime } from '../src/runtime.js';
 import { ActionNotDispatchedError } from '../src/platform.js';
 import { eventRef, type Store } from '../src/store.js';
@@ -15,7 +15,7 @@ const say = (store: Store, text: string) => store.receive(qqEvent({ key: crypto.
 /** A model call that is still deciding when it is cancelled. */
 const deciding = (started: { resolve: () => void }, decision: string) => async (_context: unknown, options?: { signal?: AbortSignal }) => {
   started.resolve(); await new Promise(resolve => options?.signal?.addEventListener('abort', resolve));
-  return answer(call("qq_main__send_private_msg", { user_id: 7, message: decision }));
+  return answer(call("qq_main__send_private_msg", { user_id: 7, message: textMsg(decision) }));
 };
 
 test('real Pi loop can choose silence and never forwards ordinary assistant text', async () => {
@@ -36,7 +36,7 @@ test('steering enters the same Pi brain after current tools and changes next act
     const source = f.store.receive(qqEvent({ key: 'tea', kind: 'message', at: Date.now(), text: 'Talk about tea', groupId: 100, actorId: 7, payload: { message_id: -12, message: [{ type: 'text', data: { text: 'Talk about tea' } }] } }, f.store))!;
     f.faux.setResponses([
       answer(call("qq_main__send_group_msg", { group_id: 100, message: [{ type: 'reply', data: { id: '-12' } }, { type: 'text', data: { text: 'I like tea too' } }] })),
-      context => { assert.ok(JSON.stringify(context).includes('New message from another group')); return answer(call("qq_main__send_group_msg", { group_id: 200, message: 'Heard you' })); },
+      context => { assert.ok(JSON.stringify(context).includes('New message from another group')); return answer(call("qq_main__send_group_msg", { group_id: 200, message: textMsg('Heard you') })); },
       answer('Done'),
     ]);
     const work = f.brain.run(f.store.claim(10)!); await entered.promise;
@@ -69,8 +69,8 @@ test('uncertain transport outcome cannot be blindly resent through native tools'
   const f = fixture({ execute: async () => { attempts++; throw new Error('receipt lost'); } });
   try {
     event(f.store); f.faux.setResponses([
-      answer(call("qq_main__send_group_msg", { group_id: 100, message: 'Hello' })),
-      answer(call("qq_main__send_group_msg", { message: 'Hello', group_id: 100 })), answer('Stop retrying'),
+      answer(call("qq_main__send_group_msg", { group_id: 100, message: textMsg('Hello') })),
+      answer(call("qq_main__send_group_msg", { message: textMsg('Hello'), group_id: 100 })), answer('Stop retrying'),
     ]);
     await f.brain.run(f.store.claim(10)!);
     assert.equal(attempts, 1); assert.equal(f.store.actions()[0]?.status, 'unknown');
@@ -124,7 +124,7 @@ test('default unlimited budgets keep scheduling and acting beyond the former cap
       f.store.finishAction(attempt.action.id, 'success', {});
     }
     event(f.store, 'Keep reasoning with unlimited default budgets');
-    f.faux.setResponses([answer(call("qq_main__send_group_msg", { group_id: 100, message: 'Received' }))]);
+    f.faux.setResponses([answer(call("qq_main__send_group_msg", { group_id: 100, message: textMsg('Received') }))]);
     runtime.start(); await runtime.idle();
     assert.deepEqual(f.sent.map(item => item.kind), ['send_group_msg']);
     assert.equal(f.store.processedCount(), 1); assert.equal(f.store.pending(), 0);
@@ -407,17 +407,17 @@ test('memory maintenance continues with life mode disabled and runs apart from t
 test('a batch of successful messages, reactions, or pokes ends the thought; another tool or a failure keeps it going', async () => {
   const f = fixture();
   try {
-    event(f.store); f.faux.setResponses([answer([call("qq_main__send_group_msg", { group_id: 100, message: 'Hi' }), call("qq_main__group_poke", { group_id: 100, user_id: 7 })]), answer('Must not be called')]);
+    event(f.store); f.faux.setResponses([answer([call("qq_main__send_group_msg", { group_id: 100, message: textMsg('Hi') }), call("qq_main__group_poke", { group_id: 100, user_id: 7 })]), answer('Must not be called')]);
     await f.brain.run(f.store.claim(10)!); assert.equal(f.faux.state.callCount, 1);
-    event(f.store); f.faux.setResponses([answer([call("qq_main__send_group_msg", { group_id: 100, message: 'Noted' }), call('set_activity', { activity: 'Chatting' })]), answer('Rest')]);
+    event(f.store); f.faux.setResponses([answer([call("qq_main__send_group_msg", { group_id: 100, message: textMsg('Noted') }), call('set_activity', { activity: 'Chatting' })]), answer('Rest')]);
     await f.brain.run(f.store.claim(10)!); assert.equal(f.faux.state.callCount, 3);
     // Something remembered beside a message is part of the reply and ends the thought with it (ADR-0028).
-    const said = event(f.store); f.faux.setResponses([answer([call("qq_main__send_group_msg", { group_id: 100, message: 'Got it' }), call('remember', { kind: 'experience', content: 'They said hello', sources: [said.id] })]), answer('Must not be called')]);
+    const said = event(f.store); f.faux.setResponses([answer([call("qq_main__send_group_msg", { group_id: 100, message: textMsg('Got it') }), call('remember', { kind: 'experience', content: 'They said hello', sources: [said.id] })]), answer('Must not be called')]);
     await f.brain.run(f.store.claim(10)!); assert.equal(f.faux.state.callCount, 4);
   } finally { f.store.close(); }
   const failing = fixture({ execute: async () => { throw new ActionNotDispatchedError('SnowLuma is not connected'); } });
   try {
-    event(failing.store); failing.faux.setResponses([answer(call("qq_main__send_group_msg", { group_id: 100, message: 'Hi' })), answer('Try later')]);
+    event(failing.store); failing.faux.setResponses([answer(call("qq_main__send_group_msg", { group_id: 100, message: textMsg('Hi') })), answer('Try later')]);
     await failing.brain.run(failing.store.claim(10)!); assert.equal(failing.faux.state.callCount, 2);
   } finally { failing.store.close(); }
 });
@@ -432,7 +432,7 @@ test('a reply from the person being answered cancels the call deciding the reply
       context => {
         const seen = JSON.stringify(context.messages);
         assert.match(seen, /Did you never eat xiaolongbao/); assert.match(seen, /Chatting about dinner/); assert.doesNotMatch(seen, /Stale reply/);
-        return answer(call("qq_main__send_private_msg", { user_id: 7, message: 'Fresh reply' }));
+        return answer(call("qq_main__send_private_msg", { user_id: 7, message: textMsg('Fresh reply') }));
       },
     ]);
     runtime.start(); await calling.promise;
@@ -440,7 +440,7 @@ test('a reply from the person being answered cancels the call deciding the reply
     assert.equal(f.sent.length, 0); assert.equal(f.store.pending(), 1); assert.equal(f.store.processedCount(), 1);
     assert.equal((f.store.logs().find(log => log.kind === 'thought_preempted')?.data as { phase: string }).phase, 'calling');
     await runtime.tick(); await runtime.idle();
-    assert.deepEqual(f.sent.map(item => item.args.message), ['Fresh reply']); assert.equal(f.store.processedCount(), 2);
+    assert.deepEqual(f.sent.map(item => item.args.message), [textMsg('Fresh reply')]); assert.equal(f.store.processedCount(), 2);
     assert.ok(!f.store.logs().some(log => log.kind === 'thought_error'));
   } finally { await runtime.stop(); f.store.close(); }
 });
@@ -498,9 +498,9 @@ test('a cancelled thought leaves its images in view for the next thought, which 
     // Replies fold at every end (ADR-0024); images wait for the thought that decides again.
     assert.ok(!f.store.logs().some(log => log.kind === 'context_folded' && (log.data as { images?: number }).images));
     f.restart();
-    f.faux.setResponses([context => { assert.match(JSON.stringify(context.messages), /aGVsbG8=/); return answer(call("qq_main__send_private_msg", { user_id: 7, message: 'A cute cat' })); }]);
+    f.faux.setResponses([context => { assert.match(JSON.stringify(context.messages), /aGVsbG8=/); return answer(call("qq_main__send_private_msg", { user_id: 7, message: textMsg('A cute cat') })); }]);
     await f.brain.run(f.store.claim(10)!);
-    assert.deepEqual(f.sent.map(item => item.args.message), ['A cute cat']);
+    assert.deepEqual(f.sent.map(item => item.args.message), [textMsg('A cute cat')]);
     assert.doesNotMatch(JSON.stringify(f.brain.agent.state.messages), /aGVsbG8=/);
     assert.equal((f.store.logs().find(log => log.kind === 'context_folded')?.data as { images?: number }).images, 1);
   } finally { f.store.close(); }
@@ -569,35 +569,35 @@ test('in a group only a mention of or reply to the digital life cancels the call
 });
 
 test('a message that arrives while tools run skips sends to that chat not yet made, and the model decides again', async () => {
-  const poked = deferred(); const release = deferred(); const sent: string[] = [];
-  const f = fixture({ execute: async (kind, args) => { sent.push(String(args.message ?? kind)); if (kind === 'send_poke') { poked.resolve(); await release.promise; } return { message_id: -42 }; } });
+  const poked = deferred(); const release = deferred(); const sent: unknown[] = [];
+  const f = fixture({ execute: async (kind, args) => { sent.push(args.message ?? kind); if (kind === 'send_poke') { poked.resolve(); await release.promise; } return { message_id: -42 }; } });
   try {
     say(f.store, 'Guess what I had');
     f.faux.setResponses([
-      answer([call("qq_main__send_poke", { user_id: 7 }), call("qq_main__send_private_msg", { user_id: 7, message: 'Stale guess' })]),
-      context => { const seen = JSON.stringify(context.messages); assert.match(seen, /Not sent/); assert.match(seen, /It was hotpot/); return answer(call("qq_main__send_private_msg", { user_id: 7, message: 'Hotpot, nice' })); },
+      answer([call("qq_main__send_poke", { user_id: 7 }), call("qq_main__send_private_msg", { user_id: 7, message: textMsg('Stale guess') })]),
+      context => { const seen = JSON.stringify(context.messages); assert.match(seen, /Not sent/); assert.match(seen, /It was hotpot/); return answer(call("qq_main__send_private_msg", { user_id: 7, message: textMsg('Hotpot, nice') })); },
     ]);
     const work = f.brain.run(f.store.claim(10)!); await poked.promise;
     say(f.store, 'It was hotpot'); assert.equal(await f.brain.steer(f.store.claim(10)!), true);
     release.resolve(); await work;
-    assert.deepEqual(sent, ['send_poke', 'Hotpot, nice']);
+    assert.deepEqual(sent, ['send_poke', textMsg('Hotpot, nice')]);
     assert.equal((f.store.logs().find(log => log.kind === 'thought_preempted')?.data as { phase: string }).phase, 'acting');
   } finally { release.resolve(); f.store.close(); }
 });
 
 test('a message whose observation is still being prepared when the tools finish stops the call that decides without it', async () => {
-  const poked = deferred(); const release = deferred(); const preparing = deferred(); const prepared = deferred(); const deciding = deferred(); const giveUp = deferred(); const sent: string[] = [];
+  const poked = deferred(); const release = deferred(); const preparing = deferred(); const prepared = deferred(); const deciding = deferred(); const giveUp = deferred(); const sent: unknown[] = [];
   // Preparing an observation can take seconds while its images download; here a plugin hook stands in for the download.
   const slow = { id: 'slow', tools: () => [], emojiNames: async (events?: { text: string }[]) => { if (events?.some(event => event.text === 'It was hotpot') && !f.store.logs().some(log => log.kind === 'thought_preempted' && (log.data as { phase: string }).phase !== 'acting')) { preparing.resolve(); await prepared.promise; } return {}; } };
-  const f = fixture({ execute: async (kind, args) => { sent.push(String(args.message ?? kind)); if (kind === 'send_poke') { poked.resolve(); await release.promise; } return { message_id: -42 }; } }, undefined, undefined, () => [slow]);
+  const f = fixture({ execute: async (kind, args) => { sent.push(args.message ?? kind); if (kind === 'send_poke') { poked.resolve(); await release.promise; } return { message_id: -42 }; } }, undefined, undefined, () => [slow]);
   try {
     say(f.store, 'Guess what I had');
     f.faux.setResponses([
-      answer([call("qq_main__send_poke", { user_id: 7 }), call("qq_main__send_private_msg", { user_id: 7, message: 'Stale guess' })]),
+      answer([call("qq_main__send_poke", { user_id: 7 }), call("qq_main__send_private_msg", { user_id: 7, message: textMsg('Stale guess') })]),
       async (context, options) => {
         assert.doesNotMatch(JSON.stringify(context.messages), /It was hotpot/); deciding.resolve();
         await Promise.race([new Promise(resolve => options?.signal?.addEventListener('abort', resolve)), giveUp.promise]);
-        return answer(call("qq_main__send_private_msg", { user_id: 7, message: 'Stale guess again' }));
+        return answer(call("qq_main__send_private_msg", { user_id: 7, message: textMsg('Stale guess again') }));
       },
     ]);
     const work = f.brain.run(f.store.claim(10)!); await poked.promise;
@@ -605,9 +605,9 @@ test('a message whose observation is still being prepared when the tools finish 
     const steering = f.brain.steer(arrived); await preparing.promise;
     release.resolve(); await deciding.promise; prepared.resolve();
     assert.equal(await steering, false); f.store.releaseBatch(arrived.batchId); await work;
-    f.faux.setResponses([context => { assert.match(JSON.stringify(context.messages), /It was hotpot/); return answer(call("qq_main__send_private_msg", { user_id: 7, message: 'Hotpot, nice' })); }]);
+    f.faux.setResponses([context => { assert.match(JSON.stringify(context.messages), /It was hotpot/); return answer(call("qq_main__send_private_msg", { user_id: 7, message: textMsg('Hotpot, nice') })); }]);
     await f.brain.run(f.store.claim(10)!);
-    assert.deepEqual(sent, ['send_poke', 'Hotpot, nice']);
+    assert.deepEqual(sent, ['send_poke', textMsg('Hotpot, nice')]);
     // The send it made stale and the call stopped afterwards are one preemption.
     assert.deepEqual(f.store.logs().filter(log => log.kind === 'thought_preempted').map(log => (log.data as { phase: string }).phase).sort(), ['acting', 'calling']);
   } finally { release.resolve(); prepared.resolve(); giveUp.resolve(); f.store.close(); }
@@ -621,11 +621,11 @@ test('after maxPreemptions in a row the next decision is carried out as made', a
     const first = f.brain.run(f.store.claim(10)!); await cancelled.promise;
     say(f.store, 'Two'); const preempting = f.store.claim(10)!;
     assert.equal(await f.brain.steer(preempting), false); f.store.releaseBatch(preempting.batchId); await first;
-    f.faux.setResponses([async () => { calling.resolve(); await release.promise; return answer(call("qq_main__send_private_msg", { user_id: 7, message: 'As decided' })); }, answer('Quiet')]);
+    f.faux.setResponses([async () => { calling.resolve(); await release.promise; return answer(call("qq_main__send_private_msg", { user_id: 7, message: textMsg('As decided') })); }, answer('Quiet')]);
     const second = f.brain.run(f.store.claim(10)!); await calling.promise;
     say(f.store, 'Three'); assert.equal(await f.brain.steer(f.store.claim(10)!), true);
     release.resolve(); await second;
-    assert.deepEqual(f.sent.map(item => item.args.message), ['As decided']);
+    assert.deepEqual(f.sent.map(item => item.args.message), [textMsg('As decided')]);
     assert.equal(f.store.logs().filter(log => log.kind === 'thought_preempted').length, 1);
   } finally { release.resolve(); f.store.close(); }
 });
@@ -685,15 +685,15 @@ test('a thought cites what it had in view, not what earlier thoughts in the same
   try {
     f.cfg.memory.recentEvents = 0; // Recent events are in view of every thought; leave only what each one observed.
     const first = event(f.store, 'First message');
-    f.faux.setResponses([answer(call('qq_main__send_group_msg', { group_id: 100, message: 'One' }))]);
+    f.faux.setResponses([answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg('One') }))]);
     await f.brain.run(f.store.claim(10)!);
     const second = event(f.store, 'Second message');
     f.faux.setResponses([
-      context => { assert.ok(JSON.stringify(context).includes('First message')); return answer([call('schedule_activity', { title: 'Follow up', kind: 'commitment', at: new Date(Date.now() + 86_400_000).toISOString() }), call('qq_main__send_group_msg', { group_id: 100, message: 'Two' })]); },
+      context => { assert.ok(JSON.stringify(context).includes('First message')); return answer([call('schedule_activity', { title: 'Follow up', kind: 'commitment', at: new Date(Date.now() + 86_400_000).toISOString() }), call('qq_main__send_group_msg', { group_id: 100, message: textMsg('Two') })]); },
       answer('Rest'),
     ]);
     await f.brain.run(f.store.claim(10)!);
-    const sources = (message: string) => f.store.actions().find(action => action.args.message === message)!.sources;
+    const sources = (message: string) => f.store.actions().find(action => JSON.stringify(action.args.message) === JSON.stringify(textMsg(message)))!.sources;
     assert.deepEqual(sources('One'), [first.id]); assert.deepEqual(sources('Two'), [second.id]);
     // Forgetting the first message reaches what was done with it in view, not the plan a later thought set.
     const plan = f.store.wakes()[0]!;
@@ -838,11 +838,11 @@ test('observe-only conversation policy blocks outgoing social actions cleanly wh
     event(f.store, 'Please post in group 200', 100);
     let errorResultText = '';
     f.faux.setResponses([
-      answer(call('qq_main__send_group_msg', { group_id: 200, message: 'Should be blocked' })),
+      answer(call('qq_main__send_group_msg', { group_id: 200, message: textMsg('Should be blocked') })),
       context => {
         const last = context.messages.at(-1)!;
         errorResultText = JSON.stringify(last);
-        return answer(call('qq_main__send_group_msg', { group_id: 100, message: 'Allowed in group 100' }));
+        return answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg('Allowed in group 100') }));
       },
     ]);
     await f.brain.run(f.store.claim(10)!);

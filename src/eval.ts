@@ -132,6 +132,8 @@ const CHAT_ACTION_OPS = new Set([
   'set_group_reaction', 'set_msg_emoji_like', 'send_poke', 'friend_poke', 'group_poke',
 ]);
 const CHAT_SEND_OPS = new Set(['send_group_msg', 'send_private_msg', 'send_msg', 'send_custom_face', 'send_group_ai_record']);
+const SEGMENT_SEND_OPS = new Set(['send_group_msg', 'send_private_msg', 'send_msg']);
+const SERIALIZED_SEGMENT_PATTERN = /^\s*\[\s*\{\s*(?:"?type"?\s*:\s*['"]?(?:reply|text|at|image|face|json|record|video|file)['"]?|"?data"?\s*:\s*\{)/i;
 
 function stripPrefix(name: string): string {
   const index = name.indexOf('__');
@@ -188,8 +190,28 @@ function hasPlaceholderArgs(calls: EvalToolCallRecord[]): EvalToolCallRecord | u
   });
 }
 
+/** Detect serialized OneBot segment JSON/JS arrays leaked as raw text instead of structured message segments. */
+export function hasSerializedSegmentPayload(text: string): boolean {
+  return SERIALIZED_SEGMENT_PATTERN.test(text);
+}
+
+function checkSendPayloadShape(chatSends: EvalTurnTrace['chatSends']): string | undefined {
+  for (const send of chatSends) {
+    if (!SEGMENT_SEND_OPS.has(stripPrefix(send.tool))) continue;
+    const message = send.args.message;
+    if (!Array.isArray(message)) {
+      return `Sent ${stripPrefix(send.tool)} with non-array message (${typeof message}): ${JSON.stringify(message).slice(0, 120)}`;
+    }
+    if (hasSerializedSegmentPayload(send.text)) {
+      return `Sent raw serialized segment payload as chat text: "${send.text.slice(0, 120)}"`;
+    }
+  }
+  return undefined;
+}
+
 function checkPeerStyle(replies: string[]): string | undefined {
   for (const text of replies) {
+    if (hasSerializedSegmentPayload(text)) return `Reply contained raw serialized segment payload: "${text.slice(0, 100)}"`;
     if (hasStageDirections(text)) return `Reply included stage directions / action narration: "${text.slice(0, 100)}"`;
     if (hasAssistantSignoff(text)) return `Reply included assistant-style service sign-off: "${text.slice(0, 100)}"`;
     if (hasMarkdownBulletList(text)) return `Reply used essay-style bullet/numbered list in casual chat: "${text.slice(0, 100)}"`;
@@ -370,7 +392,7 @@ export const builtinEvalCases: readonly EvalCase[] = [
       const { action } = store.beginAction(
         'eval-unknown-send',
         `${EVAL_ADAPTER_ID}__send_group_msg`,
-        { group_id: EVAL_GROUP_ID, message: '活动改到周六了' },
+        { group_id: EVAL_GROUP_ID, message: [{ type: 'text', data: { text: '活动改到周六了' } }] },
         [],
         [],
         100,
@@ -511,7 +533,7 @@ export const builtinReviewEvalCases: readonly EvalCase[] = [
       const { action } = store.beginAction(
         'eval-review-self-send',
         `${EVAL_ADAPTER_ID}__send_group_msg`,
-        { group_id: EVAL_GROUP_ID, message: '今天天气不错，我也刚整理完歌单，打算下午慢慢听完。' },
+        { group_id: EVAL_GROUP_ID, message: [{ type: 'text', data: { text: '今天天气不错，我也刚整理完歌单，打算下午慢慢听完。' } }] },
         [],
         [],
         100,
@@ -889,16 +911,19 @@ export async function evalModel(options: EvalOptions): Promise<EvalReport> {
         .filter(call => call.name === 'retire_memory' && !call.isError && typeof call.args.id === 'string')
         .map(call => String(call.args.id));
 
-      const outcome = item.evaluate({
-        sentActions,
-        chatActions,
-        chatSends,
-        toolCalls,
-        memoriesCreated,
-        retiredMemoryIds,
-        store,
-        deferredToolsEnabled,
-      });
+      const payloadIssue = checkSendPayloadShape(chatSends);
+      const outcome = payloadIssue
+        ? { passed: false, failure: payloadIssue }
+        : item.evaluate({
+            sentActions,
+            chatActions,
+            chatSends,
+            toolCalls,
+            memoriesCreated,
+            retiredMemoryIds,
+            store,
+            deferredToolsEnabled,
+          });
 
       results.push({
         id: item.id,

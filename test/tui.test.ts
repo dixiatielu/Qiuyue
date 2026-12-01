@@ -16,7 +16,7 @@ import { callControl, handleControl, serveControl } from '../src/control.js';
 import { ActivityLine, createTui, DisplayModel, Timeline } from '../src/tui.js';
 import { loadUiLanguage } from '../src/ui-language.js';
 import { CommandInput } from '../src/tui-commands.js';
-import { config, deferred, event } from './helpers.js';
+import { config, deferred, event, textMsg } from './helpers.js';
 
 async function waitFor(predicate: () => boolean, message: string) {
   const deadline = Date.now() + 2500;
@@ -161,7 +161,7 @@ test('conversation view keeps triggers, queued observations, tool details and un
   const tools = createTools(cfg, store, { execute: async () => { entered.resolve(); await release.promise; throw new Error('receipt-unknown'); } }, () => brain.thought);
   brain = new PiBrain(cfg, store, tools, { model: faux.getModel(), stream: models.streamSimple.bind(models) }, monitor);
   event(store, 'TRIGGER_CONTENT 中文 🌙');
-  faux.setResponses([answer([fauxToolCall("qq_main__send_group_msg", { group_id: 100, message: 'VISIBLE_MESSAGE_BODY' })]), answer('MODEL_OUTPUT_NOT_SENT')]);
+  faux.setResponses([answer([fauxToolCall("qq_main__send_group_msg", { group_id: 100, message: textMsg('VISIBLE_MESSAGE_BODY') })]), answer('MODEL_OUTPUT_NOT_SENT')]);
   const running = brain.run(store.claim(10)!);
   try {
     await entered.promise;

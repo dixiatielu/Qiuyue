@@ -11,7 +11,7 @@ import { estimateTokens, estimatedContextTokens, textTokens } from '../src/conte
 import { Store } from '../src/store.js';
 import { forReview } from '../src/tools.js';
 import { LifeReader } from '../src/webui/reader.js';
-import { config, createTools, deferred, event } from './helpers.js';
+import { config, createTools, deferred, event, textMsg } from './helpers.js';
 
 const model: ModelConfig = {
   provider: 'shared-gateway', id: 'daily', apiKeyEnv: 'DAILY_KEY', api: 'openai-completions',
@@ -71,7 +71,7 @@ test('config rejects partial overrides and invalid role settings while allowing 
 
 /** A thought whose words stay in the working context: the text rides in a send, labelled past what a snapshot previews. */
 let sends = 0;
-const longSend = (label: string) => answer(call('qq_main__send_group_msg', { group_id: 100, message: `${++sends} ${'old working fact '.repeat(600)}${label}` }));
+const longSend = (label: string) => answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg(`${++sends} ${'old working fact '.repeat(600)}${label}`) }));
 function brains(independentSummary = true, sameSummaryId = false) {
   const selectedSummary = sameSummaryId ? { ...summaryModel, id: model.id } : summaryModel;
   const cfg = config(); const store = new Store(':memory:');
@@ -224,7 +224,7 @@ test('a summary sent to another endpoint strips signatures even for the same pro
     f.scripts.main.setResponses(Array.from({ length: 8 }, () => answer([
       { type: 'thinking', thinking: 'PRIVATE_REASONING', thinkingSignature: 'PRIVATE_SIGNATURE' },
       { type: 'text', text: 'Thinking aloud.', textSignature: 'PRIVATE_TEXT_SIGNATURE' },
-      { ...call('qq_main__send_group_msg', { group_id: 100, message: `${++sends} ${'old working fact '.repeat(600)}Keep source event-1.` }), thoughtSignature: 'PRIVATE_CALL_SIGNATURE' },
+      { ...call('qq_main__send_group_msg', { group_id: 100, message: textMsg(`${++sends} ${'old working fact '.repeat(600)}Keep source event-1.`) }), thoughtSignature: 'PRIVATE_CALL_SIGNATURE' },
     ])));
     f.scripts.summary.setResponses(Array.from({ length: 8 }, () => context => {
       assert.doesNotMatch(JSON.stringify(context.messages), /PRIVATE_/);

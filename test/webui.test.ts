@@ -554,7 +554,7 @@ test('the page probes a model endpoint using managed credentials and returns cap
     const tools = body.tools ?? [];
     const messages = body.messages ?? [];
     const delta = tools.some((t: any) => t.function?.name === 'probe_echo') && !messages.some((m: any) => m.role === 'tool')
-      ? { role: 'assistant', tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'probe_echo', arguments: '{"word":"ok"}' } }] }
+      ? { role: 'assistant', tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'probe_echo', arguments: '{"word":"ok","items":[{"type":"text","text":"hi"}]}' } }] }
       : { role: 'assistant', content: 'OK' };
     const chunk = { id: 'p', object: 'chat.completion.chunk', created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason: delta.tool_calls ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } };
     res.writeHead(200, { 'content-type': 'text/event-stream' });

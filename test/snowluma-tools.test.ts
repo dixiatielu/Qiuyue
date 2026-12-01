@@ -11,7 +11,7 @@ import { fauxAssistantMessage as answer, fauxToolCall as call, getCurrentSystemP
 import { allowedSnowLumaAction, findSnowLumaAction, getSnowLumaCatalog } from '../src/adapters/snowluma/catalog.js';
 import { sanitizeToolSchema } from '../src/schema.js';
 import { loadConfig } from '../src/config.js';
-import { config, event, fixture, qqEvent } from './helpers.js';
+import { config, event, fixture, qqEvent, textMsg } from './helpers.js';
 
 test('generated native tools expose canonical native names and schemas directly', async () => {
   const f = fixture();
@@ -30,15 +30,18 @@ test('generated native tools expose canonical native names and schemas directly'
       assert.doesNotMatch(JSON.stringify(tool.parameters), /"additionalProperties":true/);
       for (const [key, prop] of Object.entries((tool.parameters as any).properties ?? {})) {
         const schema = prop as Record<string, unknown>;
-        assert.ok(schema.type || schema.anyOf || schema.oneOf || schema.allOf || schema.enum || Object.hasOwn(schema, 'const'), `${action.name}.${key} must be typed`);
+        assert.ok(typeof schema.type === 'string' || Array.isArray(schema.enum) || Object.hasOwn(schema, 'const'), `${action.name}.${key} must declare a scalar top-level type`);
+        assert.equal(schema.anyOf, undefined, `${action.name}.${key} must not expose a mixed top-level anyOf`);
+        assert.equal(schema.oneOf, undefined, `${action.name}.${key} must not expose a mixed top-level oneOf`);
       }
       if (action.name === 'add_custom_face') assert.deepEqual({ ...tool.parameters, properties: { ...(tool.parameters as any).properties, desc: undefined } }, { ...sanitized, properties: { ...sanitized.properties, desc: undefined } });
       else if (['send_group_msg', 'send_private_msg', 'send_msg'].includes(action.name)) {
         const msg = (tool.parameters as any).properties.message;
-        assert.ok(Array.isArray(msg.anyOf) && msg.anyOf.length === 3, action.name);
-        assert.equal(msg.description, (action.inputSchema as any).properties.message.description);
+        assert.equal(msg.type, 'array', action.name);
+        assert.equal(msg.items?.type, 'object', action.name);
+        assert.equal(msg.anyOf, undefined, action.name);
         assert.deepEqual({ ...tool.parameters, properties: { ...(tool.parameters as any).properties, message: undefined } }, { ...sanitized, properties: { ...sanitized.properties, message: undefined } });
-      } else if (['create_flash_task', 'download_file', 'get_group_file_url', 'send_forward_msg', 'send_group_forward_msg', 'send_private_forward_msg', 'upload_forward_msg'].includes(action.name)) {
+      } else if (['create_flash_task', 'download_file', 'get_group_file_url', 'comment_qzone_public_feed', 'reply_qzone_public_feed', 'send_forward_msg', 'send_group_forward_msg', 'send_private_forward_msg', 'upload_forward_msg'].includes(action.name)) {
         assert.deepEqual(Object.keys((tool.parameters as any).properties ?? {}).sort(), Object.keys(sanitized.properties ?? {}).sort(), action.name);
       } else assert.deepEqual(tool.parameters, sanitized);
       const common = ['send_group_msg', 'send_private_msg', 'set_group_reaction', 'group_poke', 'get_msg', 'get_forward_msg', 'fetch_custom_face_detail', 'send_custom_face', 'add_custom_face', 'modify_custom_face', 'delete_msg', 'get_qzone_feeds', 'get_qzone_msg_detail', 'send_qzone_msg', 'like_qzone', 'comment_qzone', 'get_ai_characters', 'send_group_ai_record', 'set_diy_online_status'].includes(action.name);
@@ -195,11 +198,11 @@ test('native sends preserve rich messages, optional fields, private targets and 
         assert.deepEqual(JSON.parse((result.content[0] as { text: string }).text), { message_id: -42 });
         return answer(call("find_tools", { names: ['qq_main__send_private_msg'] }));
       },
-      answer(call("qq_main__send_private_msg", { user_id: 7, message: 'Private greeting' })),
+      answer(call("qq_main__send_private_msg", { user_id: 7, message: textMsg('Private greeting') })),
     ]);
     await f.brain.run(f.store.claim(10)!);
     assert.deepEqual(f.sent[0], { kind: 'send_group_msg', args: { group_id: 999, message, auto_escape: false, custom_field: { keep: true } } });
-    assert.deepEqual(f.sent[1], { kind: 'send_private_msg', args: { user_id: 7, message: 'Private greeting' } });
+    assert.deepEqual(f.sent[1], { kind: 'send_private_msg', args: { user_id: 7, message: textMsg('Private greeting') } });
     assert.equal(f.store.actions().length, 2);
   } finally { f.store.close(); }
 });
@@ -215,20 +218,42 @@ test('a quote must name a message received in that chat or one she sent; any oth
         assert.match(JSON.stringify(context.messages.at(-1)), /Message -2030972094 is neither a message in this chat nor one you sent, so nothing was sent/);
         return answer(call('qq_main__send_group_msg', { group_id: 200, message: quote('555', 'Wrong chat') as any }));
       },
-      answer(call('qq_main__send_group_msg', { group_id: 100, message: '[CQ:reply,id=1110356343]Made up in CQ' })),
       answer(call('qq_main__send_group_msg', { group_id: 100, message: quote('555', 'Right') as any })),
     ]);
     await f.brain.run(f.store.claim(10)!);
     assert.deepEqual(f.sent.map(item => item.args.message), [quote('555', 'Right')]);
     assert.equal(f.store.actions().length, 1);
-    // The receipt of her own send can be quoted, and an escaped string carries no quote at all.
+    // The receipt of her own send can be quoted, and direct CQ-code strings are still checked defensively if ever passed to execute().
     event(f.store, 'Next');
     f.faux.setResponses([answer([
       call('qq_main__send_group_msg', { group_id: 100, message: quote('-42', 'Mine') as any }),
-      call('qq_main__send_group_msg', { group_id: 100, message: '[CQ:reply,id=1]literal', auto_escape: true }),
+      call('qq_main__send_group_msg', { group_id: 100, message: textMsg('[CQ:reply,id=1]literal') }),
     ])]);
     await f.brain.run(f.store.claim(10)!);
-    assert.deepEqual(f.sent.slice(1).map(item => item.args.message), [quote('-42', 'Mine'), '[CQ:reply,id=1]literal']);
+    assert.deepEqual(f.sent.slice(1).map(item => item.args.message), [quote('-42', 'Mine'), textMsg('[CQ:reply,id=1]literal')]);
+    // Direct execute() still refuses unknown CQ quotes and accepts auto_escape strings.
+    const sendTool = f.tools.current().find(tool => tool.name === 'qq_main__send_group_msg')!;
+    await assert.rejects(sendTool.execute('cq-bad', { group_id: 100, message: '[CQ:reply,id=1110356343]Made up in CQ' }), /Message 1110356343 is neither/);
+    await sendTool.execute('cq-escaped', { group_id: 100, message: '[CQ:reply,id=1]literal', auto_escape: true });
+    assert.equal(f.sent.at(-1)?.args.message, '[CQ:reply,id=1]literal');
+  } finally { f.store.close(); }
+});
+
+test('stringified JSON segment arrays on send_group_msg are rejected by schema validation before dispatch', async () => {
+  const f = fixture();
+  try {
+    event(f.store, 'Hi');
+    f.faux.setResponses([
+      answer(call('qq_main__send_group_msg', { group_id: 100, message: '[{"type":"text","data":{"text":"Hello"}}]' })),
+      context => {
+        const result = context.messages.findLast(m => m.role === 'toolResult')!;
+        assert.equal(result.isError, true);
+        assert.match(JSON.stringify(result.content), /message.*array/i);
+        return answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg('Hello') }));
+      },
+    ]);
+    await f.brain.run(f.store.claim(10)!);
+    assert.deepEqual(f.sent.map(item => item.args.message), [textMsg('Hello')]);
   } finally { f.store.close(); }
 });
 
@@ -273,7 +298,7 @@ test('permissions use exact action names, hide denied tools and block detail que
     assert.deepEqual(denied.tools, []); assert.match(denied.hint, /not enabled/);
     f.cfg.adapters[0]!.tools = { allow: [], deny: [] };
     assert.ok(!f.tools.current().some(tool => snowlumaCatalog.some(action => action.name === tool.name)));
-    event(f.store); f.faux.setResponses([answer(call("qq_main__send_group_msg", { group_id: 100, message: 'Must not run' })), answer('Rest')]);
+    event(f.store); f.faux.setResponses([answer(call("qq_main__send_group_msg", { group_id: 100, message: textMsg('Must not run') })), answer('Rest')]);
     await f.brain.run(f.store.claim(10)!); assert.equal(f.sent.length, 0);
   } finally { f.store.close(); }
 });
@@ -284,9 +309,9 @@ test('unknown writes remain deduplicated at the budget limit and read queries st
   f.cfg.limits.actionsPerHour = 1;
   try {
     event(f.store); f.faux.setResponses([
-      answer(call("qq_main__send_group_msg", { group_id: 100, message: 'Hello' })),
+      answer(call("qq_main__send_group_msg", { group_id: 100, message: textMsg('Hello') })),
       answer(call("qq_main__get_msg", { message_id: -42 })),
-      answer(call("qq_main__send_group_msg", { message: 'Hello', group_id: 100 })),
+      answer(call("qq_main__send_group_msg", { message: textMsg('Hello'), group_id: 100 })),
       answer(call("qq_main__group_poke", { group_id: 100, user_id: 7 })), answer('Done'),
     ]);
     await f.brain.run(f.store.claim(10)!);

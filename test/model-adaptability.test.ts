@@ -37,7 +37,7 @@ import { telegramCatalog } from '../src/adapters/telegram/catalog.js';
 import { getSnowLumaCatalog } from '../src/adapters/snowluma/catalog.js';
 import { ActionNotDispatchedError } from '../src/platform.js';
 import { probeModel } from '../src/probe.js';
-import { config, createTools, event, fixture } from './helpers.js';
+import { config, createTools, event, fixture, textMsg } from './helpers.js';
 
 const baseCustom: ModelConfig = {
   provider: 'my-gateway',
@@ -185,6 +185,21 @@ test('sanitizeToolSchema resolves recursive $ref cycles, strips additionalProper
   // Clean TypeBox schemas pass through untouched.
   const pure = Type.Object({ text: Type.String(), count: Type.Optional(Type.Integer()) });
   assert.equal(sanitizeToolSchema(pure), pure);
+
+  // Homogeneous object/array anyOf unions hoist a top-level scalar type so XML tool-call parsers do not stringify them.
+  const unionObj = sanitizeToolSchema({
+    type: 'object',
+    properties: {
+      markup: {
+        anyOf: [
+          { type: 'object', properties: { inline_keyboard: { type: 'array', items: { type: 'string' } } } },
+          { type: 'object', properties: { remove_keyboard: { type: 'boolean' } } },
+        ],
+      },
+    },
+  } as any) as any;
+  assert.equal(unionObj.properties.markup.type, 'object');
+  Compile(unionObj);
 
   // Every SnowLuma (212) and Telegram (187) schema compiles cleanly with zero $ref / additionalProperties: true / array type / untyped props.
   const audit = (schema: any, name: string) => {
@@ -395,7 +410,7 @@ test('PiBrain persists sessionId across restarts on the same route and performs 
     const toolsA = createTools(cfg, store, social, () => brainA.thought);
     brainA = new PiBrain(cfg, store, toolsA, backendA);
     event(store, 'Tell me about the Moon');
-    fauxA.setResponses([answer([{ ...call('qq_main__send_group_msg', { group_id: 100, message: 'Lunar seas!' }), thoughtSignature: 'GEMINI_SECRET_SIG' }])]);
+    fauxA.setResponses([answer([{ ...call('qq_main__send_group_msg', { group_id: 100, message: textMsg('Lunar seas!') }), thoughtSignature: 'GEMINI_SECRET_SIG' }])]);
     await brainA.run(store.claim(10)!);
     assert.ok(seenSessionsA[0]);
     assert.equal(seenRetentionA[0], 'short');
@@ -436,7 +451,7 @@ test('PiBrain recovers once from provider context overflow and recoverable lengt
     // Seed 2 earlier turns so compaction has older history to condense.
     for (let i = 0; i < 2; i++) {
       event(f.store, `Old topic ${i}: ` + 'detail '.repeat(120));
-      f.faux.setResponses([answer(call('qq_main__send_group_msg', { group_id: 100, message: `Reply ${i}: ` + 'history '.repeat(120) }))]);
+      f.faux.setResponses([answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg(`Reply ${i}: ` + 'history '.repeat(120)) }))]);
       await f.brain.run(f.store.claim(10)!);
     }
 
@@ -460,7 +475,7 @@ test('PiBrain recovers once from provider context overflow and recoverable lengt
     // 2. Recoverable length (stopReason: 'length' with output < desiredMaxOutput and no toolCall) -> compacts and retries once.
     for (let i = 0; i < 2; i++) {
       event(f.store, `More old topic ${i}: ` + 'detail '.repeat(120));
-      f.faux.setResponses([answer(call('qq_main__send_group_msg', { group_id: 100, message: `More reply ${i}: ` + 'history '.repeat(120) }))]);
+      f.faux.setResponses([answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg(`More reply ${i}: ` + 'history '.repeat(120)) }))]);
       await f.brain.run(f.store.claim(10)!);
     }
     const evtLen = event(f.store, 'Question hitting recoverable length cutoff');
@@ -484,7 +499,7 @@ test('PiBrain recovers once from provider context overflow and recoverable lengt
     const recoveredBefore = f.store.logs(50).filter(log => log.kind === 'context_overflow_recovered').length;
     event(f.store, 'Truncated turn with tool call');
     f.faux.setResponses([
-      { ...answer(call('qq_main__send_group_msg', { group_id: 100, message: 'Truncated args' })), stopReason: 'length' } as AssistantMessage,
+      { ...answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg('Truncated args') })), stopReason: 'length' } as AssistantMessage,
       context => {
         const lastResult = context.messages.findLast(m => m.role === 'toolResult');
         assert.ok(lastResult?.role === 'toolResult' && lastResult.isError);
@@ -579,7 +594,7 @@ test('probeModel diagnoses OpenAI-completions compat flags, strict schemas, cons
     }
 
     if (tools.some((t: any) => t.function?.name === 'probe_echo') && !messages.some((m: any) => m.role === 'tool')) {
-      return sse({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_echo_1', type: 'function', function: { name: 'probe_echo', arguments: '{"word":"ok"}' } }] }, 'tool_calls');
+      return sse({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_echo_1', type: 'function', function: { name: 'probe_echo', arguments: '{"word":"ok","items":[{"type":"text","text":"hi"}]}' } }] }, 'tool_calls');
     }
     return sse({ role: 'assistant', content: 'OK' });
   });
@@ -631,7 +646,7 @@ test('probeModel detects when a gateway supports mid-conversation tool additions
     };
 
     if (tools.some((t: any) => t.function?.name === 'probe_echo') && !messages.some((m: any) => m.role === 'tool')) {
-      return sse({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_echo_1', type: 'function', function: { name: 'probe_echo', arguments: '{"word":"ok"}' } }] }, 'tool_calls');
+      return sse({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_echo_1', type: 'function', function: { name: 'probe_echo', arguments: '{"word":"ok","items":[{"type":"text","text":"hi"}]}' } }] }, 'tool_calls');
     }
     const serialized = JSON.stringify(body);
     if (serialized.includes('probe_secret_tool_xyz')) {
@@ -691,6 +706,45 @@ test('probeModel has a Responses gateway that accepts strict schemas declare str
     const enabled = await probeModel({ ...config, compat: { supportsStrictMode: true } }, { credential: () => 'probe-key', checkMidConvoTools: false });
     assert.equal(enabled.checks.strictTools.status, 'pass');
     assert.equal('supportsStrictMode' in enabled.suggestedCompat, false);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test('probeModel fails checks.tools if the gateway stringifies a structured array tool argument', async () => {
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    const messages = body.messages ?? [];
+    const tools = body.tools ?? [];
+    const sse = (delta: Record<string, unknown>, finish = 'stop') => {
+      const chunk = {
+        id: 'probe-str', object: 'chat.completion.chunk', created: 1, model: body.model,
+        choices: [{ index: 0, delta, finish_reason: finish }],
+        usage: { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25 },
+      };
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+    };
+    if (tools.some((t: any) => t.function?.name === 'probe_echo') && !messages.some((m: any) => m.role === 'tool')) {
+      return sse({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_echo_1', type: 'function', function: { name: 'probe_echo', arguments: '{"word":"ok","items":"[{\\"type\\":\\"text\\",\\"text\\":\\"hi\\"}]"}' } }] }, 'tool_calls');
+    }
+    return sse({ role: 'assistant', content: 'OK' });
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const port = (server.address() as { port: number }).port;
+  try {
+    const report = await probeModel({
+      ...baseCustom,
+      id: 'stringifying-gateway-model',
+      reasoning: false,
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+    }, { credential: () => 'probe-key', checkMidConvoTools: false });
+    assert.equal(report.ok, false);
+    assert.equal(report.checks.tools.status, 'fail');
+    assert.match(report.checks.tools.error!, /items.*string.*instead of array/i);
   } finally {
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -770,7 +824,7 @@ test('requiresThoughtSignatures: a Claude-to-Gemini-3 handoff flattens unsigned 
     const tools = createTools(cfg, store, social, () => brain.thought);
     brain = new PiBrain(cfg, store, tools, claudeBackend);
     event(store, 'Tell me about Tycho crater');
-    fauxClaude.setResponses([answer(call('qq_main__send_group_msg', { group_id: 100, message: 'Tycho has bright rays!' }))]);
+    fauxClaude.setResponses([answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg('Tycho has bright rays!') }))]);
     await brain.run(store.claim(10)!);
 
     // Turn 2 switches to Gemini 3 Flash (google-generative-ai): seamless handoff flattens unsigned tool turns.
@@ -798,7 +852,7 @@ test('requiresThoughtSignatures: a Claude-to-Gemini-3 handoff flattens unsigned 
     await brain.run(store.claim(10)!);
 
     assert.equal(requests.length, 2);
-    const seeded = requests[1].contents.findIndex((c: any) => (c.parts ?? []).some((p: any) => p.functionCall?.name === 'qq_main__send_group_msg' && p.functionCall.args?.message === 'Tycho has bright rays!' && !p.thoughtSignature));
+    const seeded = requests[1].contents.findIndex((c: any) => (c.parts ?? []).some((p: any) => p.functionCall?.name === 'qq_main__send_group_msg' && JSON.stringify(p.functionCall.args?.message) === JSON.stringify(textMsg('Tycho has bright rays!')) && !p.thoughtSignature));
     assert.ok(seeded >= 0);
     assert.ok(requests[1].contents.slice(seeded + 1).some((c: any) => c.role === 'user' && (c.parts ?? []).some((p: any) => typeof p.text === 'string' && p.text.includes('Fresh context after persona edit'))));
     assert.ok(!store.logs(50).some(log => log.kind === 'thought_error'));
@@ -850,7 +904,7 @@ test('compaction sets toolChoice="none" on independent summary models and retrie
     cfg.limits.contextTokens = cfg.limits.outputReserveTokens + cfg.limits.contextSafetyTokens + fixed + 2400;
 
     try {
-      const longMsg = (n: number) => answer(call('qq_main__send_group_msg', { group_id: 100, message: `turn ${n} ` + 'history detail '.repeat(600) }));
+      const longMsg = (n: number) => answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg(`turn ${n} ` + 'history detail '.repeat(600)) }));
       if (independent) {
         mainFaux.setResponses([longMsg(1), longMsg(2), answer('Done')]);
         sumFaux.setResponses(Array.from({ length: 4 }, () => answer('Compact summary of earlier turns.')));

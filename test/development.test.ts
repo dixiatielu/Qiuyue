@@ -7,7 +7,7 @@ import { Store, eventRef } from '../src/store.js';
 import { ChatRecord } from '../src/record.js';
 import { handleControl } from '../src/control.js';
 import { LifeRuntime } from '../src/runtime.js';
-import { deferred, event, fixture } from './helpers.js';
+import { deferred, event, fixture, textMsg } from './helpers.js';
 
 const limits = { entryChars: 60, scopeChars: 60 };
 function say(store: Store, actorId: number, text: string, options: { groupId?: number; messageId?: number; name?: string; at?: number; segments?: unknown[] } = {}) {
@@ -412,7 +412,7 @@ test('a thing is kept as it is said: content alone is enough beside a reply, and
     const noted = () => store.logs(80).filter(log => log.kind === 'remembered').reverse().map(log => log.data as { id: string; kind: string; where: string; defaulted?: string[] });
     // Two people speak; what she keeps about one of them rests on that one's message.
     const other = say(store, 8, '今天好冷'); const told = say(store, 7, '我在北京读研，不是上海');
-    f.faux.setResponses([answer([call('qq_main__send_group_msg', { group_id: 100, message: '记住啦' }), call('remember', { kind: 'impression', scope: 'person:qq:user:7', content: '在北京读研，不是上海' })]), answer('Must not be called')]);
+    f.faux.setResponses([answer([call('qq_main__send_group_msg', { group_id: 100, message: textMsg('记住啦') }), call('remember', { kind: 'impression', scope: 'person:qq:user:7', content: '在北京读研，不是上海' })]), answer('Must not be called')]);
     await f.brain.run(store.claim(10)!);
     assert.equal(f.faux.state.callCount, 1);
     const [kept] = store.development(['person:qq:user:7']);
@@ -420,7 +420,7 @@ test('a thing is kept as it is said: content alone is enough beside a reply, and
     assert.deepEqual(noted(), [{ id: kept!.id, kind: 'impression', where: 'conversation', defaulted: ['sources', 'title', 'importance'] }]);
     // How she wants to act is kept the same way, resting on everything in front of her; what she gives herself is kept as given.
     const teased = say(store, 7, '你这也太长了吧');
-    f.faux.setResponses([answer([call('qq_main__send_group_msg', { group_id: 100, message: '好嘛' }), call('remember', { kind: 'habit', title: '说短点', content: '群里一句就够', importance: 8, sources: [teased.id] }), call('remember', { kind: 'practice', scope: 'conversation:qq:900:group:100', content: '这里的人嫌长消息' })])]);
+    f.faux.setResponses([answer([call('qq_main__send_group_msg', { group_id: 100, message: textMsg('好嘛') }), call('remember', { kind: 'habit', title: '说短点', content: '群里一句就够', importance: 8, sources: [teased.id] }), call('remember', { kind: 'practice', scope: 'conversation:qq:900:group:100', content: '这里的人嫌长消息' })])]);
     await f.brain.run(store.claim(10)!);
     assert.equal(f.faux.state.callCount, 2);
     assert.deepEqual(store.development(['global']).map(memory => [memory.title, memory.importance, memory.sources]), [['说短点', 8, [teased.id]]]);
@@ -428,7 +428,7 @@ test('a thing is kept as it is said: content alone is enough beside a reply, and
     assert.deepEqual(noted().slice(1).map(item => item.defaulted), [undefined, ['sources', 'title', 'importance']]);
     // Remembering alone does not end a thought, so she can still answer; and the rule on evidence holds for what rests on defaults.
     say(store, 7, '在吗');
-    f.faux.setResponses([answer(call('remember', { kind: 'experience', content: 'P7 问我在不在' })), answer(call('qq_main__send_group_msg', { group_id: 100, message: '在' })), answer('Must not be called')]);
+    f.faux.setResponses([answer(call('remember', { kind: 'experience', content: 'P7 问我在不在' })), answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg('在') })), answer('Must not be called')]);
     await f.brain.run(store.claim(10)!);
     assert.equal(f.faux.state.callCount, 4);
     store.setSetting('lifeEnabled', true); store.receive({ key: 'wake:noting', kind: 'wake', at: Date.now(), text: 'Free time', payload: { wakeKind: 'life' } });
@@ -447,7 +447,7 @@ test('a review gives its sources itself, and checks against the record what was 
     const store = f.store; store.bindPlatformAccount('qq_main', { platform: 'qq', accountId: String(900) });
     f.cfg.memory.reflectionEveryEvents = 1; f.cfg.memory.revisitBatch = 0; f.cfg.compaction.idleAfterMs = 0;
     say(store, 7, '我在北京读研');
-    f.faux.setResponses([answer([call('qq_main__send_group_msg', { group_id: 100, message: '好' }), call('remember', { kind: 'impression', scope: 'person:qq:user:7', title: '读研的地方', content: '在北京读研' }), call('remember', { kind: 'note', content: '今天的日记' })])]);
+    f.faux.setResponses([answer([call('qq_main__send_group_msg', { group_id: 100, message: textMsg('好') }), call('remember', { kind: 'impression', scope: 'person:qq:user:7', title: '读研的地方', content: '在北京读研' }), call('remember', { kind: 'note', content: '今天的日记' })])]);
     let prompt = ''; let refusal = '';
     f.reviewFaux.setResponses([
       context => { prompt = JSON.stringify(context.messages); return answer(call('remember', { kind: 'experience', content: 'P7 说他在北京读研' })); },
@@ -644,10 +644,10 @@ test('a review runs beside a conversation: new messages reach the thought, never
     f.faux.setResponses([context => {
       release.resolve();
       assert.doesNotMatch(exchanges(context.messages), /memory_maintenance/);
-      return answer(call("qq_main__send_group_msg", { group_id: 100, message: 'Here' }));
+      return answer(call("qq_main__send_group_msg", { group_id: 100, message: textMsg('Here') }));
     }]);
     await runtime.tick(); await runtime.idle();
-    assert.deepEqual(f.sent.map(item => item.args.message), ['Here']);
+    assert.deepEqual(f.sent.map(item => item.args.message), [textMsg('Here')]);
     assert.equal(f.faux.state.callCount, 1); assert.equal(f.reviewFaux.state.callCount, 2);
     assert.doesNotMatch(exchanges(f.brain.agent.state.messages), /memory_maintenance/);
     assert.equal(f.reviewer.agent.state.messages.length, 1);

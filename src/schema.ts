@@ -41,6 +41,22 @@ function isTypedSchema(node: Record<string, unknown>): boolean {
   );
 }
 
+function homogeneousUnionType(node: Record<string, unknown>): string | undefined {
+  if (typeof node.type === 'string' || Array.isArray(node.type)) return undefined;
+  const branches = Array.isArray(node.anyOf) ? node.anyOf : Array.isArray(node.oneOf) ? node.oneOf : undefined;
+  if (!branches || !branches.length) return undefined;
+  let shared: string | undefined;
+  for (const branch of branches) {
+    if (!branch || typeof branch !== 'object' || Array.isArray(branch)) return undefined;
+    const t = (branch as Record<string, unknown>).type;
+    if (typeof t !== 'string') return undefined;
+    if (shared === undefined) shared = t;
+    else if (shared !== t) return undefined;
+  }
+  // Hoist object/array scalar type onto homogeneous unions (e.g. Telegram reply_markup) so XML tool parsers recognize them.
+  return shared === 'object' || shared === 'array' ? shared : undefined;
+}
+
 function needsSanitization(value: unknown, inSchemaMap = false): boolean {
   if (Array.isArray(value)) return value.some(item => needsSanitization(item, false));
   if (!value || typeof value !== 'object') return false;
@@ -59,6 +75,7 @@ function needsSanitization(value: unknown, inSchemaMap = false): boolean {
   if (obj.additionalProperties === true) return true;
   if (obj.type === 'array' && obj.items === undefined) return true;
   if (obj.properties !== undefined && !isTypedSchema(obj)) return true;
+  if (homogeneousUnionType(obj) !== undefined) return true;
   for (const [key, child] of Object.entries(obj)) {
     if (SCHEMA_META_KEYS.has(key)) return true;
     if (LITERAL_KEYS.has(key)) continue;
@@ -146,6 +163,10 @@ function sanitizeNode(value: unknown, root: Record<string, unknown>, seenRefs: R
 
   if (out.properties !== undefined && !isTypedSchema(out)) {
     out.type = 'object';
+  }
+  const hoisted = homogeneousUnionType(out);
+  if (hoisted !== undefined) {
+    out.type = hoisted;
   }
   if (out.type === 'array' && out.items === undefined) {
     out.items = structuredClone(ANY_JSON_ITEM);

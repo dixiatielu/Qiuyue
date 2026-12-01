@@ -16,7 +16,7 @@ import { createTools } from './helpers.js';
 import { callControl, handleControl, serveControl } from '../src/control.js';
 import { followDisplay } from '../src/display-client.js';
 import { DisplayModel } from '../src/tui.js';
-import { config, deferred, event } from './helpers.js';
+import { config, deferred, event, textMsg } from './helpers.js';
 
 export async function waitFor(predicate: () => boolean, message = 'condition', ms = 2500) {
   const deadline = Date.now() + ms;
@@ -56,7 +56,7 @@ test('real Pi deltas, queued steering and tool execution appear live while unkno
   const source = event(store, 'First message');
   const batch = store.claim(10)!;
   faux.setResponses([
-    answer([fauxThinking('private-thought-never-publish'), fauxText('This is public text appearing one character at a time.'), fauxToolCall("qq_main__send_group_msg", { group_id: 100, message: 'Hello' })]),
+    answer([fauxThinking('private-thought-never-publish'), fauxText('This is public text appearing one character at a time.'), fauxToolCall("qq_main__send_group_msg", { group_id: 100, message: textMsg('Hello') })]),
     answer('Stay quiet'),
   ]);
   const running = brain.run(batch);

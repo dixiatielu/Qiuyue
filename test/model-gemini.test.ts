@@ -7,7 +7,7 @@ import { createModelBackend, resolveModel, type ModelConfig } from '../src/model
 import { PiBrain } from '../src/brain.js';
 import { Store } from '../src/store.js';
 import { remoteModels, type ProviderProfile } from '../src/webui/providers.js';
-import { config, createTools, event } from './helpers.js';
+import { config, createTools, event, textMsg } from './helpers.js';
 
 const gemini: ModelConfig = {
   provider: 'openai', id: 'gemini-3-flash-preview', api: 'google-generative-ai',
@@ -89,7 +89,7 @@ test('Gemini fresh context after a prompt change seeds recent chat actions with 
     const chunks: Buffer[] = []; for await (const chunk of request) chunks.push(Buffer.from(chunk));
     requests.push({ body: JSON.parse(Buffer.concat(chunks).toString()) });
     const parts = requests.length === 1
-      ? [{ functionCall: { name: 'qq_main__send_group_msg', args: { group_id: 100, message: 'Akizuki' } }, thoughtSignature: sendSignature }]
+      ? [{ functionCall: { name: 'qq_main__send_group_msg', args: { group_id: 100, message: textMsg('Akizuki') } }, thoughtSignature: sendSignature }]
       : [{ text: 'Quiet' }];
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.end(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP', index: 0 }], usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10, thoughtsTokenCount: 5, totalTokenCount: 115 } })}\n\n`);

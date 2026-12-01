@@ -58,12 +58,25 @@ const forwardNode = {
   },
 };
 const flashFile = {
-  anyOf: [
-    { type: 'string' },
-    { type: 'object', properties: { file: { type: 'string' }, name: { type: 'string' } }, required: ['file'] },
-  ],
+  type: 'object',
+  properties: {
+    file: { type: 'string' },
+    name: { type: 'string' },
+  },
+  required: ['file'],
 };
-/** Type untyped SnowLuma fields explicitly and sanitize schemas for cross-provider tool calling (ADR-0023). */
+const forwardNewsItem = {
+  type: 'object',
+  properties: {
+    text: { type: 'string' },
+  },
+  required: ['text'],
+};
+/**
+ * Normalize SnowLuma parameter schemas to single scalar top-level types and sanitize for cross-provider tool calling (ADR-0023).
+ * Mixed-type `anyOf` unions containing arrays/objects break XML tool-call parsers (e.g. DashScope Qwen4 stringifies any parameter
+ * without a scalar top-level `type`), cause stochastic stringification on other models, and are unsupported in strict schema mode.
+ */
 function normalizeParameters(action: SnowLumaActionDefinition) {
   const schema = action.inputSchema as Record<string, any>;
   const props = schema?.properties;
@@ -71,25 +84,42 @@ function normalizeParameters(action: SnowLumaActionDefinition) {
   let changed = false;
   const nextProps: Record<string, unknown> = { ...props };
   for (const [key, value] of Object.entries(props)) {
-    if (!value || typeof value !== 'object' || 'type' in value || 'anyOf' in value || 'oneOf' in value) continue;
+    if (!value || typeof value !== 'object') continue;
     const desc = typeof (value as { description?: unknown }).description === 'string' ? (value as { description: string }).description : '';
+    if (key === 'content' && (action.name === 'comment_qzone_public_feed' || action.name === 'reply_qzone_public_feed')) {
+      const { anyOf: _anyOf, oneOf: _oneOf, ...rest } = value as Record<string, unknown>;
+      nextProps[key] = {
+        ...rest,
+        type: 'string',
+        minLength: 1,
+        description: action.name === 'comment_qzone_public_feed' ? '非空评论文本，原样发送。' : '非空回复文本，原样发送。',
+      };
+      changed = true;
+      continue;
+    }
+    if ('type' in value || 'anyOf' in value || 'oneOf' in value) continue;
     if (key === 'message' && desc.includes('OneBot message')) {
-      nextProps[key] = { ...value, anyOf: [{ type: 'string' }, { type: 'array', items: oneBotSegment }, oneBotSegment] };
+      nextProps[key] = {
+        ...value,
+        description: 'Array of OneBot message segments, e.g. [{"type":"text","data":{"text":"..."}}]. In segment arrays, text segments whose text field is exactly "" are compatibility placeholders and do not count as sendable segments; missing, null, and whitespace-only text remain subject to normal validation.',
+        type: 'array',
+        items: oneBotSegment,
+      };
       changed = true;
     } else if ((key === 'messages' || key === 'message') && /forward_msg$/.test(action.name)) {
       nextProps[key] = { ...value, type: 'array', items: forwardNode };
       changed = true;
     } else if (key === 'news' && /forward_msg$/.test(action.name)) {
-      nextProps[key] = { ...value, type: 'array', items: { anyOf: [{ type: 'object', properties: { text: { type: 'string' } } }, { type: 'string' }] } };
+      nextProps[key] = { ...value, type: 'array', items: forwardNewsItem };
       changed = true;
     } else if (key === 'files' && action.name === 'create_flash_task') {
-      nextProps[key] = { ...value, anyOf: [...flashFile.anyOf, { type: 'array', items: flashFile }] };
+      nextProps[key] = { ...value, description: '文件数组，每项为 { file, name? }。', type: 'array', items: flashFile };
       changed = true;
     } else if (key === 'headers' && action.name === 'download_file') {
-      nextProps[key] = { ...value, anyOf: [{ type: 'object', additionalProperties: { type: 'string' } }, { type: 'array', items: { type: 'string' } }, { type: 'string' }] };
+      nextProps[key] = { ...value, type: 'object', additionalProperties: { type: 'string' } };
       changed = true;
     } else if (key === 'busid' && action.name === 'get_group_file_url') {
-      nextProps[key] = { ...value, anyOf: [{ type: 'integer' }, { type: 'string' }] };
+      nextProps[key] = { ...value, type: 'integer' };
       changed = true;
     }
   }
@@ -228,7 +258,7 @@ export function snowlumaToolsPlugin(config: Config, account: AdapterConfig, adap
         'get_ai_characters', 'send_group_ai_record',
         'set_diy_online_status',
       ]);
-      const quote = 'To quote a message, make the first segment {"type":"reply","data":{"id":"<messageId>"}} using the messageId of an actual message event or send receipt (negative values are valid), followed by text segments, for example [{"type":"reply","data":{"id":"-12"}},{"type":"text","data":{"text":"..."}}]. A plain string sends without a quote.';
+      const quote = 'Pass message as an array of OneBot segments, for example [{"type":"text","data":{"text":"..."}}]. To quote a message, make the first segment {"type":"reply","data":{"id":"<messageId>"}} using the messageId of an actual message event or send receipt (negative values are valid), followed by text segments, for example [{"type":"reply","data":{"id":"-12"}},{"type":"text","data":{"text":"..."}}].';
       const usage: Record<string, string> = {
         set_diy_online_status: 'Keep wording brief, for example 听歌中. If QQ returns "set status fail", it rejected the status; choose shorter, simpler wording before another attempt. QQ does not report the specific reason for this rejection.',
         send_group_msg: quote,

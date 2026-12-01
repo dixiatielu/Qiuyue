@@ -3,7 +3,7 @@ import { qqEvent } from './helpers.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fauxAssistantMessage as answer, fauxText, fauxThinking, fauxToolCall as call, getCurrentSystemPrompt, getCurrentTools, toToolDeclaration, type Message } from '@earendil-works/pi-ai';
-import { deferred, fixture, event } from './helpers.js';
+import { deferred, fixture, event, textMsg } from './helpers.js';
 import { LifeRuntime } from '../src/runtime.js';
 import { normalizeEvent } from '../src/adapters/snowluma/index.js';
 import { textTokens, toModelMessages } from '../src/context.js';
@@ -305,7 +305,7 @@ test('a delta repeats neither a memory already shown nor an action result alread
     from(7, 'Hi');
     f.faux.setResponses([context => {
       assert.deepEqual(ids(updates(context.messages).at(-1).impressions), [seven.id]);
-      return answer(call("qq_main__send_group_msg", { group_id: 100, message: 'Hi' }));
+      return answer(call("qq_main__send_group_msg", { group_id: 100, message: textMsg('Hi') }));
     }]);
     await f.brain.run(f.store.claim(20)!);
     from(8, 'Hello');
