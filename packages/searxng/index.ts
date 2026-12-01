@@ -52,6 +52,16 @@ const braveFreshness: Record<SearchTimeRange, string> = {
   year: 'py',
 };
 
+/** Map BCP-47 language tags to Brave Search API search_lang codes (Brave rejects bare "zh"). */
+export function braveSearchLang(language: string): string | undefined {
+  const normalized = language.trim().toLowerCase().replace(/_/g, '-');
+  if (!normalized) return undefined;
+  if (normalized === 'zh' || /^zh-(?:cn|sg|hans)(?:-|$)/.test(normalized)) return 'zh-hans';
+  if (/^zh-(?:tw|hk|mo|hant)(?:-|$)/.test(normalized)) return 'zh-hant';
+  if (normalized === 'pt-br' || normalized === 'pt-pt') return normalized;
+  return normalized.split('-')[0] || undefined;
+}
+
 function cleanText(value: unknown, max = 1000): string {
   if (typeof value !== 'string') return '';
   return value
@@ -297,8 +307,8 @@ export class OpenWebSearch {
       count: String(options.count),
     });
     if (options.timeRange) params.set('freshness', braveFreshness[options.timeRange]);
-    const language = this.settings.language.trim();
-    if (language) params.set('search_lang', language.split('-')[0]!.toLowerCase());
+    const searchLang = braveSearchLang(this.settings.language);
+    if (searchLang) params.set('search_lang', searchLang);
 
     const data = await this.network.json(`${providerEndpoints.brave}?${params.toString()}`, {
       method: 'GET',

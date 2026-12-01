@@ -139,7 +139,7 @@ test('searxng plugin supports tavily, bocha, and brave presets with strict auth 
   assert.equal(bReq.url.href, 'https://api.bochaai.com/v1/web-search');
   assert.deepEqual(JSON.parse(String(bReq.init?.body)), { query: '油画', count: 4, summary: true, freshness: 'oneDay' });
 
-  // Brave
+  // Brave (en-US -> en, zh-CN -> zh-hans, zh-TW -> zh-hant)
   const brave = await loadSearchPlugin(t, fetcher, { provider: 'brave', apiKeyEnv: 'BRAVE_API_KEY', language: 'en-US' }, 'brave-key');
   const brOut = await brave.run({ query: 'synth', timeRange: 'year', count: 2 });
   assert.equal(brOut.result.provider, 'brave');
@@ -149,6 +149,14 @@ test('searxng plugin supports tavily, bocha, and brave presets with strict auth 
   assert.equal(brReq.url.searchParams.get('freshness'), 'py');
   assert.equal(brReq.url.searchParams.get('search_lang'), 'en');
   assert.equal(new Headers(brReq.init?.headers).get('x-subscription-token'), 'brave-key');
+
+  const braveZhCn = await loadSearchPlugin(t, fetcher, { provider: 'brave', apiKeyEnv: 'BRAVE_API_KEY', language: 'zh-CN' }, 'brave-key');
+  await braveZhCn.run({ query: '秋月' });
+  assert.equal(calls.at(-1)!.url.searchParams.get('search_lang'), 'zh-hans');
+
+  const braveZhTw = await loadSearchPlugin(t, fetcher, { provider: 'brave', apiKeyEnv: 'BRAVE_API_KEY', language: 'zh-TW' }, 'brave-key');
+  await braveZhTw.run({ query: '秋月' });
+  assert.equal(calls.at(-1)!.url.searchParams.get('search_lang'), 'zh-hant');
 
   // Missing API key fails before hitting network.
   const callsBefore = calls.length;

@@ -23,6 +23,8 @@ export interface MusicTrack {
   durationSeconds?: number;
   previewUrl?: string;
   previewMimeType?: string;
+  previewSeconds?: number;
+  previewIsFullTrack?: boolean;
 }
 
 export interface MusicArtist {
@@ -212,7 +214,7 @@ export class MusicClient {
       ...(genre ? { genre } : {}),
       ...(releaseDate ? { releaseDate } : {}),
       ...(Number.isFinite(durationMs) && durationMs > 0 ? { durationSeconds: Math.round(durationMs / 1000) } : {}),
-      ...(previewUrl ? { previewUrl, previewMimeType: inferAudioMimeType(previewUrl) } : {}),
+      ...(previewUrl ? { previewUrl, previewMimeType: inferAudioMimeType(previewUrl), previewSeconds: 30, previewIsFullTrack: false } : {}),
     };
   }
 
@@ -226,7 +228,32 @@ export class MusicClient {
     return { id: `itunes:artist:${idNum}`, source: 'itunes', name, url, ...(genre ? { genre } : {}) };
   }
 
-  private mapNeteaseTrack(raw: any, previewUrl?: string): MusicTrack | undefined {
+  private parseNeteaseAudio(entry: any, trackDurationSeconds?: number): Pick<MusicTrack, 'previewUrl' | 'previewMimeType' | 'previewSeconds' | 'previewIsFullTrack'> {
+    const safeUrl = safePublicHostUrl(entry?.url, allowedPreviewHosts);
+    if (!safeUrl) return {};
+    const trial = entry?.freeTrialInfo;
+    const isTrial = Boolean(trial && typeof trial === 'object');
+    const timeMs = Number(entry?.time);
+    let previewSeconds: number | undefined;
+    if (Number.isFinite(timeMs) && timeMs > 0) {
+      previewSeconds = Math.round(timeMs / 1000);
+    } else if (isTrial) {
+      const start = Number(trial.start);
+      const end = Number(trial.end);
+      if (Number.isFinite(start) && Number.isFinite(end) && end > start) previewSeconds = Math.round(end - start);
+    }
+    const previewIsFullTrack = isTrial
+      ? false
+      : trial === null || (previewSeconds !== undefined && trackDurationSeconds !== undefined && previewSeconds >= trackDurationSeconds - 5);
+    return {
+      previewUrl: safeUrl,
+      previewMimeType: inferAudioMimeType(safeUrl),
+      ...(previewSeconds !== undefined ? { previewSeconds } : {}),
+      previewIsFullTrack,
+    };
+  }
+
+  private mapNeteaseTrack(raw: any, audioEntry?: any): MusicTrack | undefined {
     const idNum = Number(raw?.id);
     if (!Number.isSafeInteger(idNum) || idNum <= 0) return undefined;
     const title = cleanText(raw.name, 300);
@@ -237,7 +264,8 @@ export class MusicClient {
     const album = cleanText(albumObj?.name, 250) || undefined;
     const cover = safePublicHostUrl(albumObj?.picUrl, allowedCoverHosts);
     const durationMs = Number(raw.dt ?? raw.duration);
-    const safePreview = previewUrl ? safePublicHostUrl(previewUrl, allowedPreviewHosts) : undefined;
+    const durationSeconds = Number.isFinite(durationMs) && durationMs > 0 ? Math.round(durationMs / 1000) : undefined;
+    const audioInfo = audioEntry ? this.parseNeteaseAudio(audioEntry, durationSeconds) : {};
     return {
       id: `netease:${idNum}`,
       source: 'netease',
@@ -246,8 +274,8 @@ export class MusicClient {
       ...(album ? { album } : {}),
       url: `https://music.163.com/#/song?id=${idNum}`,
       ...(cover ? { cover } : {}),
-      ...(Number.isFinite(durationMs) && durationMs > 0 ? { durationSeconds: Math.round(durationMs / 1000) } : {}),
-      ...(safePreview ? { previewUrl: safePreview, previewMimeType: inferAudioMimeType(safePreview) } : {}),
+      ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+      ...audioInfo,
     };
   }
 
@@ -318,12 +346,12 @@ export class MusicClient {
       if (!this.customBase) throw new Error('Reading a netease track requires music.customApiBaseUrl to be configured.');
       const data = await this.network.json(`${this.customBase}/song/detail?ids=${encodeURIComponent(parsed.rawId)}`, { headers: this.customHeaders() }, signal);
       const raw = Array.isArray(data?.songs) ? data.songs[0] : undefined;
-      let previewUrl: string | undefined;
+      let audioEntry: any;
       try {
         const audio = await this.network.json(`${this.customBase}/song/url?id=${encodeURIComponent(parsed.rawId)}`, { headers: this.customHeaders() }, signal);
-        previewUrl = typeof audio?.data?.[0]?.url === 'string' ? audio.data[0].url : undefined;
+        audioEntry = audio?.data?.[0];
       } catch { signal?.throwIfAborted(); /* audio preview optional */ }
-      const track = raw ? this.mapNeteaseTrack(raw, previewUrl) : undefined;
+      const track = raw ? this.mapNeteaseTrack(raw, audioEntry) : undefined;
       if (!track) throw new Error('Track not found on the configured NetEase music service.');
       return track;
     }
@@ -407,8 +435,8 @@ export class MusicClient {
       if (parsed) {
         try {
           const audio = await this.network.json(`${this.customBase}/song/url?id=${encodeURIComponent(parsed.rawId)}`, { headers: this.customHeaders() }, signal);
-          const safePreview = safePublicHostUrl(audio?.data?.[0]?.url, allowedPreviewHosts);
-          if (safePreview) track = { ...track, previewUrl: safePreview, previewMimeType: inferAudioMimeType(safePreview) };
+          const audioInfo = this.parseNeteaseAudio(audio?.data?.[0], track.durationSeconds);
+          if (audioInfo.previewUrl) track = { ...track, ...audioInfo };
         } catch { signal?.throwIfAborted(); }
       }
     }
@@ -431,24 +459,33 @@ export class MusicClient {
     }
 
     const hasPreview = Boolean(track.previewUrl);
-    const previewSeconds = track.source === 'itunes' ? 30 : Math.min(track.durationSeconds ?? 30, 30);
+    const previewSeconds = track.source === 'itunes' ? 30 : track.previewSeconds;
+    const isFullTrack = track.source === 'itunes' ? false : Boolean(track.previewIsFullTrack);
     const preview = hasPreview ? {
       available: true,
       index: 0,
-      seconds: previewSeconds,
+      ...(previewSeconds !== undefined ? { seconds: previewSeconds } : {}),
       url: track.previewUrl!,
       mimeType: track.previewMimeType ?? inferAudioMimeType(track.previewUrl!),
-      isFullTrack: false,
-      note: '30-second audio preview snippet only, not the full song.',
+      isFullTrack,
+      note: isFullTrack
+        ? 'Full track audio from the configured music service (subject to host media duration and size limits).'
+        : previewSeconds !== undefined
+          ? `${previewSeconds}-second audio preview snippet only, not the full song.`
+          : 'Audio stream from the configured music service (duration is measured from audio bytes when fetched).',
     } : {
       available: false,
       isFullTrack: false,
       note: 'No audio preview URL is available for this track.',
     };
 
-    const perception = hasPreview
-      ? 'Track metadata and available lyrics. You have NOT heard this song yet. Audio 0 on this sourceId is a 30-second preview snippet (not the full track): call view_event_media with this sourceId and index 0 to listen to the 30-second preview if your model supports audio. Do not describe a 30-second preview as having heard the full track. Cover art can be viewed with view_event_image using this sourceId and cover URL.'
-      : 'Track metadata and available lyrics only. No audio preview is available, so you have NOT heard the song. Cover art can be viewed with view_event_image using this sourceId and cover URL.';
+    const perception = !hasPreview
+      ? 'Track metadata and available lyrics only. No audio preview is available, so you have NOT heard the song. Cover art can be viewed with view_event_image using this sourceId and cover URL.'
+      : isFullTrack
+        ? 'Track metadata and available lyrics. You have NOT heard this song yet. Audio 0 on this sourceId is the track audio from the configured service: call view_event_media with this sourceId and index 0 to listen if your model supports audio (subject to host media duration and size limits). Cover art can be viewed with view_event_image using this sourceId and cover URL.'
+        : previewSeconds !== undefined
+          ? `Track metadata and available lyrics. You have NOT heard this song yet. Audio 0 on this sourceId is a ${previewSeconds}-second preview snippet (not the full track): call view_event_media with this sourceId and index 0 to listen to the ${previewSeconds}-second preview if your model supports audio. Do not describe a preview snippet as having heard the full track. Cover art can be viewed with view_event_image using this sourceId and cover URL.`
+          : 'Track metadata and available lyrics. You have NOT heard this song yet. Audio 0 on this sourceId is playable audio from the configured service (duration is verified from its bytes when fetched; do not assume it is the full track unless confirmed): call view_event_media with this sourceId and index 0 to listen if your model supports audio. Cover art can be viewed with view_event_image using this sourceId and cover URL.';
 
     return {
       track,
@@ -462,20 +499,20 @@ export class MusicClient {
     };
   }
 
-  /** Expose the 30-second audio preview from a recorded music reading to view_event_media (ADR-0029). */
-  audioPreview(reading: Record<string, unknown>): { seconds: number; locate(signal: AbortSignal): Promise<MediaLocation> } | undefined {
+  /** Expose playable audio from a recorded music reading to view_event_media (ADR-0029). */
+  audioPreview(reading: Record<string, unknown>): { seconds?: number; locate(signal: AbortSignal): Promise<MediaLocation> } | undefined {
     const preview = reading.preview as { available?: unknown; url?: unknown; mimeType?: unknown; seconds?: unknown } | undefined;
     if (!preview || preview.available !== true) return undefined;
     const url = safePublicHostUrl(preview.url, allowedPreviewHosts);
     if (!url) return undefined;
     const mimeType = typeof preview.mimeType === 'string' && preview.mimeType.startsWith('audio/') ? preview.mimeType : inferAudioMimeType(url);
-    const seconds = typeof preview.seconds === 'number' && Number.isFinite(preview.seconds) && preview.seconds > 0 ? Math.min(preview.seconds, 60) : 30;
+    const seconds = typeof preview.seconds === 'number' && Number.isFinite(preview.seconds) && preview.seconds > 0 ? preview.seconds : undefined;
     return {
-      seconds,
+      ...(seconds !== undefined ? { seconds } : {}),
       locate: async () => ({
         url,
         mimeType,
-        seconds,
+        ...(seconds !== undefined ? { seconds } : {}),
         headers: { 'User-Agent': agent },
       }),
     };

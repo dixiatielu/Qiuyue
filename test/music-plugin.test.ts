@@ -24,6 +24,7 @@ function musicTransport() {
     instrumental: false,
     lyricsFail: false,
     previewUrl: 'https://audio-ssl.itunes.apple.com/itunes-assets/sample-preview.m4a',
+    neteaseAudio: { url: 'https://m7.music.126.net/preview.mp3', time: 269_000, freeTrialInfo: null } as Record<string, unknown>,
   };
   const requests: { url: URL; init?: RequestInit }[] = [];
   const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -66,8 +67,13 @@ function musicTransport() {
       if (url.pathname === '/cloudsearch') {
         return json({ result: { songs: [{ id: 186016, name: 'Qing Tian', ar: [{ name: 'Jay Chou' }], al: { name: 'Ye Hui Mei', picUrl: 'https://p1.music.126.net/cover.jpg' }, dt: 269_000 }] } });
       }
+      if (url.pathname === '/song/detail') {
+        const id = Number(url.searchParams.get('ids'));
+        return json({ songs: [{ id, name: `Track ${id}`, ar: [{ name: 'Artist' }], al: { name: 'Album' }, dt: 360_000 }] });
+      }
       if (url.pathname === '/song/url') {
-        return json({ data: [{ id: 186016, url: 'https://m7.music.126.net/preview.mp3' }] });
+        const id = Number(url.searchParams.get('id'));
+        return json({ data: [{ id, ...state.neteaseAudio }] });
       }
       if (url.pathname === '/lyric') {
         return json({ lrc: { lyric: '[00:01.00] Story of the little yellow flower' } });
@@ -261,6 +267,35 @@ test('music plugin supports optional custom NetEase API and QQ link sharing with
   assert.match(read.result.lyrics.plain, /little yellow flower/);
   assert.equal(read.result.preview.available, true);
   assert.equal(read.result.preview.mimeType, 'audio/mpeg');
+  assert.equal(read.result.preview.seconds, 269);
+  assert.equal(read.result.preview.isFullTrack, true);
+  const fullMedia = h.f.plugins.media(h.f.store.event(read.sourceId)!)[0]!;
+  assert.equal(fullMedia.seconds, 269, 'full-length NetEase audio must not be clamped to 30s or 60s');
+  assert.equal((await fullMedia.locate!()).seconds, 269);
+
+  // Full NetEase track longer than limits.maxMediaSeconds is refused by view_event_media instead of bypassing limits.
+  transport.state.neteaseAudio = { url: 'https://m7.music.126.net/long.mp3', time: 360_000, freeTrialInfo: null };
+  const longRead = await h.run('music_read', { id: 'netease:186017' });
+  assert.equal(longRead.result.preview.seconds, 360);
+  assert.equal(longRead.result.preview.isFullTrack, true);
+  h.f.tools.perceiveWith({ api: 'google-generative-ai', input: ['text', 'image', 'audio'] } as never);
+  await assert.rejects(h.tool('view_event_media')!.execute('long-audio', { id: longRead.sourceId, index: 0 }), /at most \d+s can be perceived/);
+
+  // NetEase VIP trial snippet reports exact freeTrialInfo duration and isFullTrack: false.
+  transport.state.neteaseAudio = { url: 'https://m7.music.126.net/trial.mp3', freeTrialInfo: { start: 30, end: 60 } };
+  const trialRead = await h.run('music_read', { id: 'netease:186018' });
+  assert.equal(trialRead.result.preview.seconds, 30);
+  assert.equal(trialRead.result.preview.isFullTrack, false);
+  assert.match(trialRead.result.perception, /30-second preview snippet/);
+
+  // When NetEase gives neither time nor freeTrialInfo, omit seconds from locate() so host measures real bytes.
+  transport.state.neteaseAudio = { url: 'https://m7.music.126.net/unknown.mp3' };
+  const unknownDurRead = await h.run('music_read', { id: 'netease:186019' });
+  assert.equal(unknownDurRead.result.preview.seconds, undefined);
+  assert.equal(unknownDurRead.result.preview.isFullTrack, false);
+  const unknownMedia = h.f.plugins.media(h.f.store.event(unknownDurRead.sourceId)!)[0]!;
+  assert.equal(unknownMedia.seconds, undefined);
+  assert.equal((await unknownMedia.locate!()).seconds, undefined);
 
   // Share to QQ group.
   const shared = await h.run('music_share', { id: 'netease:186016', group_id: 100 });
