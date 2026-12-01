@@ -32,6 +32,11 @@ export interface Memory {
   active: boolean;
   createdAt: number;
 }
+export interface RestWatch {
+  people?: string[];
+  conversations?: string[];
+  keywords?: string[];
+}
 export interface Wake {
   id: string;
   title: string;
@@ -40,6 +45,8 @@ export interface Wake {
   status: 'pending' | 'queued' | 'done' | 'cancelled';
   /** The digital life rests until this wake: no free-time wake comes before it (ADR-0015). */
   rest?: boolean;
+  /** Optional early-wake conditions while resting (ADR-0016). */
+  watch?: RestWatch;
 }
 /** Something pursued over days, such as a song being learned or a series being followed, with where it stands now. */
 export interface Pursuit {

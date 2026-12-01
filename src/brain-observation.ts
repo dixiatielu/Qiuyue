@@ -11,7 +11,7 @@ import { prepareModelImage } from './image.js';
 import type { ThoughtContext, ToolSet } from './tools.js';
 import { estimateTokens, IMAGE_TOKENS, OBSERVATION_PREFIX } from './context.js';
 import { actionSummary, type RuntimeSnapshot } from './runtime-context.js';
-import { ChatRecord, observationText, recordTime } from './record.js';
+import { ChatRecord, DEFAULT_TIME_ZONE, observationText, recordOffset, recordTime } from './record.js';
 import { memoriesInView, type SemanticRecall } from './recall.js';
 import type { OnlineActivity } from './plugins.js';
 import { mediaCarriage, type ModelOwner } from './model-config.js';
@@ -44,17 +44,75 @@ export function stableJson(value: unknown): string {
 }
 
 /** Local date, weekday, and time; models often misjudge the weekday when left to work it out from an ISO timestamp. */
-export function localParts(at: number) {
-  return Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'long', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(at).map(part => [part.type, part.value]));
+export function localParts(at: number, timeZone = DEFAULT_TIME_ZONE) {
+  return Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'long', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(at).map(part => [part.type, part.value]));
 }
 
-export function localTime(at: number) {
-  const parts = localParts(at);
-  return `${parts.year}-${parts.month}-${parts.day} ${parts.weekday} ${parts.hour}:${parts.minute}`;
+export function localTime(at: number, timeZone = DEFAULT_TIME_ZONE) {
+  const parts = localParts(at, timeZone);
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.weekday} ${parts.hour === '24' ? '00' : parts.hour}:${parts.minute}`;
 }
 
 /** A day of life runs from 05:00 local time, so staying up past midnight does not start the next one. */
-export const lifeDay = (at: number) => localTime(at - 5 * 3_600_000).slice(0, 10);
+export const lifeDay = (at: number, timeZone = DEFAULT_TIME_ZONE) => localTime(at - 5 * 3_600_000, timeZone).slice(0, 10);
+
+const SOUTHERN_ZONE_PREFIXES = ['Australia/', 'Antarctica/', 'Pacific/Auckland', 'Pacific/Chatham', 'Pacific/Fiji', 'America/Argentina/', 'America/Sao_Paulo', 'America/Santiago', 'America/Montevideo', 'America/Asuncion', 'Africa/Johannesburg'];
+const FIXED_DATE_MARKERS: Record<string, string> = {
+  '01-01': "New Year's Day (元旦)",
+  '02-14': "Valentine's Day (情人节)",
+  '05-01': 'Labor Day (劳动节)',
+  '06-01': "Children's Day (儿童节)",
+  '10-01': 'National Day (国庆节)',
+  '10-31': 'Halloween (万圣节前夜)',
+  '12-24': 'Christmas Eve (平安夜)',
+  '12-25': 'Christmas Day (圣诞节)',
+  '12-31': "New Year's Eve (跨年夜)",
+};
+const LUNAR_DATE_MARKERS: Record<string, string> = {
+  '1/1': 'Spring Festival (春节)',
+  '1/15': 'Lantern Festival (元宵节)',
+  '5/5': 'Dragon Boat Festival (端午节)',
+  '7/7': 'Qixi Festival (七夕)',
+  '8/15': 'Mid-Autumn Festival (中秋节)',
+  '9/9': 'Double Ninth Festival (重阳节)',
+};
+
+function lunarMonthDay(at: number, timeZone: string): { month: string; day: string } | undefined {
+  try {
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US-u-ca-chinese', { timeZone, month: 'numeric', day: 'numeric' }).formatToParts(at).map(part => [part.type, part.value]));
+    if (!parts.month || !parts.day || !/^\d+$/.test(parts.month) || !/^\d+$/.test(parts.day)) return undefined;
+    return { month: parts.month, day: parts.day };
+  } catch { return undefined; }
+}
+
+/** Light, non-prescriptive calendar context for the first life wake of a day: date, weekday, season, and major public date markers. */
+export function calendarCues(at: number, timeZone = DEFAULT_TIME_ZONE): { date: string; weekday: string; season: string; markers: string[] } {
+  const parts = localParts(at, timeZone);
+  const year = Number(parts.year);
+  const month = Number(parts.month);
+  const day = Number(parts.day);
+  const southern = SOUTHERN_ZONE_PREFIXES.some(prefix => timeZone.startsWith(prefix));
+  const northernSeasons = ['Winter', 'Winter', 'Spring', 'Spring', 'Spring', 'Summer', 'Summer', 'Summer', 'Autumn', 'Autumn', 'Autumn', 'Winter'];
+  const southernSeasons = ['Summer', 'Summer', 'Autumn', 'Autumn', 'Autumn', 'Winter', 'Winter', 'Winter', 'Spring', 'Spring', 'Spring', 'Summer'];
+  const season = (southern ? southernSeasons : northernSeasons)[month - 1] ?? 'Autumn';
+  const markers: string[] = [];
+  const mmdd = `${parts.month}-${parts.day}`;
+  if (FIXED_DATE_MARKERS[mmdd]) markers.push(FIXED_DATE_MARKERS[mmdd]!);
+  if (month === 4 && year >= 2000 && year <= 2099) {
+    const qingmingDay = Math.floor((year - 2000) * 0.2422 + 4.81) - Math.floor((year - 2000) / 4);
+    if (day === qingmingDay) markers.push('Qingming (清明节)');
+  }
+  const lunar = lunarMonthDay(at, timeZone);
+  if (lunar) {
+    const key = `${lunar.month}/${lunar.day}`;
+    if (LUNAR_DATE_MARKERS[key]) markers.push(LUNAR_DATE_MARKERS[key]!);
+    else {
+      const tomorrow = lunarMonthDay(at + 86_400_000, timeZone);
+      if (tomorrow && tomorrow.month === '1' && tomorrow.day === '1') markers.push("Lunar New Year's Eve (除夕)");
+    }
+  }
+  return { date: `${parts.year}-${parts.month}-${parts.day}`, weekday: parts.weekday!, season, markers };
+}
 
 export function formatQuiet(ms: number) {
   const minutes = Math.max(0, Math.floor(ms / 60_000));
@@ -102,7 +160,7 @@ export function buildRuntimeSnapshot(params: {
   const runtime = {
     platformAccounts: store.setting('platformAccounts', {}),
     now: new Date().toISOString(),
-    timeZone: 'Asia/Shanghai',
+    timeZone: config.timeZone,
     adapters: config.adapters.map(({ id, driver, accountId, tools }) => ({ id, driver, accountId, tools })),
     settings: store.settings(),
     allowFiction: config.life.allowFiction,
@@ -135,14 +193,15 @@ export function buildRestRecord(params: {
   contextTokens: number;
   payload: Record<string, unknown>;
   faces: Record<string, string>;
+  timeZone?: string;
 }): string {
-  const { store, tools, contextTokens, payload, faces } = params;
+  const { store, tools, contextTokens, payload, faces, timeZone = DEFAULT_TIME_ZONE } = params;
   const { until, chats } = payload as { until: number; chats: { conversation: string; from: number; messages: number; notices: number }[] };
   const items = chats.reduce((sum, chat) => sum + chat.messages + chat.notices, 0) || 1;
   return chats.map(chat => {
     const share = Math.floor(contextTokens / 4 * (chat.messages + chat.notices) / items);
-    const { text, omitted } = new ChatRecord(store, chat.conversation, faces, undefined, action => tools.plugins.actionCaption(action), tools.plugins.recordFormatters()).span(chat.from, until, share);
-    return omitted ? `${text}\n[The earliest ${omitted} lines did not fit; read them with read_chat_record from="${recordTime(chat.from)}".]` : text;
+    const { text, omitted } = new ChatRecord(store, chat.conversation, faces, undefined, action => tools.plugins.actionCaption(action), tools.plugins.recordFormatters(), timeZone).span(chat.from, until, share);
+    return omitted ? `${text}\n[The earliest ${omitted} lines did not fit; read them with read_chat_record from="${recordTime(chat.from, timeZone)}".]` : text;
   }).join('\n\n');
 }
 
@@ -183,15 +242,26 @@ export function buildOnlineLife(config: Config, store: Store, tools: ToolSet): s
 /** What a life wake sees of its own days: the local time, how recent plans went, what happens to come to mind, and what it can actually do online. */
 export function buildLifeContext(params: { config: Config; store: Store; tools: ToolSet; thought: ThoughtContext; now?: number }): string {
   const { config, store, tools, thought, now = Date.now() } = params;
-  const today = lifeDay(now); const hour = Number(localParts(now).hour);
-  const parts = [`Local time: ${localTime(now)} (Asia/Shanghai).`];
+  const tz = config.timeZone;
+  const today = lifeDay(now, tz); const hour = Number(localParts(now, tz).hour);
+  const parts = [`Local time: ${localTime(now, tz)} (${tz}).`];
   const plans = store.pastLifePlans(8);
-  if (!plans.some(wake => lifeDay(wake.dueAt) === today)) parts.push('This is your first life wake today. Sketch the day loosely: two or three things of different lengths, with no need to fill every hour or to finish them all.');
-  if (plans.length) parts.push(`Your recent life plans, latest first. Vary your days rather than repeating the same few things:\n${JSON.stringify(plans.map(wake => ({ title: wake.title, at: localTime(wake.dueAt), status: wake.status })))}`);
+  const firstToday = !plans.some(wake => lifeDay(wake.dueAt, tz) === today);
+  if (firstToday) {
+    parts.push('This is your first life wake today. Sketch the day loosely: two or three things of different lengths, with no need to fill every hour or to finish them all.');
+    const cues = calendarCues(now, tz);
+    const upcomingCommitments = store.wakes()
+      .filter(wake => wake.kind === 'commitment' && wake.status === 'pending' && wake.dueAt <= now + 48 * 3_600_000)
+      .map(wake => `"${wake.title}" at ${localTime(wake.dueAt, tz)}`);
+    const markerText = cues.markers.length ? `; ${cues.markers.join(', ')}` : '';
+    const commitmentText = upcomingCommitments.length ? ` Upcoming commitments within 48h: ${upcomingCommitments.join('; ')}.` : '';
+    parts.push(`Calendar context (for awareness only): ${cues.date} (${cues.weekday}, ${cues.season}${markerText}).${commitmentText}`);
+  }
+  if (plans.length) parts.push(`Your recent life plans, latest first. Vary your days rather than repeating the same few things:\n${JSON.stringify(plans.map(wake => ({ title: wake.title, at: localTime(wake.dueAt, tz), status: wake.status })))}`);
   if (!store.pursuits().length) parts.push('You have no pursuits under way.');
   if (config.life.allowFiction) parts.push('Now and then, fictional daily life brings what you did not plan: the weather turns, a shop is closed, something breaks, something catches your eye. It can change your mood and plans.');
   const diary = store.lastMemoryAt('note');
-  if ((hour >= 21 || hour < 5) && (diary === undefined || lifeDay(diary) !== today)) parts.push("You have not written today's diary. If you write one, write about your own day and feelings; chats belong in it only where they truly mattered to you.");
+  if ((hour >= 21 || hour < 5) && (diary === undefined || lifeDay(diary, tz) !== today)) parts.push("You have not written today's diary. If you write one, write about your own day and feelings; chats belong in it only where they truly mattered to you.");
   // Chance recollections keep each wake from starting at the same blank page.
   const surfaced = [store.randomMemory(['experience', 'note', 'fiction'], now - 86_400_000), store.randomMemory(['impression'])].filter((memory): memory is Memory => memory !== undefined);
   for (const memory of surfaced) thought.sources.add(memory.id);
@@ -218,11 +288,12 @@ export async function buildObservationMessage(params: {
   const rests = observation.events.filter(event => event.kind === 'rest_backlog');
   const faces = await tools.plugins.emojiNames(observation.events, signal);
   // Lines in the form of the chat record, less than half the size of event objects (ADR-0019).
-  const content: ContentBlock[] = [{ type: 'text', text: `${OBSERVATION_PREFIX} (times +08:00; a #xxxxxxxx ref is an event ID; read_event shows the whole event):\n${observationText(store, observation.events, faces, preview, tools.plugins.recordFormatters())}` }];
+  const offset = recordOffset(Date.now(), config.timeZone);
+  const content: ContentBlock[] = [{ type: 'text', text: `${OBSERVATION_PREFIX} (times ${offset}; a #xxxxxxxx ref is an event ID; read_event shows the whole event):\n${observationText(store, observation.events, faces, preview, tools.plugins.recordFormatters(), config.timeZone)}` }];
   if (observation.events.some(event => event.kind === 'wake' && event.payload.wakeKind === 'life')) {
     content.push({ type: 'text', text: buildLifeContext({ config, store, tools, thought }) });
   }
-  for (const rest of rests) content.push({ type: 'text', text: buildRestRecord({ store, tools, contextTokens, payload: rest.payload, faces }) });
+  for (const rest of rests) content.push({ type: 'text', text: buildRestRecord({ store, tools, contextTokens, payload: rest.payload, faces, timeZone: config.timeZone }) });
   for (const text of tools.plugins.observation(observation.events, thought)) content.push({ type: 'text', text });
   /** What the observation holds so far besides its images, which are counted as they are admitted. */
   const held = () => estimateTokens(content.filter(item => item.type === 'text')) + content.reduce((sum, item) => sum + (isMedia(item) ? mediaTokens(item) : 0), 0);
@@ -345,9 +416,10 @@ export function buildSeedTurns(params: { config: Config; store: Store; tools: To
       continue;
     }
     if (!freshEvents.length) continue;
+    const seedOffset = recordOffset(freshEvents.at(-1)!.at, config.timeZone);
     const userMsg: Message = {
       role: 'user',
-      content: [{ type: 'text', text: `Earlier conversation before this working context began (times +08:00; a #xxxxxxxx ref is an event ID; read_event shows the whole event):\n${observationText(store, freshEvents, {}, 500, tools.plugins.recordFormatters())}` }],
+      content: [{ type: 'text', text: `Earlier conversation before this working context began (times ${seedOffset}; a #xxxxxxxx ref is an event ID; read_event shows the whole event):\n${observationText(store, freshEvents, {}, 500, tools.plugins.recordFormatters(), config.timeZone)}` }],
       timestamp: freshEvents.at(-1)!.at,
     };
     const assistantMsg: AssistantMessage = {

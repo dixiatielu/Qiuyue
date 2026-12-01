@@ -461,3 +461,237 @@ test('memory forget and correct through control abort both main brain and review
     assert.equal(brainAborts, 2); assert.equal(reviewAborts, 2);
   } finally { await runtime.stop(); store.close(); }
 });
+
+test('tiered debounce holds unaddressed group chatter longer while addressed and private messages stay snappy', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-10T04:00:00Z') });
+  const cfg = config();
+  cfg.limits.debounceMs = 1200;
+  cfg.limits.maxDelayMs = 4000;
+  cfg.limits.groupDebounceMs = 8000;
+  cfg.limits.groupMaxDelayMs = 20000;
+  const store = new Store(':memory:');
+  const runs: string[][] = [];
+  const brain: Brain = {
+    streaming: true, thought: thought(),
+    run: async observation => { runs.push(observation.events.map(item => item.text)); store.acknowledge(observation.batchId); },
+    review: async () => {}, steer: async () => false, consolidate: async () => {}, abort: () => {},
+  };
+  const runtime = new LifeRuntime(cfg, store, brain);
+  const step = async (ms: number) => { t.mock.timers.tick(ms); await runtime.tick(); await flush(); };
+  try {
+    runtime.start(); await flush();
+    // Unaddressed group chatter waits groupDebounceMs (8000ms), not debounceMs (1200ms).
+    event(store, 'Group line 1'); await step(0);
+    await step(1200); assert.deepEqual(runs, []);
+    await step(6799); assert.deepEqual(runs, []);
+    await step(1); assert.deepEqual(runs, [['Group line 1']]);
+
+    // Continuous unaddressed group chatter caps at groupMaxDelayMs (20000ms).
+    event(store, 'Busy A'); await step(0);
+    await step(6000); event(store, 'Busy B'); await step(0);
+    await step(6000); event(store, 'Busy C'); await step(0);
+    await step(7999); assert.equal(runs.length, 1);
+    await step(1); assert.deepEqual(runs.at(-1), ['Busy A', 'Busy B', 'Busy C']);
+
+    // Addressed group mention stays snappy at debounceMs (1200ms), even after earlier unaddressed chatter.
+    event(store, 'Earlier chatter'); await step(0);
+    await step(2000);
+    store.receive(qqEvent({ key: 'mention-1', kind: 'message', at: Date.now(), groupId: 100, actorId: 8, text: 'Hey Qiuyue', payload: { message_type: 'group', message: [{ type: 'at', data: { qq: '900' } }, { type: 'text', data: { text: ' Hey Qiuyue' } }] } }, store));
+    await step(1199); assert.equal(runs.length, 2);
+    await step(1); assert.deepEqual(runs.at(-1), ['Earlier chatter', 'Hey Qiuyue']);
+
+    // Private chat caps at maxDelayMs (4000ms) even while unaddressed group chatter keeps arriving faster than debounceMs.
+    store.receive(qqEvent({ key: 'dm-1', kind: 'message', at: Date.now(), actorId: 9, text: 'Private ping', payload: { message_type: 'private', message: [{ type: 'text', data: { text: 'Private ping' } }] } }, store));
+    await step(1000); event(store, 'Noise 1'); await step(0);
+    await step(1000); event(store, 'Noise 2'); await step(0);
+    await step(1000); event(store, 'Noise 3'); await step(0);
+    await step(999); assert.equal(runs.length, 3);
+    await step(1); assert.deepEqual(runs.at(-1), ['Private ping', 'Noise 1', 'Noise 2', 'Noise 3']);
+  } finally { await runtime.stop(); store.close(); }
+});
+
+test('conditional wake watch during rest wakes early on matching person, conversation, or keyword and delivers rest_backlog', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-10T15:00:00Z') });
+  const cfg = config(); cfg.life.freeTime.enabled = false;
+  const store = new Store(':memory:', true); store.bindPlatformAccount('qq_main', { platform: 'qq', accountId: '900' });
+  const runs: string[][] = [];
+  const brain: Brain = {
+    streaming: true, thought: thought(),
+    run: async observation => { runs.push(observation.events.map(item => item.kind === 'message' ? item.text : item.kind)); store.acknowledge(observation.batchId); },
+    review: async () => {}, steer: async () => false, consolidate: async () => {}, abort: () => {},
+  };
+  const runtime = new LifeRuntime(cfg, store, brain);
+  const step = async (ms: number) => { t.mock.timers.tick(ms); await runtime.tick(); await flush(); await runtime.idle(); };
+  try {
+    // Watch validation rejects invalid inputs and non-rest wakes.
+    assert.throws(() => store.schedule('No rest', 'life', Date.now() + 3_600_000, [], false, { keywords: ['urgent'] }), /watch may only be set when rest is true/);
+    assert.throws(() => store.schedule('Empty watch', 'life', Date.now() + 3_600_000, [], true, {}), /at least one/);
+    assert.throws(() => store.schedule('Bad person', 'life', Date.now() + 3_600_000, [], true, { people: ['not-a-person'] }), /Invalid watch\.people/);
+    assert.throws(() => store.schedule('Bad conv', 'life', Date.now() + 3_600_000, [], true, { conversations: ['group:100'] }), /Invalid watch\.conversations/);
+
+    store.schedule('Morning alarm', 'life', Date.now() + 8 * 3_600_000, [], true, {
+      people: ['qq:user:42'],
+      conversations: ['qq:900:group:300'],
+      keywords: ['Rehearsal'],
+    });
+    runtime.start(); await flush();
+
+    // Non-matching group chatter stays held.
+    event(store, 'Ordinary night chatter', 100);
+    await step(5000); assert.deepEqual(runs, []);
+
+    // Ambient event from watched person does NOT wake rest.
+    store.receive(qqEvent({ key: 'watched-reaction', kind: 'notice:group_msg_emoji_like:add', at: Date.now(), groupId: 100, actorId: 42, text: 'emoji', payload: { user_id: 42 } }, store));
+    await step(cfg.limits.ambientDelayMs); assert.deepEqual(runs, []);
+
+    // 1) Matching person wakes early alongside rest_backlog of earlier held chatter.
+    store.receive(qqEvent({ key: 'watched-person', kind: 'message', at: Date.now(), groupId: 100, actorId: 42, text: 'I am back', payload: { message_type: 'group', message: [{ type: 'text', data: { text: 'I am back' } }] } }, store));
+    await step(0);
+    assert.deepEqual(runs, [['I am back', 'rest_backlog']]);
+    assert.equal(store.resting(), true, 'early watch wake does not automatically end rest');
+
+    // 2) Matching keyword (case-insensitive) in another group wakes early with new held chatter.
+    event(store, 'More quiet chatter', 100);
+    await step(1000); assert.equal(runs.length, 1);
+    store.receive(qqEvent({ key: 'watched-kw', kind: 'message', at: Date.now(), groupId: 200, actorId: 9, text: 'Tomorrow rehearsal moved to 3pm', payload: { message_type: 'group', message: [{ type: 'text', data: { text: 'Tomorrow rehearsal moved to 3pm' } }] } }, store));
+    await step(0);
+    assert.deepEqual(runs.at(-1), ['Tomorrow rehearsal moved to 3pm', 'rest_backlog']);
+
+    // 3) Matching conversation wakes early directly when nothing else was held.
+    event(store, 'Message in watched group 300', 300);
+    await step(0);
+    assert.deepEqual(runs.at(-1), ['Message in watched group 300']);
+  } finally { await runtime.stop(); store.close(); }
+});
+
+test('conversation policies and ignoredActors persist events (ADR-0011) while controlling which events wake thoughts', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-10T04:00:00Z') });
+  const cfg = config();
+  cfg.policies = {
+    conversations: {
+      'qq:900:group:100': { mode: 'addressed-only' },
+      'qq:900:group:200': { mode: 'observe-only' },
+    },
+    ignoredActors: ['qq:user:888'],
+  };
+  const store = new Store(':memory:');
+  const runs: string[][] = [];
+  const brain: Brain = {
+    streaming: true, thought: thought(),
+    run: async observation => { runs.push(observation.events.map(item => item.text)); store.acknowledge(observation.batchId); },
+    review: async () => {}, steer: async () => false, consolidate: async () => {}, abort: () => {},
+  };
+  const runtime = new LifeRuntime(cfg, store, brain);
+  const step = async (ms: number) => { t.mock.timers.tick(ms); await runtime.tick(); await flush(); await runtime.idle(); };
+  try {
+    runtime.start(); await flush();
+    // Ignored bot in a normal group (300) is persisted as processed without waking or inflating substantive count.
+    const botMsg = store.receive(qqEvent({ key: 'bot-1', kind: 'message', at: Date.now(), groupId: 300, actorId: 888, text: 'Bot broadcast', payload: { message_type: 'group', message: [{ type: 'text', data: { text: 'Bot broadcast' } }] } }, store))!;
+    // Unaddressed message in addressed-only group 100 is persisted without waking.
+    const unaddressed = event(store, 'Unaddressed in 100', 100);
+    // Even an @mention in observe-only group 200 is persisted without waking.
+    const observedMention = store.receive(qqEvent({ key: 'obs-mention', kind: 'message', at: Date.now(), groupId: 200, actorId: 7, text: 'Mention in observe-only', payload: { message_type: 'group', message: [{ type: 'at', data: { qq: '900' } }, { type: 'text', data: { text: ' Mention in observe-only' } }] } }, store))!;
+    await step(cfg.limits.ambientDelayMs + 1000);
+    assert.deepEqual(runs, []);
+    assert.equal(store.pending(), 0);
+    assert.equal(store.substantiveProcessedCount(), 0);
+    // ADR-0011: all three events remain persisted in SQLite!
+    for (const persisted of [botMsg, unaddressed, observedMention]) {
+      assert.equal(store.event(persisted.id)?.status, 'processed');
+    }
+
+    // Addressed message in addressed-only group 100 DOES wake thoughts.
+    store.receive(qqEvent({ key: 'addr-100', kind: 'message', at: Date.now(), groupId: 100, actorId: 7, text: 'Direct mention in 100', payload: { message_type: 'group', message: [{ type: 'at', data: { qq: '900' } }, { type: 'text', data: { text: ' Direct mention in 100' } }] } }, store));
+    await step(0);
+    assert.deepEqual(runs, [['Direct mention in 100']]);
+    assert.equal(store.substantiveProcessedCount(), 1);
+  } finally { await runtime.stop(); store.close(); }
+});
+
+test('memory review counts substantive events (excluding ambient), supports reflectionMaxHours fallback, and keeps 7-day lookback', async t => {
+  const baseNow = Date.parse('2026-11-10T04:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now: baseNow });
+  const cfg = config();
+  cfg.memory.reflectionEveryEvents = 2;
+  cfg.memory.reflectionMaxHours = 24;
+  cfg.compaction.idleAfterMs = 0;
+  cfg.memory.revisitBatch = 0;
+  const store = new Store(':memory:');
+  const reviewedPrompts: string[] = [];
+  const brain: Brain = {
+    streaming: true, thought: thought(),
+    run: async observation => { store.acknowledge(observation.batchId); },
+    review: async () => {}, steer: async () => false, consolidate: async () => {}, abort: () => {},
+  };
+  const reviewer: Brain = {
+    ...brain,
+    review: async observation => { reviewedPrompts.push(observation.events[0]!.text); },
+  };
+  const runtime = new LifeRuntime(cfg, store, brain, reviewer);
+  const step = async (ms: number) => { t.mock.timers.tick(ms); await runtime.tick(); await flush(); await runtime.idle(); };
+  try {
+    runtime.start(); await flush();
+    // Five ambient typing notices do NOT trigger reflectionEveryEvents=2.
+    for (let i = 0; i < 5; i++) {
+      store.receive(qqEvent({ key: `typing-${i}`, kind: 'notice:notify:input_status', at: Date.now(), actorId: 7, text: 'typing', payload: {} }, store));
+    }
+    store.acknowledge(store.claim(10)!.batchId);
+    assert.equal(store.processedCount(), 5);
+    assert.equal(store.substantiveProcessedCount(), 0);
+    await step(1000);
+    assert.equal(reviewedPrompts.length, 0);
+
+    // One substantive message (below reflectionEveryEvents=2) does not trigger immediately...
+    event(store, 'Quiet day message');
+    await step(0);
+    assert.equal(store.substantiveProcessedCount(), 1);
+    assert.equal(reviewedPrompts.length, 0);
+
+    // ...but DOES trigger via reflectionMaxHours fallback after 24h while idle!
+    await step(23 * 3_600_000);
+    assert.equal(reviewedPrompts.length, 0);
+    await step(3_600_000 + 1000);
+    assert.equal(reviewedPrompts.length, 1);
+    assert.match(reviewedPrompts[0]!, /## Unreviewed Chats/);
+    assert.match(reviewedPrompts[0]!, /## 1\. What Happened First/);
+
+    // Messages from 3 days ago during a long pause are NOT silently dropped by reviewBacklog (7-day lookback).
+    const threeDaysAgo = Date.now() - 3 * 86_400_000;
+    store.receive(qqEvent({ key: 'paused-old', kind: 'message', at: threeDaysAgo, groupId: 200, actorId: 8, text: 'While daemon was paused', payload: { message_type: 'group', message: [{ type: 'text', data: { text: 'While daemon was paused' } }] } }, store), true);
+    const backlog = store.reviewBacklog(Date.now());
+    assert.ok(backlog.some(item => item.conversation === 'qq:900:group:200' && item.messages === 1 && item.since === threeDaysAgo));
+    assert.ok(store.reviewMark('qq:900:group:200', Date.now()) <= threeDaysAgo);
+  } finally { await runtime.stop(); store.close(); }
+});
+
+test('existing SQLite v2 databases without wakes.watch migrate additively on open while keeping user_version=2', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-v2-upgrade-'));
+  const dbPath = join(dir, 'life.sqlite');
+  try {
+    // Build a v2 database with the legacy wakes table (without watch column).
+    const initial = new Store(dbPath, true);
+    initial.close();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`CREATE TABLE wakes_old(id TEXT PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL, due_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', rest INTEGER NOT NULL DEFAULT 0);
+      INSERT INTO wakes_old(id,title,kind,due_at,status,rest) VALUES ('w:legacy','Old alarm','life',9999999999999,'pending',1);
+      DROP TABLE wakes;
+      ALTER TABLE wakes_old RENAME TO wakes;
+      PRAGMA user_version=2;`);
+    raw.close();
+
+    const upgraded = new Store(dbPath, true);
+    try {
+      assert.equal(Number(upgraded.db.prepare('PRAGMA user_version').get()!.user_version), 2);
+      const wakes = upgraded.wakes();
+      assert.equal(wakes.length, 1);
+      assert.equal(wakes[0]!.id, 'w:legacy');
+      assert.equal(wakes[0]!.watch, undefined);
+      const watched = upgraded.schedule('Nap with watch', 'life', Date.now() + 3_600_000, [], true, { keywords: ['ping'] });
+      assert.deepEqual(watched.watch, { keywords: ['ping'] });
+    } finally { upgraded.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

@@ -6,6 +6,8 @@ import sharp from 'sharp';
 import { closestLine, unit } from '../embedding.js';
 
 export const drawingIdPattern = /^drawing:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+export const REFERENCE_ANCHOR_TAGS = ['reference', 'character-sheet'] as const;
+const referenceTagNames = new Set(['reference', 'character-sheet', 'character_sheet', '参考图', '人设图', '设定图', '角色设定', '三视图']);
 const formats: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp' };
 export interface DrawingSource { id: string; at?: number; conversation?: string; person?: string; name?: string; text?: string }
 export interface DrawingReference { drawingId?: string; eventId?: string; index?: number; url?: string }
@@ -13,25 +15,34 @@ export interface GalleryDrawing {
   id: string; title: string; description: string; prompt: string; model?: string; tags: string[]; note: string;
   createdAt: number; timeSource: 'generation' | 'file'; sources: DrawingSource[];
   references?: DrawingReference[]; transparentBackground?: boolean;
+  size?: string; aspectRatio?: string;
   favorite: boolean; archived: boolean;
+  /** Whether this saved work is a reusable reference anchor (e.g. character sheet or style reference). */
+  reference?: boolean;
   extension: string; bytes: number; width?: number; height?: number; previewError?: string;
   revision: number; seenAt?: number; deletedAt?: number;
 }
-export type DrawingPatch = Partial<Pick<GalleryDrawing, 'title' | 'description' | 'tags' | 'note' | 'favorite' | 'archived'>>;
+export type DrawingPatch = Partial<Pick<GalleryDrawing, 'title' | 'description' | 'tags' | 'note' | 'favorite' | 'archived' | 'reference'>>;
 export interface DrawingQuery {
   query?: string; from?: string; to?: string; person?: string; conversation?: string; tags?: string[];
-  favorite?: boolean; archived?: boolean; includeArchived?: boolean; includeDeleted?: boolean; needsDescription?: boolean;
+  favorite?: boolean; reference?: boolean; archived?: boolean; includeArchived?: boolean; includeDeleted?: boolean; needsDescription?: boolean;
   limit?: number; offset?: number;
 }
 export class GalleryConflict extends Error {}
 const parse = <T>(value: unknown): T => JSON.parse(String(value));
 const normalized = (text: string) => text.normalize('NFKC').toLocaleLowerCase();
+/** Whether a gallery work is marked as a reusable reference anchor via its flag or canonical reference/character-sheet tags. */
+export function isReferenceAnchor(item: Pick<GalleryDrawing, 'reference' | 'tags'>): boolean {
+  if (item.reference === true) return true;
+  if (item.reference === false) return false;
+  return item.tags.some(tag => referenceTagNames.has(normalized(tag.trim())));
+}
 /** Chinese bigrams also find a subject embedded in a conversational query. */
 function tokens(text: string): string[] {
   return [...new Set((normalized(text).match(/[\p{Script=Han}]+|[\p{L}\p{N}_]+/gu) ?? []).flatMap(word =>
     /\p{Script=Han}/u.test(word) && word.length > 1 ? Array.from({ length: word.length - 1 }, (_, i) => word.slice(i, i + 2)) : [word]))];
 }
-export const drawingText = (item: GalleryDrawing) => [item.title, item.description, item.tags.join(' '), item.prompt, item.note].filter(Boolean).join('\n');
+export const drawingText = (item: GalleryDrawing) => [item.title, item.description, item.tags.join(' '), isReferenceAnchor(item) ? 'reference' : '', item.prompt, item.note].filter(Boolean).join('\n');
 export function validateDrawingQuery(value: DrawingQuery) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid gallery query.');
   for (const key of ['query', 'person', 'conversation', 'from', 'to'] as const) if (value[key] !== undefined && (typeof value[key] !== 'string' || value[key]!.length > 500)) throw new Error(`Invalid ${key}.`);
@@ -39,15 +50,15 @@ export function validateDrawingQuery(value: DrawingQuery) {
   if (value.person && !parsePersonRef(value.person)) throw new Error('Use a canonical person reference.');
   if (value.conversation) requireConversationRef(value.conversation);
   if (value.from && value.to && Date.parse(value.from) > Date.parse(value.to)) throw new Error('from must be before to.');
-  for (const key of ['favorite', 'archived', 'includeArchived', 'includeDeleted', 'needsDescription'] as const) if (value[key] !== undefined && typeof value[key] !== 'boolean') throw new Error(`Invalid ${key}.`);
+  for (const key of ['favorite', 'reference', 'archived', 'includeArchived', 'includeDeleted', 'needsDescription'] as const) if (value[key] !== undefined && typeof value[key] !== 'boolean') throw new Error(`Invalid ${key}.`);
   if (value.tags !== undefined && (!Array.isArray(value.tags) || value.tags.length > 20 || value.tags.some(tag => typeof tag !== 'string' || !tag.trim() || tag.length > 60))) throw new Error('Invalid tags.');
   for (const [key, max] of [['limit', 100], ['offset', 1_000_000]] as const) if (value[key] !== undefined && (!Number.isSafeInteger(value[key]) || value[key]! < (key === 'limit' ? 1 : 0) || value[key]! > max)) throw new Error(`Invalid ${key}.`);
 }
 export function validateDrawingPatch(value: DrawingPatch) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid drawing changes.');
-  if (Object.keys(value).some(key => !['title', 'description', 'tags', 'note', 'favorite', 'archived'].includes(key))) throw new Error('Only editable drawing fields may be changed.');
+  if (Object.keys(value).some(key => !['title', 'description', 'tags', 'note', 'favorite', 'archived', 'reference'].includes(key))) throw new Error('Only editable drawing fields may be changed.');
   for (const [key, max] of [['title', 160], ['description', 2000], ['note', 2000]] as const) if (value[key] !== undefined && (typeof value[key] !== 'string' || value[key]!.length > max || (key === 'title' && !value[key]!.trim()))) throw new Error(`Invalid ${key}.`);
-  validateDrawingQuery({ tags: value.tags, favorite: value.favorite, archived: value.archived });
+  validateDrawingQuery({ tags: value.tags, favorite: value.favorite, reference: value.reference, archived: value.archived });
 }
 
 /** Plugin-owned persistence. Construction and all read methods also work with a read-only connection. */
@@ -119,17 +130,18 @@ export class DrawingLibrary {
         name: source?.actorName || payload.sender?.card || payload.sender?.nickname || undefined, text: String(row.text).slice(0, 400) };
     });
   }
-  async save(id: string, data: Buffer, extension: string, info: { prompt: string; model: string; createdAt: number; sources: DrawingSource[]; references?: DrawingReference[]; transparentBackground?: boolean }) {
+  async save(id: string, data: Buffer, extension: string, info: { prompt: string; model: string; createdAt: number; sources: DrawingSource[]; references?: DrawingReference[]; transparentBackground?: boolean; size?: string; aspectRatio?: string }) {
     this.initialize();
     if (this.get(id)) return;
     mkdirSync(this.dir, { recursive: true });
     const path = this.file(id, extension), temporary = `${path}.${crypto.randomUUID()}.tmp`;
     try { writeFileSync(temporary, data); renameSync(temporary, path); } finally { rmSync(temporary, { force: true }); }
     // Commit the original and its provenance before deriving expendable previews.
-    const { references, transparentBackground, ...base } = info;
+    const { references, transparentBackground, size, aspectRatio, ...base } = info;
     const item: GalleryDrawing = { id, title: '', description: '', note: '', tags: [], favorite: false, archived: false, extension,
       bytes: data.length, timeSource: 'generation', revision: 1, ...base,
-      ...(references?.length ? { references } : {}), ...(transparentBackground ? { transparentBackground: true } : {}) };
+      ...(references?.length ? { references } : {}), ...(transparentBackground ? { transparentBackground: true } : {}),
+      ...(size ? { size } : {}), ...(aspectRatio ? { aspectRatio } : {}) };
     this.put(item);
     await this.preview(item, data);
   }
@@ -195,14 +207,16 @@ export class DrawingLibrary {
   }
   usage(id: string) { return this.usages([id]).get(id)!; }
   detail(id: string) {
-    const item = this.get(id); return item ? { ...item, available: this.available(item), uses: this.usage(id) } : undefined;
+    const item = this.get(id); return item ? { ...item, reference: isReferenceAnchor(item), available: this.available(item), uses: this.usage(id) } : undefined;
   }
   search(options: DrawingQuery = {}, semantic = new Map<string, number>()) {
     validateDrawingQuery(options);
     const query = normalized(options.query?.trim() ?? ''), words = tokens(query);
     const candidates = this.all().filter(item =>
       (!item.deletedAt || options.includeDeleted) && (options.archived !== undefined ? item.archived === options.archived : options.includeArchived || !item.archived)
-      && (options.favorite === undefined || item.favorite === options.favorite) && (!options.needsDescription || !item.description.trim())
+      && (options.favorite === undefined || item.favorite === options.favorite)
+      && (options.reference === undefined || isReferenceAnchor(item) === options.reference)
+      && (!options.needsDescription || !item.description.trim())
       && (!options.from || item.createdAt >= Date.parse(options.from)) && (!options.to || item.createdAt <= Date.parse(options.to))
       && (!options.person || item.sources.some(source => source.person === options.person)) && (!options.conversation || item.sources.some(source => source.conversation === options.conversation))
       && (!options.tags?.length || options.tags.every(tag => item.tags.some(saved => normalized(saved) === normalized(tag)))));
@@ -223,15 +237,17 @@ export class DrawingLibrary {
     const items = page.map(({ item, matches, semantic }) => {
       const shared = used.get(item.id)!.filter(use => use.status === 'success');
       return { id: item.id, title: item.title, description: item.description.slice(0, 300), prompt: item.prompt.slice(0, 200), tags: item.tags, createdAt: item.createdAt, timeSource: item.timeSource,
-        favorite: item.favorite, archived: item.archived, deletedAt: item.deletedAt, available: this.available(item), needsDescription: !item.description.trim(), revision: item.revision,
+        favorite: item.favorite, reference: isReferenceAnchor(item), archived: item.archived, deletedAt: item.deletedAt, available: this.available(item), needsDescription: !item.description.trim(), revision: item.revision,
+        ...(item.size ? { size: item.size } : {}), ...(item.aspectRatio ? { aspectRatio: item.aspectRatio } : {}),
         width: item.width, height: item.height, bytes: item.bytes, matches: [...matches, ...(semantic ? ['meaning'] : [])],
         sources: item.sources.map(({ text: _text, ...source }) => source), lastUsed: shared[0], useCount: shared.length };
     });
     return { items, total: ranked.length, nextOffset: offset + limit < ranked.length ? offset + limit : null };
   }
-  stats() {
+  stats(): { total: number; bytes: number; archived: number; missing: number; needsDescription: number; references?: number } {
     const items = this.all().filter(item => !item.deletedAt);
     return { total: items.length, bytes: items.filter(item => this.available(item)).reduce((sum, item) => sum + item.bytes, 0), archived: items.filter(item => item.archived).length,
+      references: items.filter(isReferenceAnchor).length,
       missing: items.filter(item => !this.available(item)).length, needsDescription: items.filter(item => !item.description.trim()).length };
   }
   unindexed(model: string) {

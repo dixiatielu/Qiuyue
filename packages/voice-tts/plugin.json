@@ -1,0 +1,92 @@
+{
+  "id": "voice-tts",
+  "apiVersion": 2,
+  "version": "0.1.0",
+  "name": "自定义语音合成 (Voice TTS)",
+  "description": "通过 OpenAI 兼容 /audio/speech 接口（如 OpenAI TTS、Fish Speech、GPT-SoVITS / CosyVoice 网关）异步合成自定义语音，维护本地语音库，支持通过 view_event_media 试听后再发送到 QQ 群/私聊或 Telegram 聊天。",
+  "defaultEnabled": false,
+  "defaults": {
+    "baseUrl": "https://api.openai.com/v1",
+    "model": "gpt-4o-mini-tts",
+    "voice": "alloy",
+    "format": "mp3",
+    "speed": 1,
+    "apiKeyEnv": "VOICE_TTS_API_KEY",
+    "timeoutMs": 60000,
+    "requestsPerDay": 60,
+    "allowLocalBaseUrl": false
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "baseUrl": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500,
+        "title": "TTS 接口 Base URL",
+        "description": "OpenAI 兼容接口根地址（调用 <baseUrl>/audio/speech），例如 https://api.openai.com/v1 或本地 Fish Speech / GPT-SoVITS / CosyVoice 网关。"
+      },
+      "model": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 120,
+        "title": "语音模型名称"
+      },
+      "voice": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 120,
+        "title": "默认音色 / 说话人 ID"
+      },
+      "format": {
+        "type": "string",
+        "enum": ["mp3", "ogg", "wav"],
+        "title": "默认音频格式",
+        "description": "mp3、ogg（Ogg Opus）或 wav。Telegram sendVoice 与多模态听觉模型均原生支持 mp3 与 ogg。"
+      },
+      "speed": {
+        "type": "number",
+        "minimum": 0.25,
+        "maximum": 4,
+        "title": "默认语速（0.25 - 4.0）"
+      },
+      "apiKeyEnv": {
+        "type": "string",
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+        "credential": true,
+        "title": "TTS API 凭据名称",
+        "description": "凭据值在模型与凭据页单独保存；无需鉴权的本地网关可留空凭据值。"
+      },
+      "timeoutMs": {
+        "type": "integer",
+        "minimum": 1000,
+        "maximum": 300000,
+        "title": "单次合成超时（毫秒）"
+      },
+      "requestsPerDay": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 2000,
+        "title": "每日合成次数上限（UTC）"
+      },
+      "allowLocalBaseUrl": {
+        "type": "boolean",
+        "title": "允许访问本机 / 内网 TTS 网关",
+        "description": "默认关闭（仅允许公网 IP，防止 SSRF）；使用本机或局域网 Fish Speech / GPT-SoVITS / CosyVoice 时显式开启。"
+      }
+    },
+    "required": [
+      "baseUrl",
+      "model",
+      "voice",
+      "format",
+      "speed",
+      "apiKeyEnv",
+      "timeoutMs",
+      "requestsPerDay",
+      "allowLocalBaseUrl"
+    ],
+    "additionalProperties": false
+  },
+  "contextVersion": "1"
+}

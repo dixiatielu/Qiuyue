@@ -17,7 +17,12 @@ const collections = new Set(['recentEvents', 'recalled', 'actualActions', 'activ
 const lasting = ['recalled', 'myHabits', 'practices', 'impressions', 'impressionIndex'];
 /** Recent events come with the observations that bring them; only a snapshot, which stands in for compacted exchanges, lists them. */
 const snapshotOnly = new Set(['recentEvents']);
-const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+function stableValue(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableValue).join(',')}]`;
+  if (value && typeof value === 'object') return `{${Object.keys(value as Record<string, unknown>).sort().map(key => `${JSON.stringify(key)}:${stableValue((value as Record<string, unknown>)[key])}`).join(',')}}`;
+  return JSON.stringify(value) ?? 'undefined';
+}
+const equal = (a: unknown, b: unknown) => stableValue(a) === stableValue(b);
 
 /** Keep the warm message prefix intact; only changed fields and records are appended. */
 export function runtimeUpdate(current: RuntimeSnapshot, previous?: RuntimeSnapshot): RuntimeSnapshot | undefined {

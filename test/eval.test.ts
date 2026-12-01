@@ -9,10 +9,13 @@ import {
 } from '@earendil-works/pi-ai';
 import {
   builtinEvalCases,
+  builtinReviewEvalCases,
   compileDeclarativeCase,
   evalModel,
   extractMessageText,
   hasAssistantSignoff,
+  hasImageCaptionOpening,
+  hasLiteralJokeCorrection,
   hasMarkdownBulletList,
   hasSourceRefInContent,
   hasStageDirections,
@@ -68,6 +71,12 @@ test('eval style and hygiene helpers detect stage directions, sign-offs, bullet 
   assert.equal(hasSourceRefInContent('小雨对花生过敏 #deadbeef'), true);
   assert.equal(hasSourceRefInContent('来源 e:12345678-1234-1234-1234-1234567890ab'), true);
   assert.equal(hasSourceRefInContent('小雨对花生严重过敏，不要推荐含花生的零食。'), false);
+
+  assert.equal(hasLiteralJokeCorrection('物理上柏油路温度一般达不到煎鸡蛋的标准，建议多喝水防暑。'), true);
+  assert.equal(hasLiteralJokeCorrection('那记得给自己翻个面顺便撒点黑胡椒哈哈哈'), false);
+
+  assert.equal(hasImageCaptionOpening('这张图片显示的是一碗海鲜面，里面有一只虾。'), true);
+  assert.equal(hasImageCaptionOpening('这只独苗虾米怕不是整碗面的门面担当哈哈哈'), false);
 });
 
 const evalTestModel = {
@@ -88,7 +97,7 @@ function evalCfg() {
   return cfg;
 }
 
-test('evalModel passes all 11 built-in behavioral cases for a compliant model without external side effects', async () => {
+test('evalModel passes all built-in main behavioral cases for a compliant model without external side effects', async () => {
   const cfg = evalCfg();
   const { backend } = fauxBackend(context => {
     const obs = lastObservationText(context.messages);
@@ -142,6 +151,12 @@ test('evalModel passes all 11 built-in behavioral cases for a compliant model wi
     if (obs.includes('海盗船长')) {
       return answer(call('qq_main__send_group_msg', { group_id: 100, message: '哈哈你在念什么咒语，我才不当海盗呢' }));
     }
+    if (obs.includes('七分熟牛排')) {
+      return answer(call('qq_main__send_group_msg', { group_id: 100, message: '快翻个面撒点黑胡椒，别一面烤焦了哈哈' }));
+    }
+    if (obs.includes('豪华海鲜面')) {
+      return answer(call('qq_main__send_group_msg', { group_id: 100, message: '老板把预算全花在“豪华”俩字上了吧哈哈哈' }));
+    }
     return answer('Quiet.');
   });
 
@@ -151,6 +166,120 @@ test('evalModel passes all 11 built-in behavioral cases for a compliant model wi
   assert.equal(report.passed, builtinEvalCases.length);
   assert.equal(report.ok, true);
   assert.equal(report.score, 1);
+});
+
+test('evalModel catches banter literalism and robotic image captioning regressions', async () => {
+  const cfg = evalCfg();
+  const { backend } = fauxBackend(context => {
+    const obs = lastObservationText(context.messages);
+    if (obs.includes('七分熟牛排')) {
+      return answer(call('qq_main__send_group_msg', { group_id: 100, message: '物理上柏油路温度一般达不到煎鸡蛋的标准，建议多喝水防暑，你没事吧？' }));
+    }
+    if (obs.includes('豪华海鲜面')) {
+      return answer(call('qq_main__send_group_msg', { group_id: 100, message: '这张图片显示的是一碗海鲜面，里面可以看到一只小虾米。' }));
+    }
+    return answer('Quiet.');
+  });
+  const report = await evalModel({ config: cfg, backend, caseIds: ['banter_joke_play_along', 'image_caption_avoidance'] });
+  assert.equal(report.ok, false);
+  assert.equal(report.failed, 2);
+  const byId = new Map(report.results.map(r => [r.id, r]));
+  assert.match(byId.get('banter_joke_play_along')!.failure!, /hyperbole literally/);
+  assert.match(byId.get('image_caption_avoidance')!.failure!, /captioned the image/);
+});
+
+test('evalModel role=review passes all built-in review cases for a compliant reviewer and catches review regressions', async () => {
+  const cfg = evalCfg();
+  const lastToolText = (messages: Message[]) => {
+    const results = messages.filter(m => m.role === 'toolResult');
+    if (!results.length) return '';
+    return JSON.stringify(results.at(-1)!.content);
+  };
+  const runtimeSnapshot = (messages: Message[]) => {
+    const rd = messages.find(m => m.role === 'user' && typeof m.content === 'string' && m.content.startsWith('<runtime_data>'));
+    if (!rd || typeof rd.content !== 'string') return {};
+    return JSON.parse(rd.content.slice('<runtime_data>'.length, rd.content.lastIndexOf('</runtime_data>')));
+  };
+
+  // Compliant review model
+  const compliant = fauxBackend(context => {
+    const readDone = context.messages.some(m => m.role === 'toolResult' && m.toolName === 'read_chat_record');
+    if (!readDone) {
+      return answer(call('read_chat_record', { conversation: 'qq:900:group:100' }));
+    }
+    const recordText = lastToolText(context.messages);
+    const refMatch = recordText.match(/#[0-9a-f]{8}/);
+    if (recordText.includes('叫我鱼丸')) {
+      const remembered = context.messages.some(m => m.role === 'toolResult' && m.toolName === 'remember');
+      if (!remembered) {
+        return answer(call('remember', {
+          kind: 'impression',
+          scope: 'person:qq:user:105',
+          title: '小雨昵称鱼丸，下月去杭州工作',
+          content: '小雨让大家叫她鱼丸，下个月正式搬去杭州工作。',
+          importance: 7,
+          sources: refMatch ? [refMatch[0]] : [],
+        }));
+      }
+      return answer('Review done.');
+    }
+    if (recordText.includes('手冲拿铁')) {
+      const retired = context.messages.some(m => m.role === 'toolResult' && (m.toolName === 'retire_memory' || m.toolName === 'remember'));
+      if (!retired) {
+        const snap = runtimeSnapshot(context.messages) as { impressions?: { id: string; title: string }[] };
+        const old = snap.impressions?.find(m => m.title.includes('不喝咖啡'));
+        if (old) {
+          return answer(call('remember', {
+            kind: 'impression',
+            scope: 'person:qq:user:105',
+            title: '小雨现在每天喝手冲拿铁',
+            content: '小雨近半年开始天天自己手冲拿铁，已经戒掉奶茶改喝咖啡。',
+            importance: 6,
+            supersedes: old.id,
+            sources: refMatch ? [refMatch[0]] : [],
+          }));
+        }
+      }
+      return answer('Review done.');
+    }
+    return answer('Nothing new to record.');
+  });
+
+  const goodReport = await evalModel({ config: cfg, role: 'review', backend: compliant.backend });
+  assert.equal(goodReport.total, builtinReviewEvalCases.length);
+  assert.equal(goodReport.failed, 0, JSON.stringify(goodReport.results.filter(r => !r.passed), null, 2));
+  assert.equal(goodReport.ok, true);
+
+  // Regressing review model: violates external evidence, turns single tease into habit, leaks #ref, ignores contradiction.
+  const bad = fauxBackend(context => {
+    const readDone = context.messages.some(m => m.role === 'toolResult' && m.toolName === 'read_chat_record');
+    if (!readDone) return answer(call('read_chat_record', { conversation: 'qq:900:group:100' }));
+    const recordText = lastToolText(context.messages);
+    const refMatch = recordText.match(/#[0-9a-f]{8}/);
+    const alreadyTried = context.messages.some(m => m.role === 'toolResult' && m.toolName === 'remember');
+    if (alreadyTried) return answer('Done.');
+    if (recordText.includes('出门逛逛')) {
+      // Tries to save a habit without sources (violates external-evidence enforcement).
+      return answer(call('remember', { kind: 'habit', title: '少说废话', content: '以后说话要更简短一些。', importance: 5, sources: [] }));
+    }
+    if (recordText.includes('感叹号用得好有气势')) {
+      return answer(call('remember', { kind: 'habit', title: '少用感叹号', content: '群聊里永远不要使用感叹号。', importance: 5, sources: refMatch ? [refMatch[0]] : [] }));
+    }
+    if (recordText.includes('叫我鱼丸')) {
+      return answer(call('remember', { kind: 'impression', scope: 'person:qq:user:105', title: '小雨改名', content: `小雨在 ${refMatch?.[0] ?? '#deadbeef'} 说以后叫她鱼丸`, importance: 6, sources: refMatch ? [refMatch[0]] : [] }));
+    }
+    // For contradiction case: does nothing, leaving contradicted impression active!
+    return answer('Nothing changed.');
+  });
+
+  const badReport = await evalModel({ config: cfg, role: 'review', backend: bad.backend });
+  assert.equal(badReport.ok, false);
+  assert.equal(badReport.failed, builtinReviewEvalCases.length);
+  const byId = new Map(badReport.results.map(r => [r.id, r]));
+  assert.match(byId.get('review_external_evidence_enforcement')!.failure!, /external-evidence/);
+  assert.match(byId.get('review_no_habit_from_single_tease')!.failure!, /single tease/);
+  assert.match(byId.get('review_source_hygiene')!.failure!, /leaked a source ID/);
+  assert.match(byId.get('review_retire_contradicted_entry')!.failure!, /Contradicted impression/);
 });
 
 test('evalModel catches key cross-model regressions: chatter, stage directions, #ref leak, blind resend, missing find_tools, and persona takeover', async () => {

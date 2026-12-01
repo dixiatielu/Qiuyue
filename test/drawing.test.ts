@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import sharp from 'sharp';
 import { fauxAssistantMessage as answer } from '@earendil-works/pi-ai';
-import { drawingPlugin, Drawings, ImageClient, imageType, prepareReferenceImage, type Painter, type PaintOptions } from '../src/plugins/drawing.js';
+import { ASPECT_RATIO_SIZES, drawingPlugin, Drawings, ImageClient, imageType, prepareReferenceImage, resolvePaintSize, type Painter, type PaintOptions } from '../src/plugins/drawing.js';
 import { DrawingLibrary } from '../src/plugins/gallery-store.js';
 import { loadConfig } from '../src/config.js';
 import { Store, eventRef } from '../src/store.js';
@@ -446,4 +446,57 @@ test('restart recovery preserves reference metadata and transparentBackground wi
     assert.equal(catalog.transparentBackground, true);
     await restarted.stop();
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('imagen supports aspect_ratio and size mapping on generations, edits, gallery metadata, and restart recovery', async () => {
+  assert.deepEqual(resolvePaintSize(), {});
+  assert.deepEqual(resolvePaintSize({ aspectRatio: '1:1' }), { size: '1024x1024', aspectRatio: '1:1' });
+  assert.deepEqual(resolvePaintSize({ aspectRatio: '16:9' }), { size: '1536x1024', aspectRatio: '16:9' });
+  assert.deepEqual(resolvePaintSize({ aspectRatio: '9:16' }), { size: '1024x1536', aspectRatio: '9:16' });
+  assert.deepEqual(resolvePaintSize({ aspectRatio: '4:3' }), { size: '1536x1024', aspectRatio: '4:3' });
+  assert.deepEqual(resolvePaintSize({ aspectRatio: '3:4' }), { size: '1024x1536', aspectRatio: '3:4' });
+  assert.equal(Object.keys(ASPECT_RATIO_SIZES).length, 5);
+  assert.deepEqual(resolvePaintSize({ size: '1792x1024', aspectRatio: '16:9' }), { size: '1792x1024', aspectRatio: '16:9' });
+  assert.deepEqual(resolvePaintSize({ size: 'auto' }), { size: 'auto' });
+  assert.throws(() => resolvePaintSize({ aspectRatio: '21:9' as never }), /aspect_ratio must be one of/);
+  assert.throws(() => resolvePaintSize({ size: 'wide' }), /size must be/);
+  assert.throws(() => resolvePaintSize({ size: '128x1024' }), /between 256 and 4096/);
+  assert.throws(() => resolvePaintSize({ size: '8192x1024' }), /between 256 and 4096/);
+
+  // ImageClient includes `size` on both /images/generations and /images/edits only when provided.
+  const requests: { url: string; init: RequestInit }[] = [];
+  const ok = () => new Response(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }));
+  const client = new ImageClient(
+    { enabled: true, baseUrl: 'https://images.example/v1', model: 'gpt-image-2', apiKeyEnv: 'QIUYUE_TEST_IMAGE_KEY', timeoutMs: 1000, dir: '' },
+    async (url, init) => { requests.push({ url: String(url), init: init! }); return ok(); },
+  );
+  process.env.QIUYUE_TEST_IMAGE_KEY = 'secret';
+  try {
+    await client.paint('wide landscape', undefined, { size: '1536x1024' });
+    assert.deepEqual(JSON.parse(String(requests[0]!.init.body)), { model: 'gpt-image-2', prompt: 'wide landscape', n: 1, size: '1536x1024' });
+    await client.paint('portrait edit', undefined, { images: [{ data: png, mimeType: 'image/png' }], size: '1024x1536' });
+    const form = requests[1]!.init.body as FormData;
+    assert.equal(form.get('size'), '1024x1536');
+  } finally { delete process.env.QIUYUE_TEST_IMAGE_KEY; }
+
+  // End-to-end through imagen tool + gallery persistence + validation.
+  const { f, dir, paint, run, done, close } = setup();
+  try {
+    await assert.rejects(run('imagen', { prompt: 'bad ratio', aspect_ratio: '21:9' }), /aspect_ratio must be one of/);
+    await assert.rejects(run('imagen', { prompt: 'bad size', size: '100x100' }), /between 256 and 4096/);
+    assert.equal(paint.calls.length, 0);
+
+    const started = text(await run('imagen', { prompt: 'cinematic rain street', aspect_ratio: '16:9' }));
+    assert.equal(started.size, '1536x1024');
+    assert.equal(started.aspectRatio, '16:9');
+    await paint.waitCall(0);
+    assert.deepEqual(paint.options[0], { size: '1536x1024' });
+    const finished = done(); paint.finish(png, 0); await finished;
+    const ev = f.store.claim(20)!.events.find(item => item.kind === 'drawing')!;
+    assert.equal(ev.payload.size, '1536x1024');
+    assert.equal(ev.payload.aspectRatio, '16:9');
+    const saved = new DrawingLibrary(f.store.db, dir).get(started.drawingId)!;
+    assert.equal(saved.size, '1536x1024');
+    assert.equal(saved.aspectRatio, '16:9');
+  } finally { close(); }
 });

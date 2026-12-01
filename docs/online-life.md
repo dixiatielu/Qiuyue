@@ -1,25 +1,27 @@
 # 外部线上生活
 
-B 站与小红书是同一个秋月可以去逛的地方。两个可选用户插件提供发现、阅读、阅读历史和平台原生点赞、收藏；空闲时是否使用、记住什么、是否与别人分享，仍由主要思考过程决定。没有独立的平台 AI 会话或强制浏览定时器。
+B 站、小红书、音乐与歌词以及开放联网搜索都是同一个秋月可以按兴趣使用的可选用户插件。平台插件提供发现、阅读、本地记录、媒体感知与按需分享；空闲时是否使用、记住什么、是否与别人分享，仍由主要思考过程决定。没有独立的平台 AI 会话或强制浏览定时器。
 
 ## 启用
 
-两个插件的源码分别在 `packages/bilibili/` 和 `packages/xiaohongshu/`，只通过公开 SDK 接入。它们不在核心内置清单里，不安装就不会出现在工具或生活活动中。
+可选用户插件的源码都在 `packages/` 下（`bilibili`、`xiaohongshu`、`music`、`searxng`），全部只通过公开 SDK v2 接入，且 `defaultEnabled: false`。它们不在核心内置清单里，不安装就不会出现在工具或生活活动中。
 
 先单独构建插件：
 
 ```sh
 npm run build:plugins
-# 也可以只构建一个
-npm run build:plugins -- xiaohongshu
+# 也可以只构建指定的插件
+npm run build:plugins -- xiaohongshu bilibili music searxng
 ```
 
-产物在 `output/plugins/<id>/`，每个目录只需 `index.mjs` 和 `plugin.json`，不依赖源码目录或另外一个平台。将需要的目录复制到 `extensions.directory`（默认是 `config.json` 旁的 `plugins/`）。配置文件在项目根目录时，例如：
+产物在 `output/plugins/<id>/`，每个目录只需 `index.mjs` 和 `plugin.json`，不依赖源码目录或其他插件。将需要的目录复制到 `extensions.directory`（默认是 `config.json` 旁的 `plugins/`）。配置文件在项目根目录时，例如：
 
 ```sh
 mkdir -p plugins
 cp -R output/plugins/bilibili plugins/
 cp -R output/plugins/xiaohongshu plugins/
+cp -R output/plugins/music plugins/
+cp -R output/plugins/searxng plugins/
 ```
 
 首次升级到支持插件清单和 SDK 图片附件的这一版主程序，需要 `npm run build` 并按原有方式重启常驻进程和管理网页一次。此后安装或更新这两个插件通常只需替换各自的文件并重载，不必改动或重编译主程序；需要新主程序能力的版本会注明，例如能观看视频的 B 站 0.5.0 和小红书 0.4.0（见[观看视频](#观看视频)）。之后的小红书 0.5.0（`xhs_share`）和 B 站 0.5.1 不需要新的主程序能力。在管理网页「能力与插件」中开启 **B 站** 或 **小红书**，保存后点击对应插件的「重载」。也可以合并以下配置：
@@ -59,7 +61,7 @@ npm run dev -- plugins reload xiaohongshu --config config.json
 
 公开内容可先尝试匿名读取。需要登录的内容（例如部分字幕）要在管理页「模型 → 凭据」中设置 `BILIBILI_COOKIE`，然后重载 B 站插件。原生点赞和收藏也需要登录，Cookie 必须包含 `SESSDATA` 和 `bili_jct`。`cookieEnv` 填凭据名称，Cookie 值保存在凭据文件或环境变量中，不写入普通配置。
 
-支持 BV/av 号、完整视频链接（包括 `?p=2`）和直接跳到视频的 `b23.tv` 短链。空查询浏览热门视频，不宣称是个性化推荐；带查询时搜索视频，过滤课程等非视频卡片。
+支持 BV/av 号、完整视频链接（包括 `?p=2`）和直接跳到视频的 `b23.tv` 短链。`bili_browse` 空查询浏览热门视频（不宣称是个性化推荐），带查询时搜索视频并过滤课程等非视频卡片。B 站 0.6.0 新增 `bili_following`，在配置已登录的 `BILIBILI_COOKIE`（含 `SESSDATA`）后可查看关注 UP 主的视频动态（`/x/polymer/web-dynamic/v1/feed/all?type=video`），支持 `offset` 游标翻页并写入本地发现缓存；未登录时会直接提示配置凭据。
 
 每次读取一个分 P 的简介、最多 80 行/约一万字字幕，以及最多 8 条热评。保存的是**字幕阅读位置**，不模拟播放时长。字幕读到该 P 末尾后，下次从下一 P 开始。读取本身不播放视频；秋月想看时，用返回的 `sourceId` 调 `view_event_media`，亲自看画面、听声音（见下文[观看视频](#观看视频)）。可以用 `restart: true` 从头阅读，或通过链接中的 `p` 选择分 P。字幕不可用、登录缺失或读取失败会明确返回，不视为看完；某一 P 的字幕读完也不表示看过视频的所有部分。
 
@@ -69,7 +71,7 @@ npm run dev -- plugins reload xiaohongshu --config config.json
 
 先按 [xpzouying/xiaohongshu-mcp 的说明](https://github.com/xpzouying/xiaohongshu-mcp) 部署并登录服务。这里使用其 HTTP 接口，不要求给模型直接开放 MCP 工具。`baseUrl` 指向服务地址；服务配置了 `AUTH_TOKEN` 时，把相同的值存为 `XIAOHONGSHU_TOKEN`。浏览器登录态由小红书服务维护，秋月不接收其 Cookie。
 
-读取推荐或搜索结果后，插件会私下保留打开笔记所需的 `xsecToken`。模型只需将返回的笔记 ID 交给 `xhs_read`。也可读取带 `xsec_token` 的完整笔记链接；短链暂不支持。过期的访问参数不会反复自动重试，应重新搜索以取得新结果。
+读取推荐或搜索结果后，插件会私下保留打开笔记所需的 `xsecToken`。模型只需将返回的笔记 ID 交给 `xhs_read`。也可读取带 `xsec_token` 的完整笔记链接，以及 0.6.0 起支持的 `xhslink.com` 短链：解析短链时严格限制允许的小红书公开域名与最多 4 跳重定向，绝不转发服务鉴权令牌或 Cookie，解析出目标笔记 ID、`xsec_token` 和 `xsec_source` 后直接进入 `xhs_read` 或 `xhs_share` 并像 `xhs_browse` 一样私下缓存。过期的访问参数不会反复自动重试，应重新搜索以取得新结果。
 
 一次 `xhs_read` 返回正文、少量评论和实际图片附件，模型在下一轮直接同时看到图文，无需先看地址再调用看图工具。图片通过通用 SDK 的 `call.attachImages` 交给宿主加载，平台插件只提供来自本次阅读来源的 URL。宿主沿用公共图片地址检查，并限制数量（`limits.maxImages`，每次工具调用最多 20 张）、单图 5 MB 和总计 12 MB；图片附件不把 Base64 写入经历记录。
 
@@ -85,6 +87,22 @@ npm run dev -- plugins reload xiaohongshu --config config.json
 宿主决定怎么取：视频在 `limits.maxMediaSeconds` 和 `limits.maxMediaBytes` 以内就整段下载；更长或更大的分段观看，每段在这两个上限内，由 `ffmpeg` 按字节范围直接从地址剪出，不重新编码。每段的说明写明起止时间和下一段的 `from`，例如 `Video 0 from event …, 10:00 to 15:00 of 33:31; from=900 continues`，看到哪里、要不要继续由秋月自己决定。观看进度不另存，结束思考后折叠的说明里仍留有这些时间。常驻进程的 `PATH` 里需要有 `ffmpeg`；没有时，只有能整段放下的视频可以看，较长的会说明原因。一段视频按播放时长计费，约每秒 100 token，默认 5 分钟一段约 3 万 token。思考所用模型不收视频时（例如复盘用的 Claude），同一段改为最多 `limits.maxImages` 张静帧（不超过 10 张，相隔至少 3 秒，长边不超过 768 像素），注明没有动态和声音；B 站 8 张约 6 秒取完。
 
 这一能力需要支持插件交出媒体的主程序（`ctx.media`）。旧版主程序加载 0.5.0 B 站或 0.4.0 小红书插件时会拒绝并保留旧版本运行，需先 `npm run build` 并重启常驻进程。
+
+### 音乐与歌词（`music`）
+
+可选用户插件 `packages/music/`（0.1.0，默认关闭）面向音乐探索、歌词阅读与歌曲试听，不要求任何账号或密钥即可使用：
+
+- **公开检索与歌词**：默认使用 iTunes Search API（`itunes.apple.com`）搜索歌曲与歌手，并通过开源公共歌词库 LRCLIB（`lrclib.net`）读取纯文本与带时间戳的歌词；如运营者在设置中填写 `customApiBaseUrl`（如自托管 NetEaseCloudMusicApi，不跟随重定向），也支持按 `source: "netease"` 检索和读取网易云歌词与链接，可选通过 `apiKeyEnv`（`credential: true`）附带 Bearer 鉴权。
+- **30 秒音频试听（ADR-0029）**：`music_read` 将歌曲元数据、歌词、封面地址与可用试听信息记为带 `sourceId` 的阅读经历，并通过 `ctx.media` 将 30 秒试听音频暴露为 `audio 0`。支持音频输入的模型可调用 `view_event_media(id: sourceId, index: 0)` 亲自试听 30 秒片段（不支持音频的模型会直接说明且不下载音频）；音频试听地址严格限制在白名单域名并经宿主 `publicFetch` 拉取。提示与返回结构明确区分「看歌词 / 听 30 秒试听」与「听完整首歌」。封面图可通过 `view_event_image` 查看。
+- **本地记录与 QQ 分享**：`music_history`（复盘可读）和 `music_keep` 仅维护插件本地的听歌与收藏缓存（最多 200 条普通记录 + 100 条本地收藏，不修改外部音乐账号）。当 QQ 适配器允许发消息时提供 `music_share`，以单条独立消息发送歌曲名、歌手和规范链接，遵守 ADR-0008 未知结果语义。
+
+### 开放联网搜索（`searxng`）与网页正文提取
+
+- **开放联网搜索插件（`packages/searxng/`，0.1.0，默认关闭）**：通过独立工具 `searxng_search` 提供可切换后端的公开网页搜索，不修改或遮蔽内置 `web-search`（`search_web`），两者可共存。支持四种 `provider`：
+  - `searxng`（默认）：调用运营者自托管的 SearXNG JSON API（`<baseUrl>/search?format=json`，支持本机或内网地址，不跟随重定向，可选 Bearer 鉴权，支持分类、时间范围、语言与分页）。
+  - `tavily`、`bocha`、`brave`：固定请求各自官方 HTTPS 接口，凭据名称由 `apiKeyEnv`（`credential: true`）在模型页统一管理。
+  - 与线上阅读插件共用限速、UTC 每日预算、403/412/429 冷却及 `call.record('search', ...)` 经历溯源。
+- **内置网页阅读（`web-reader` / `read_webpage`）**：继续通过 `publicFetch` 执行完整 SSRF 与重定向防护，改用 `@mozilla/readability` + `linkedom` + `turndown` 提取网页正文为干净 Markdown，返回 `{ url, title, byline?, siteName?, excerpt?, text, images, totalChars, offset, truncated, nextOffset }`，支持 `offset` 分页续读长文，保留 `text/plain` 与 `application/json` 文本直读，并将正文中的去重公开图片地址写入经历载荷，使 `view_event_image(id, url)` 可直接查看网页配图。
 
 ## 工具与连续性
 

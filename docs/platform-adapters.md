@@ -9,7 +9,7 @@ One Agent owns the persona, memory, pursuits, and action ledger. A platform adap
 | `snowluma` | 212 canonical operations at the pinned revision; existing compatibility filtering retained | Official `@snowluma/sdk` 2.4.0 WebSocket client, including streaming frames | User-local catalog from SnowLuma commit `e44e4ced17c5911b9aa9db449ba29f2d9e567d2a`; restricted upstream license |
 | `telegram` | All 187 `ApiMethods` members, including aliases, in `@grammyjs/types` 5.0.0 | Telegram Bot API HTTP, multipart uploads, optional long polling | Generated from MIT-licensed declarations; license included beside the catalog |
 
-These counts describe fixed source versions, not a promise that every future upstream API is already supported. NapCat and Discord can use the same plugin contract; this change does not include their production adapters. The SnowLuma adapter uses its own native catalog; it does not claim complete NapCat coverage.
+These counts describe fixed source versions, not a promise that every future upstream API is already supported. An optional Discord Bot external adapter plugin ships under `packages/discord/` (see [External adapters](#external-adapters) below). NapCat can use the same plugin contract; this change does not include a production NapCat adapter. The SnowLuma adapter uses its own native catalog; it does not claim complete NapCat coverage.
 
 ## Configuration
 
@@ -134,5 +134,14 @@ ctx.adapter({
 `frequent` names the operations in everyday use. When it is given, the other operations are loaded on demand under a model that can take a tool mid-conversation, and declared from the start under any other; without it nothing is deferred. Loading costs a model call, so list what a normal day uses.
 
 The adapter is trusted local code. Supply a complete catalog with explicit provenance and a version; do not flatten every platform into a shared `send_message` subset. Validate account identity, preserve native payloads, honor cancellation, and retain platform-specific capabilities. `ctx.adapter` registers contributions during setup; reception starts only at activation. Adapter instances need unique tool namespaces. Other plugins can call `call.adapters.query(instance, operation, args)` or `call.adapters.action(instance, operation, args)` under host permissions and action rules. `call.snowluma` is not part of SDK v2.
+
+### Optional Discord adapter plugin (`packages/discord/`)
+
+`packages/discord/` is an optional, zero-dependency SDK v2 external adapter plugin (`defaultEnabled: false`, built via `npm run build:plugins -- discord` into `output/plugins/discord/` and copied into `plugins/discord/`). It uses Node 24's built-in `fetch` and `WebSocket` to connect to Discord Gateway v10 and REST API v10:
+
+- Configure `extensions.settings.discord.accountId` to the Bot user's Snowflake ID, set `DISCORD_BOT_TOKEN` (referenced via `tokenEnv`, marked `credential: true`) in the credential store, enable `plugins.discord: true`, and restart the daemon (adapter plugins require restart).
+- Startup verifies bot identity via both `GET /users/@me` and Gateway `READY` before allowing tool dispatch or event ingestion.
+- Exposes 44 native Discord REST v10 operations (`16` frequent operations such as `createMessage`, `getChannelMessages`, `createReaction`, `deleteOwnReaction`, `editMessage`, `deleteMessage`, `triggerTypingIndicator`, `getChannel`, `getUser`, `getGuild`, `createDm`, `createThreadFromMessage`; the remaining thread, pin, guild, member, emoji, sticker, role, and webhook operations load on demand under ADR-0023).
+- Supports multipart attachment uploads including `drawing:<uuid>` via `encodeMedia`, WebUI display projection, Discord CDN image/media perception (`images`/`media`), and real-time `MESSAGE_CREATE`/`UPDATE`/`DELETE`, reactions (`ambient`), and `TYPING_START` (`ambient` + `ephemeral`).
 
 To regenerate Telegram declarations, run `npm run sync:telegram` and review the complete diff. The package and generator are pinned in `package-lock.json`; the generator's `glob` dependency is overridden to a patched release; generation also copies the MIT notice. Unit and integration tests use local servers and fixtures, not real platform accounts.

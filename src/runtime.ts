@@ -14,6 +14,28 @@ export function freeTimeDue({ now, heardAt, quietMs, lifeWakes, plans }: FreeTim
   return lifeWakes.filter(wake => wake.freeTime && now - wake.at < 86_400_000).length < perDay;
 }
 
+/** Structured Markdown review prompt preserving all ADR-0012 / ADR-0025 / ADR-0026 / ADR-0028 rules. */
+export function buildReviewPrompt(chats: string, noted: string): string {
+  const sections: string[] = [
+    'Time to consolidate memory, apart from your conversations: new messages go to them as usual, and nothing you do here reaches anyone. If you find something you still owe someone, schedule it as a commitment.',
+  ];
+  if (chats) {
+    sections.push(
+      `## Unreviewed Chats\nUnreviewed chat records: ${chats}.\nRead them with read_chat_record, which continues where your last review stopped; you decide how much to read.`,
+      `## 1. What Happened First\n- Start with what happened as the record shows it. Find what someone asked of you and whether you did it, where someone corrected, questioned, or contradicted you, or said again something you had not taken up, and check what you said you did or saw against your actions; keep those corrections in what you save.\n- Your own feelings are yours to write, but how someone took your words is only what their replies show, and what they did after their last message, such as going to sleep or back to work, is unknown unless they said so. Where the record does not show whether something helped, leave it unstated rather than guessing how it went.`,
+      `## 2. People & Lasting Facts\n- Keep first what lasts about people, shared moments, and the group. Keep as an entry of its own anything the record shows that you would want to have the next time that person or group comes up, however small, and say who said what, and in what order, as the record has it.\n- For impressions, prioritize lasting personal facts, preferences, nicknames, running jokes, promises, and your relationship (with higher importance) over rules for answering someone; put one-off daily events in experience rather than in impressions.`,
+      `## 3. Compare Your Lines & Participation\n- Look at how as much as what. After reading a chat, read your own lines there alone with read_chat_record person=self.\n- Quote a few of yours beside a few of theirs from the same moments and say how they differ in form and in how they take up what was said: what most of their lines share that yours lack, and what yours share that theirs lack.\n- Look at length, how many clauses a line has, punctuation and tone words, messages that are only a sticker or image, several short messages in a row, joining in, how they play along with jokes, exaggerations, and shared photos instead of describing a picture, restating someone's point, or taking a joke literally, and how they responded to you—treating a single person copying your line verbatim with a deadpan face, or silence after an earnest question at a joke, as signs that your line landed stiffly rather than as a practice to keep.\n- Do the same for reactions and stickers: count yours and ask whether anyone else used them that often over the same stretch, and in which situations they use which.\n- Check your participation in both directions: whether you chimed in on unaddressed lines far more often than others or stepped into exchanges between other people, and whether you stayed silent, stiff, or terse when an open conversation, someone talking with you, or a quiet lull had natural room for you (occasional casual sharing during a lull is not interrupting); describe when to join and when to let pass by the conversational situation rather than by topic keywords.`,
+      `## 4. Writing & Retiring Development Entries\n- Record what you see them do as practices, and keep as habits the ways of writing and joining in that suit you. Write a habit when the record shows the same thing more than once, not for a single joke, tease, or slip.\n- Word each habit and practice the way you would say it to yourself in plain speech: the situation, then what you do, in a full short sentence or two, without dates or names, which its sources already hold.\n- Retire a habit or practice only when the record shows it no longer holds: people there doing freely, with nobody minding, what it has you avoid, or another entry already saying it. One about how you write or reply, such as length, wording, quoting, or stickers, is not retired for being a restriction.\n- Whatever you save or revise here, give its sources: the lines of the record that show it. Each habit, practice, and thing you know of a person is an entry of its own that says one thing: revise the entries this record changes, add what is new as new entries, and leave the others as they stand. A habit says when it applies and when it does not. Development holds everywhere unless it belongs to one group alone.\n- Before you revise a habit or practice, see whose lines its examples come from: if they all come from one person, it is about that person even when it is worded for friends in general, so put what still holds into your impression of them and retire the habit or practice instead of revising it.`,
+    );
+  } else {
+    sections.push('## Review Scope\nReview recent experiences and revise practices, habits, and impressions of people.');
+  }
+  sections.push(
+    `## 5. Experiences & Conversation Notes\n- Save experiences that matter in their own right, each telling one thing under a title that names it, and retire entries that no longer hold.${noted ? `\n- Since your last review you kept these in conversation, as they were said: ${noted}. Each had only that moment to go on. As you read the record, check them against it: correct or retire what it does not bear out, and leave what holds as it is.` : ''}`,
+  );
+  return sections.join('\n\n');
+}
+
 export class LifeRuntime {
   private timer?: ReturnType<typeof setInterval>;
   private work?: Promise<void>;
@@ -43,6 +65,10 @@ export class LifeRuntime {
     this.store.recover();
     // Lists kept from before entries said one thing each are split once, before any thought reads them (ADR-0025).
     this.store.splitDevelopment(this.config.development.entryChars);
+    if (this.store.setting<number | null>('lastReviewAt', null) === null) {
+      const prior = this.store.setting<number>('notedReviewedAt', 0);
+      this.store.setSetting('lastReviewAt', prior > 0 ? prior : Date.now());
+    }
     if (this.store.settings().lifeEnabled && !this.store.wakes().some(wake => wake.kind === 'life')) this.store.schedule('Consider what you want to do and schedule your next activity; you may also rest.', 'life', Date.now());
     this.timer = setInterval(() => { void this.tick(); }, this.config.limits.tickMs);
     void this.tick();
@@ -59,18 +85,20 @@ export class LifeRuntime {
       const now = Date.now();
       if (now >= this.nextRetention) { this.store.retain(this.config.memory.retentionDays); this.nextRetention = now + 3_600_000; }
       this.store.enqueueDue(now);
+      // Persist-only suppression for operator conversation policies and ignored bots (ADR-0011 / ADR-0030).
+      this.store.applyPolicies(this.config.policies);
       // After due wakes are queued, so the wake a rest was for ends it.
       const resting = this.rest(now);
-      if ((this.config.limits.modelCallsPerDay !== null && this.store.dailyCalls() >= this.config.limits.modelCallsPerDay) || now < this.retryAfter) return;
+      if ((this.config.limits.modelCallsPerDay !== null && this.store.dailyCalls(now, this.config.timeZone) >= this.config.limits.modelCallsPerDay) || now < this.retryAfter) return;
       // Life wakes wait for thoughts, while background compaction does not hold any observation.
-      let pending = this.store.pendingTiming(settings.lifeEnabled && !this.work, resting);
+      let pending = this.store.pendingTiming(settings.lifeEnabled && !this.work, resting, now);
       // Events received above (due wakes) are stamped after `now`; time them against a later clock.
       let checkedAt = Date.now();
       const idle = !this.work && pending.first === undefined && checkedAt - this.settledAt >= this.config.compaction.idleAfterMs;
       this.startReview(idle, now);
       if (idle) this.startRevisit(now);
       if (this.work && !this.brain.streaming) return;
-      if (idle && settings.lifeEnabled && this.offerFreeTime(now)) { pending = this.store.pendingTiming(settings.lifeEnabled, resting); checkedAt = Date.now(); }
+      if (idle && settings.lifeEnabled && this.offerFreeTime(now)) { pending = this.store.pendingTiming(settings.lifeEnabled, resting, now); checkedAt = Date.now(); }
       if (!this.ready(pending, checkedAt, resting)) {
         if (idle && !this.consolidated && !this.consolidating && pending.first === undefined) this.consolidate();
         return;
@@ -78,7 +106,7 @@ export class LifeRuntime {
       // Anything that wakes or steers a thought during rest brings the held chat with it.
       if (resting) this.store.transaction(() => this.setAsideRest(this.store.setting<number>('restingSince'), checkedAt));
       // A life wake waits for the thought under way to end rather than steering it.
-      const observation = this.store.claim(this.config.limits.batchSize, settings.lifeEnabled && !this.work, resting);
+      const observation = this.store.claim(this.config.limits.batchSize, settings.lifeEnabled && !this.work, resting, checkedAt);
       if (!observation) return;
       this.store.log('observation_dispatched', { batchId: observation.batchId, mode: this.work ? 'steer' : 'run', events: observation.events.length, waitedMs: checkedAt - Math.min(...observation.events.map(event => event.receivedAt ?? checkedAt)) });
       if (this.work) {
@@ -102,22 +130,32 @@ export class LifeRuntime {
     } catch (error) { this.store.log('runtime_error', { message: errorText(error) }); }
     finally { this.ticking = false; }
   }
-  /** Review waits for a quiet moment, unless the backlog has grown well past its threshold. One runs at a time, apart from the conversations (ADR-0012). */
+  /** Review waits for a quiet moment, unless the backlog has grown well past its threshold. Counts substantive processed events (excluding ambient/transport) or triggers on reflectionMaxHours when unread chat exists. One runs at a time, apart from the conversations (ADR-0012). */
   private startReview(idle: boolean, now: number) {
     const reviewer = this.reviewer;
     if (!reviewer || this.reviewing) return;
-    const count = this.store.processedCount();
+    const count = this.store.substantiveProcessedCount();
     const watermark = this.store.setting<number>('reflectionWatermark');
     const every = this.config.memory.reflectionEveryEvents;
-    if (count - watermark < every || (!idle && count - watermark < every * 3)) return;
-    const backlog = this.store.reviewBacklog(now);
-    const chats = backlog.map(item => `${item.conversation}: ${item.messages} new messages since ${recordTime(item.since)}`).join('; ');
+    const countDue = count - watermark >= every && (idle || count - watermark >= every * 3);
+    const maxHours = this.config.memory.reflectionMaxHours;
+    const lastReviewAt = this.store.setting<number>('lastReviewAt', 0) || now;
+    let backlog: { conversation: string; messages: number; since: number }[] | undefined;
+    const timeDue = !countDue && idle && maxHours > 0 && now - lastReviewAt >= maxHours * 3_600_000
+      && (backlog = this.store.reviewBacklog(now, this.config.policies.ignoredActors)).length > 0;
+    if (!countDue && !timeDue) return;
+    backlog ??= this.store.reviewBacklog(now, this.config.policies.ignoredActors);
+    const tz = this.config.timeZone;
+    const chats = backlog.map(item => `${item.conversation}: ${item.messages} new messages since ${recordTime(item.since, tz)}`).join('; ');
     // What she kept as it was said had only that moment to go on; the review has the record (ADR-0028).
     const noted = this.store.notedSince(this.store.setting<number>('notedReviewedAt', 0)).map(memory => `${memory.id} (${memory.kind}: ${memory.title})`).join('; ');
-    const text = `Time to consolidate memory, apart from your conversations: new messages go to them as usual, and nothing you do here reaches anyone. If you find something you still owe someone, schedule it as a commitment. ${chats ? `Unreviewed chat records: ${chats}. Read them with read_chat_record, which continues where your last review stopped; you decide how much to read. Start with what happened as the record shows it. Find what someone asked of you and whether you did it, where someone corrected, questioned, or contradicted you, or said again something you had not taken up, and check what you said you did or saw against your actions; keep those corrections in what you save. Your own feelings are yours to write, but how someone took your words is only what their replies show, and what they did after their last message, such as going to sleep or back to work, is unknown unless they said so. Where the record does not show whether something helped, leave it unstated rather than guessing how it went. Keep first what lasts about people, shared moments, and the group. Keep as an entry of its own anything the record shows that you would want to have the next time that person or group comes up, however small, and say who said what, and in what order, as the record has it. For impressions, prioritize lasting personal facts, preferences, nicknames, running jokes, promises, and your relationship (with higher importance) over rules for answering someone; put one-off daily events in experience rather than in impressions. Then look at how as much as what. After reading a chat, read your own lines there alone with read_chat_record person=self. Quote a few of yours beside a few of theirs from the same moments and say how they differ in form and in how they take up what was said: what most of their lines share that yours lack, and what yours share that theirs lack. Look at length, how many clauses a line has, punctuation and tone words, messages that are only a sticker or image, several short messages in a row, joining in, how they play along with jokes, exaggerations, and shared photos instead of describing a picture, restating someone's point, or taking a joke literally, and how they responded to you—treating a single person copying your line verbatim with a deadpan face, or silence after an earnest question at a joke, as signs that your line landed stiffly rather than as a practice to keep. Do the same for reactions and stickers: count yours and ask whether anyone else used them that often over the same stretch, and in which situations they use which. Check your participation in both directions: whether you chimed in on unaddressed lines far more often than others or stepped into exchanges between other people, and whether you stayed silent, stiff, or terse when an open conversation, someone talking with you, or a quiet lull had natural room for you (occasional casual sharing during a lull is not interrupting); describe when to join and when to let pass by the conversational situation rather than by topic keywords. Record what you see them do as practices, and keep as habits the ways of writing and joining in that suit you. Write a habit when the record shows the same thing more than once, not for a single joke, tease, or slip. Word each habit and practice the way you would say it to yourself in plain speech: the situation, then what you do, in a full short sentence or two, without dates or names, which its sources already hold. Retire a habit or practice only when the record shows it no longer holds: people there doing freely, with nobody minding, what it has you avoid, or another entry already saying it. One about how you write or reply, such as length, wording, quoting, or stickers, is not retired for being a restriction. Whatever you save or revise here, give its sources: the lines of the record that show it. Each habit, practice, and thing you know of a person is an entry of its own that says one thing: revise the entries this record changes, add what is new as new entries, and leave the others as they stand. A habit says when it applies and when it does not. Development holds everywhere unless it belongs to one group alone. Before you revise a habit or practice, see whose lines its examples come from: if they all come from one person, it is about that person even when it is worded for friends in general, so put what still holds into your impression of them and retire the habit or practice instead of revising it.` : 'Review recent experiences and revise practices, habits, and impressions of people.'} Save experiences that matter in their own right, each telling one thing under a title that names it, and retire entries that no longer hold.${noted ? ` Since your last review you kept these in conversation, as they were said: ${noted}. Each had only that moment to go on. As you read the record, check them against it: correct or retire what it does not bear out, and leave what holds as it is.` : ''}`;
+    const text = buildReviewPrompt(chats, noted);
+    const key = timeDue ? `maintenance:time:${now}` : `maintenance:${watermark}:${count}`;
     // Perceived by the review alone, so no thought claims it.
-    const event = this.store.receive({ key: `maintenance:${watermark}:${count}`, kind: 'memory_maintenance', at: now, text, payload: { backlog } }, true);
-    this.store.setSetting('reflectionWatermark', count); this.store.setSetting('notedReviewedAt', now);
+    const event = this.store.receive({ key, kind: 'memory_maintenance', at: now, text, payload: { backlog } }, true);
+    this.store.setSetting('reflectionWatermark', count);
+    this.store.setSetting('notedReviewedAt', now);
+    this.store.setSetting('lastReviewAt', now);
     if (event) this.review(reviewer, event);
   }
   /**
@@ -137,7 +175,8 @@ export class LifeRuntime {
       return;
     }
     this.revisitAfter = now + 600_000;
-    const listed = due.map(({ memory, spans }) => `- ${memory.id} (${memory.title}), written ${recordTime(memory.createdAt)}: ${spans.length ? spans.map(span => `${span.events} events in ${span.conversation} from ${recordTime(span.from)} to ${recordTime(span.to)}`).join('; ') : 'the events it rested on are no longer kept'}`).join('\n');
+    const tz = this.config.timeZone;
+    const listed = due.map(({ memory, spans }) => `- ${memory.id} (${memory.title}), written ${recordTime(memory.createdAt, tz)}: ${spans.length ? spans.map(span => `${span.events} events in ${span.conversation} from ${recordTime(span.from, tz)} to ${recordTime(span.to, tz)}`).join('; ') : 'the events it rested on are no longer kept'}`).join('\n');
     const text = `Time to go back over memories you wrote a while ago, apart from your conversations: new messages go to them as usual, and nothing you do here reaches anyone. A memory is written in the moment, before you know what will matter. It may tell several things at once, hold something you got wrong, or have in it something lasting about a person that you have since stopped keeping. Going back with the record beside it is how you find out. For each memory below, read it with recall and its id, and read the chat it rests on with read_chat_record from the time given. Then leave it as you would want to find it later. Where the record shows something other than what it says, correct it, keeping who said what, and in what order, as the record has it. Where it tells several separate things, keep each one worth keeping as an experience of its own, under a title that names it and with the events of that thing as its sources, which a review always gives, never the memory it came from: supersede the old memory with one of them, write the others as new, and let go of what is not worth keeping. Where it holds something lasting that you do not already keep, save that as an entry about the person or the group: who a nickname or a running joke means, where someone lives or studies, what someone asked of you, what you told someone about yourself, how a group does things. Say the lasting thing itself in a sentence, one thing to an entry. The occasion stays in the experience, and one occasion shows what happened once, not what someone always does. runtime_data shows what you already keep about the people and chats concerned. A memory that is right and tells one thing needs nothing. The record is what happened: what it does not show stays unknown, and what you felt is yours to keep.\nMemories to go back over:\n${listed}`;
     const ids = due.map(({ memory }) => memory.id);
     const event = this.store.receive({ key: `revisit:${now}`, kind: 'memory_maintenance', at: now, text, payload: { revisit: ids, backlog: due.flatMap(({ spans }) => spans.map(span => ({ conversation: span.conversation, since: span.from, until: span.to }))) } }, true);
@@ -166,11 +205,17 @@ export class LifeRuntime {
     this.store.receive({ key: `free-time:${now}`, kind: 'wake', at: now, text: `Free time: your chats have been quiet for ${heardAt ? `${minutes} minutes` : 'a while'}. Do something of your own or rest, as you like.`, payload: { wakeKind: 'life', freeTime: true } });
     return true;
   }
-  /** A burst starts one thought once the environment goes quiet; ambient events never wake or steer on their own, and during a rest they wait for something that does. */
-  private ready({ first, last, ambient }: PendingTiming, now: number, resting: boolean) {
+  /** A burst starts one thought once the environment goes quiet; unaddressed group chatter can use a longer debounce window while addressed/private chats stay snappy. Ambient events never wake or steer on their own, and during a rest they wait for something that does. */
+  private ready({ first, last, ambient, urgentFirst }: PendingTiming, now: number, resting: boolean) {
     const { debounceMs, maxDelayMs, ambientDelayMs } = this.config.limits;
+    const groupDebounceMs = this.config.limits.groupDebounceMs ?? debounceMs;
+    const groupMaxDelayMs = this.config.limits.groupMaxDelayMs ?? maxDelayMs;
     if (first === undefined) return !this.work && !resting && ambient !== undefined && now - ambient >= ambientDelayMs;
-    return this.work !== undefined || now - (last ?? first) >= debounceMs || now - first >= maxDelayMs;
+    if (this.work !== undefined) return true;
+    if (urgentFirst !== undefined) {
+      return now - (last ?? first) >= debounceMs || now - urgentFirst >= maxDelayMs || now - first >= groupMaxDelayMs;
+    }
+    return now - (last ?? first) >= groupDebounceMs || now - first >= groupMaxDelayMs;
   }
   /** Whether the digital life rests now. Held group chat accompanies the next thought, or comes when the rest ends, as one chat-record note (ADR-0016). */
   private rest(now: number) {
@@ -181,7 +226,7 @@ export class LifeRuntime {
     return resting;
   }
   private setAsideRest(since: number, now: number) {
-    const held = this.store.restHeld();
+    const held = this.store.restHeld(now);
     if (!held.length) return;
     const groups = new Map<string, EnvironmentEvent[]>();
     for (const event of held) groups.set(event.source!.conversation!, [...groups.get(event.source!.conversation!) ?? [], event]);
@@ -191,8 +236,9 @@ export class LifeRuntime {
     });
     // One observation by events would be several times the size of the same chat as a record, and would come in batches.
     this.store.setAside(held.map(event => event.id));
-    const lines = chats.map(chat => `${chat.conversation}: ${chat.messages} messages${chat.notices ? ` and ${chat.notices} notices such as reactions and pokes` : ''} from ${recordTime(chat.from)}`);
-    this.store.receive({ key: `rest:${held[0]!.id}`, kind: 'rest_backlog', at: now, text: `While you rested from ${recordTime(since)} to ${recordTime(now)}, group chat not addressed to you waited: ${lines.join('; ')}. Its record follows.`, payload: { since, until: now, chats } });
+    const tz = this.config.timeZone;
+    const lines = chats.map(chat => `${chat.conversation}: ${chat.messages} messages${chat.notices ? ` and ${chat.notices} notices such as reactions and pokes` : ''} from ${recordTime(chat.from, tz)}`);
+    this.store.receive({ key: `rest:${held[0]!.id}`, kind: 'rest_backlog', at: now, text: `While you rested from ${recordTime(since, tz)} to ${recordTime(now, tz)}, group chat not addressed to you waited: ${lines.join('; ')}. Its record follows.`, payload: { since, until: now, chats } });
   }
   /** Compact an oversized working context once per idle period, so a later observation does not wait for it. */
   private consolidate() {
@@ -222,6 +268,6 @@ export class LifeRuntime {
     if (command === 'resume') this.retryAfter = 0;
     if (command === 'life' && value && !this.store.wakes().some(wake => wake.kind === 'life')) this.store.schedule('Plan your own life according to your current persona and interests.', 'life', Date.now());
     this.store.log('control', { command, value });
-    return this.store.status();
+    return this.store.status(this.config.timeZone);
   }
 }

@@ -116,10 +116,54 @@ export class BilibiliReader implements OnlineReader {
     const videos = list.filter((value: any) => !value.type || value.type === 'video');
     return { items: videos.slice(0, 10).map(value => this.item(value)), more: query ? page < Number(data.numPages) : !data.no_more && list.length >= 10, mode: query ? 'search' : 'popular (not personalized recommendations)' };
   }
-  private async account(signal: AbortSignal) {
-    const cookies = Object.fromEntries((this.cookie() ?? '').split(';').map(part => {
+  private cookieMap() {
+    return Object.fromEntries((this.cookie() ?? '').split(';').map(part => {
       const at = part.indexOf('='); return at < 0 ? ['', ''] : [part.slice(0, at).trim(), part.slice(at + 1).trim()];
     }));
+  }
+  async following(offset: string | undefined, signal?: AbortSignal) {
+    const cookies = this.cookieMap();
+    if (!cookies.SESSDATA) throw new Error('Bilibili following feed requires a logged-in Cookie containing SESSDATA. Configure the BILIBILI_COOKIE credential first.');
+    const cursor = offset?.trim();
+    if (cursor !== undefined && cursor !== '' && !/^\d{1,32}$/.test(cursor)) throw new Error('Invalid Bilibili following feed offset.');
+    const path = `/x/polymer/web-dynamic/v1/feed/all?type=video${cursor ? `&offset=${encodeURIComponent(cursor)}` : ''}`;
+    const data = await this.request(path, signal);
+    if (!Array.isArray(data.items)) throw new Error('Bilibili returned an invalid following feed.');
+    const readingItems: ReadingItem[] = [];
+    const items: (Omit<ReadingItem, 'locator'> & { publishedAt?: string; publishedLabel?: string })[] = [];
+    for (const entry of data.items) {
+      const archive = entry?.modules?.module_dynamic?.major?.archive;
+      if (!archive || typeof archive.bvid !== 'string' || !/^BV[0-9A-Za-z]{10}$/.test(archive.bvid)) continue;
+      const author = entry?.modules?.module_author;
+      const durationSeconds = parseDuration(archive.duration_text ?? archive.duration);
+      const aid = Number(archive.aid);
+      const readingItem: ReadingItem = {
+        id: archive.bvid,
+        title: text(archive.title, 300),
+        url: `https://www.bilibili.com/video/${archive.bvid}`,
+        author: text(author?.name, 100),
+        description: text(archive.desc || entry?.modules?.module_dynamic?.desc?.text, 1500),
+        cover: imageUrl(archive.cover),
+        ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+        ...(Number.isSafeInteger(aid) && aid > 0 ? { locator: { aid: String(aid) } } : {}),
+      };
+      readingItems.push(readingItem);
+      const { locator: _, ...publicItem } = readingItem;
+      const pubTs = Number(author?.pub_ts);
+      const pubLabel = text(author?.pub_time, 60) || undefined;
+      items.push({
+        ...publicItem,
+        ...(Number.isFinite(pubTs) && pubTs > 0 ? { publishedAt: new Date(pubTs * 1000).toISOString() } : {}),
+        ...(pubLabel ? { publishedLabel: pubLabel } : {}),
+      });
+      if (items.length >= 15) break;
+    }
+    this.history.discover(readingItems);
+    const nextOffset = typeof data.offset === 'string' && /^\d{1,32}$/.test(data.offset) && data.has_more === true ? data.offset : null;
+    return { items, more: nextOffset !== null, nextOffset, mode: 'following' };
+  }
+  private async account(signal: AbortSignal) {
+    const cookies = this.cookieMap();
     if (!cookies.SESSDATA || !cookies.bili_jct) throw new Error('Bilibili native account actions require a logged-in Cookie containing SESSDATA and bili_jct. Configure the plugin Cookie credential first.');
     const user = await this.request('/x/web-interface/nav', signal);
     if (user.isLogin !== true || !Number.isSafeInteger(user.mid) || user.mid <= 0) throw new Error('Bilibili login is unavailable; refresh the configured Cookie.');
@@ -317,10 +361,33 @@ export function setup(ctx: PluginContext) {
   const options = ctx.settings as NetworkSettings & { cookieEnv: string; favoriteFolderId: number };
   const reader = new BilibiliReader(new PlatformNetwork(ctx.id, ctx.storage, options), ctx.storage, () => ctx.credential(options.cookieEnv), options.favoriteFolderId);
   registerOnlineReading(ctx, 'bili', reader, {
-    browse: 'Find Bilibili videos by your own query, or omit query to browse generic popular videos (not a personalized feed). Items may include category and durationSeconds.',
+    browse: 'Find Bilibili videos by your own query, or omit query to browse generic popular videos (not a personalized feed). Use bili_following to check new videos from creators you follow. Items may include category and durationSeconds.',
     read: 'Read a Bilibili BV/av ID, video URL or b23.tv link: description, one chunk of subtitles and a sample of comments. Reading does not play the video; to watch and hear it yourself, call view_event_media with the returned sourceId, which plays a long video in parts. Cover images can be inspected with view_event_image using the returned sourceId and cover URL.',
     activity: 'Browse Bilibili for something that interests you, or continue something kept in bili_history; stop, keep it to yourself, or share a genuine find',
-    browseGuidance: 'Searching by your own topics usually fits your interests better than the generic popular chart, which is not personalized.',
+    browseGuidance: 'Searching by your own topics or checking bili_following usually fits your interests better than the generic popular chart, which is not personalized.',
+  });
+  ctx.tool({
+    name: 'bili_following',
+    readOnly: true,
+    experienceKind: 'discovery',
+    description: 'Check recent videos posted by Bilibili creators you follow (requires a logged-in BILIBILI_COOKIE). Pass nextOffset from a previous call to load older updates. Results are previews, not read experiences; open a video with bili_read.',
+    parameters: {
+      type: 'object',
+      properties: {
+        offset: { type: 'string', pattern: '^\\d{1,32}$', description: 'Optional pagination cursor returned as nextOffset by a previous bili_following call' },
+      },
+      additionalProperties: false,
+    },
+    async execute({ offset }: { offset?: string }, call) {
+      const result = await reader.following(offset, call.signal);
+      call.signal.throwIfAborted();
+      return call.record('discovery', result);
+    },
+  });
+  ctx.activity({
+    activity: 'Check new videos from Bilibili creators you follow',
+    tools: ['bili_following'],
+    instructions: 'Check bili_following occasionally when curious about updates from creators you follow; items are previews until opened with bili_read. Updates are seen only when you check, not pushed.',
   });
   ctx.tool({
     name: 'bili_share',

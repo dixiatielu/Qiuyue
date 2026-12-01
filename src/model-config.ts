@@ -207,21 +207,52 @@ export function addsToolsInPlace(model: Model<Api>): boolean {
     : model.api === 'openai-completions' && compat.supportsMidConvoToolAdditions === true;
 }
 
-/** How each API's transport is handed audio, video and documents (ADR-0029). An API not listed takes none. */
-const mediaCarriages: Partial<Record<string, MediaCarriage>> = {
-  // Pi's Google transport sends every block that is not text as inline data under the block's own type.
-  'google-generative-ai': 'inline',
-  'google-vertex': 'inline',
-  [GEMINI_INTERACTIONS]: 'native',
+const ALL_MEDIA_INLINE: Record<MediaModality, MediaCarriage> = { audio: 'inline', video: 'inline', pdf: 'inline' };
+const ALL_MEDIA_NATIVE: Record<MediaModality, MediaCarriage> = { audio: 'native', video: 'native', pdf: 'native' };
+
+/**
+ * How each API's transport carries audio, video, and documents, per modality (ADR-0029).
+ * Audited against `@earendil-works/pi-ai` 1.4.0:
+ * - `google-generative-ai` and `google-vertex` emit `inlineData` with the block's own MIME type in both user and tool-result messages.
+ * - `google-interactions` (our own transport) emits native `audio`, `video`, and `document` blocks.
+ * - `anthropic-messages` only serializes `type: "image"` (no `type: "document"` block for PDFs) and drops non-image blocks in tool results.
+ * - `openai-completions`, `openai-responses`, `azure-openai-responses`, `openai-codex-responses`, and `mistral-conversations` only serialize image blocks (no `input_audio` or `input_file` blocks) and drop non-image blocks in tool results.
+ * - `bedrock-converse-stream` throws on non-image MIME types.
+ * Only `(api, modality)` pairs whose transport delivers blocks cleanly on the wire are enabled here.
+ */
+const mediaCarriages: Partial<Record<string, Partial<Record<MediaModality, MediaCarriage>>>> = {
+  'google-generative-ai': ALL_MEDIA_INLINE,
+  'google-vertex': ALL_MEDIA_INLINE,
+  [GEMINI_INTERACTIONS]: ALL_MEDIA_NATIVE,
 };
+
+/** APIs whose transport can deliver the given media modality on the wire. */
+export function supportedMediaApis(modality: MediaModality): string[] {
+  return Object.entries(mediaCarriages)
+    .filter(([, table]) => table?.[modality] !== undefined)
+    .map(([api]) => api);
+}
+
 /** How this model is handed one kind of media, or undefined when it reads a line of text in its place. */
 export function mediaCarriage(model: Pick<Model<Api>, 'api' | 'input'>, modality: MediaModality): MediaCarriage | undefined {
-  return (model.input as readonly string[]).includes(modality) ? mediaCarriages[model.api] : undefined;
+  return (model.input as readonly string[]).includes(modality) ? mediaCarriages[model.api]?.[modality] : undefined;
 }
+
 /** A capability declared where no transport can deliver it would leave the model reading placeholders unannounced. */
 export function validateMediaInput(model: Pick<Model<Api>, 'api' | 'input'>) {
-  const declared = MEDIA_MODALITIES.filter(modality => (model.input as readonly string[]).includes(modality));
-  if (declared.length && !mediaCarriages[model.api]) throw new Error(`model.input ${declared.join(', ')} can be sent only through ${Object.keys(mediaCarriages).join(', ')}.`);
+  const unsupported = MEDIA_MODALITIES.filter(modality => (model.input as readonly string[]).includes(modality) && !mediaCarriages[model.api]?.[modality]);
+  if (!unsupported.length) return;
+  const sharedApis = Object.entries(mediaCarriages)
+    .filter(([, table]) => unsupported.every(modality => table?.[modality] !== undefined))
+    .map(([api]) => api);
+  if (sharedApis.length) {
+    throw new Error(`model.input ${unsupported.join(', ')} can be sent only through ${sharedApis.join(', ')}.`);
+  }
+  const details = unsupported.map(modality => {
+    const apis = supportedMediaApis(modality);
+    return `${modality} (${apis.length ? apis.join(', ') : 'none'})`;
+  });
+  throw new Error(`model.input ${unsupported.join(', ')} cannot be sent through ${model.api}; supported transports: ${details.join('; ')}.`);
 }
 function validateInput(input: unknown) {
   if (!Array.isArray(input) || !input.includes('text') || input.some(value => !(INPUT_MODALITIES as readonly unknown[]).includes(value))) throw new Error(`model.input must be an array of input capabilities containing text and optionally ${INPUT_MODALITIES.filter(value => value !== 'text').join(', ')}.`);

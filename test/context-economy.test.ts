@@ -400,3 +400,36 @@ test('identical repeated calls within one thought are blocked, end the thought, 
     assert.equal(f.brain.agent.state.messages.some(message => message.role === 'toolResult' && message.toolName === 'set_activity'), false);
   } finally { f.store.close(); }
 });
+
+test('idle timestamp-only ticks emit zero superfluous runtime_data deltas across back-to-back turns while keeping accurate timestamps', async t => {
+  const start = Date.parse('2026-11-12T02:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  const f = fixture();
+  try {
+    // Keep default recentEvents=30 active to verify recentEvents + advancing clock never produce noise deltas.
+    event(f.store, 'First message');
+    let firstSnapshot: any;
+    let secondObsText = '';
+    f.faux.setResponses([context => {
+      const all = updates(context.messages);
+      assert.equal(all.length, 1);
+      firstSnapshot = all[0];
+      assert.equal(firstSnapshot.format, 'snapshot');
+      assert.equal(firstSnapshot.now, new Date(start).toISOString());
+      return answer('Quiet');
+    }]);
+    await f.brain.run(f.store.claim(20)!);
+
+    // Advance clock by 45 minutes with no state change other than `now` and `recentEvents`.
+    t.mock.timers.tick(45 * 60_000);
+    event(f.store, 'Second message 45m later');
+    f.faux.setResponses([context => {
+      assert.equal(updates(context.messages).length, 1, 'must not emit a superfluous <runtime_data> delta when only now/recentEvents changed');
+      const lastUser = context.messages.at(-1)!;
+      secondObsText = JSON.stringify(lastUser.content);
+      return answer('Still quiet');
+    }]);
+    await f.brain.run(f.store.claim(20)!);
+    assert.match(secondObsText, /10:45:00.*Second message 45m later/);
+  } finally { f.store.close(); }
+});

@@ -67,7 +67,13 @@ export function mediaTokens(block: MediaContent): number {
   return Math.ceil(block.pages ?? Math.max(1, bytes / 100_000)) * DOCUMENT_TOKENS_PER_PAGE + 8;
 }
 
-/** How a transport is handed a media block: disguised as the inline data an image is, or as it stands for a transport of ours. */
+/**
+ * How a transport carries a given `(api, modality)` media block (ADR-0029):
+ * - `'inline'`: serialized via an image content block preserving the block's MIME type (used by Google `inlineData` transports).
+ * - `'native'`: left as a `MediaContent` block for our own transports (`google-interactions`).
+ * When a transport has no carriage for a modality (`undefined`), `outboundMessages` replaces the block with an explicit
+ * text placeholder so media is never silently dropped on the wire.
+ */
 export type MediaCarriage = 'inline' | 'native';
 
 /** What the model reads in place of media it cannot take, in the words Pi uses for an image a model cannot see. */
