@@ -8,6 +8,10 @@
     "./plugin-sdk": {
       "types": "./dist/plugin-sdk.d.ts",
       "default": "./dist/plugin-sdk.js"
+    },
+    "./app-sdk": {
+      "types": "./dist/app-sdk.d.ts",
+      "default": "./dist/app-sdk.js"
     }
   },
   "engines": {
