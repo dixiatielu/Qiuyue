@@ -30,12 +30,22 @@ const paths = {
   overview: 'M3 10l9-7 9 7M5 9v11h14V9M9 20v-7h6v7',
   gallery: 'M3 3h18v18H3zM3 16l5-5 5 5 3-3 5 5M15 7h.01',
   config: 'M4 7h9m4 0h3M4 17h3m4 0h9M13 4v6M7 14v6',
+  apps: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
   plugins: 'M9 3h6v4a3 3 0 1 1 4 4h2v10h-9v-3a3 3 0 1 0-6 0v3H3V11h3V7h3z',
+  social: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M3.6 9h16.8M3.6 15h16.8M12 3a14.5 14.5 0 0 0 0 18M12 3a14.5 14.5 0 0 1 0 18',
+  creative: 'M12 3l2 5 5 2-5 2-2 5-2-5-5-2 5-2zM5 18l1 2 2 1-2 1-1 2-1-2-2-1 2-1z',
+  utility: 'M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.3 2.3-2.5-.5-.5-2.5z',
+  key: 'M15 7a4 4 0 1 0-3.87 5H3v3h3v3h3v-3h2.13A4 4 0 0 0 15 7m1 0h.01',
+  shield: 'M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6z',
+  plus: 'M12 5v14M5 12h14',
+  trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3',
+  refresh: 'M3 12a9 9 0 0 1 15.3-6.3L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.3 6.3L3 16M3 21v-5h5',
+  sliders: 'M4 6h10m4 0h2M4 12h4m4 0h8M4 18h12m4 0h0M14 4v4M8 10v4M16 16v4',
   persona: 'M15 7a3 3 0 1 1-6 0 3 3 0 0 1 6 0M5 21v-3a7 7 0 0 1 14 0v3',
   prompt: 'M14 3H5v18h14V8zM14 3v5h5M8 12h8M8 16h6',
   models: 'M7 7h10v10H7zM10 10h4v4h-4zM9 3v4m6-4v4M9 17v4m6-4v4M3 9h4m-4 6h4m10-6h4m-4 6h4',
 };
 
 export function Icon({ name, class: extra = '' }) {
-  return html`<svg class=${`ui-icon ${extra}`.trim()} viewBox="0 0 24 24" aria-hidden="true"><path d=${paths[name] ?? paths.plugins} /></svg>`;
+  return html`<svg class=${`ui-icon ${extra}`.trim()} viewBox="0 0 24 24" aria-hidden="true"><path d=${paths[name] ?? paths.apps} /></svg>`;
 }

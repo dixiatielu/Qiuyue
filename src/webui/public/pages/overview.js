@@ -140,6 +140,7 @@ export function Overview({ overview, live, refresh }) {
                 ? t('Thinking and automatic wakes are paused; incoming environment events continue to be saved.', '思考与自动唤醒已暂停；收到的环境事件仍会持续记录。')
                 : t('No thought or memory review is currently in flight.', '当前没有正在进行的思考或记忆整理。')}</p>
           <div class="hero-shortcuts">
+            <a href="#/apps"><${Icon} name="apps" />${t('Apps & accounts', '应用与账号')}</a>
             <a href="#/memories/diary"><${Icon} name="diary" />${t('Diary timeline', '翻阅日记')}</a>
             <a href="#/memories/people"><${Icon} name="people" />${t('People & impressions', '人物图鉴')}</a>
             <a href="#/analytics"><${Icon} name="analytics" />${t('Cost & cache trends', '用量与缓存')}</a>

@@ -9,7 +9,7 @@ import { PersonaPage } from './pages/persona.js';
 import { AnalyticsPage } from './pages/analytics.js';
 import { WorkbenchPage } from './pages/workbench.js';
 import { ModelsPage } from './pages/models.js';
-import { PluginsPage } from './pages/plugins.js';
+import { AppsPage } from './pages/apps.js';
 import { ConfigPage } from './pages/config.js';
 
 const navGroups = () => [
@@ -32,8 +32,8 @@ const navGroups = () => [
   {
     label: t('SYSTEM', '系统与设定'),
     items: [
+      ['apps', t('Apps', '应用与账号'), AppsPage],
       ['models', t('Models & keys', '模型与凭据'), ModelsPage],
-      ['plugins', t('Capabilities', '能力与插件'), PluginsPage],
       ['config', t('Configuration', '运行配置'), ConfigPage],
     ],
   },
@@ -42,8 +42,13 @@ const navGroups = () => [
 function parseRoute() {
   const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
   const head = parts[0] || 'overview';
-  // Backwards-compatible alias for bookmarks pointing at #/prompt.
+  // Backwards-compatible aliases for old bookmarks pointing at #/prompt or #/plugins.
   if (head === 'prompt') return { id: 'persona', subtab: 'prompt' };
+  if (head === 'plugins') {
+    const rest = parts.slice(1).join('/');
+    try { history.replaceState(null, '', rest ? `#/apps/${rest}` : '#/apps'); } catch { /* ignore */ }
+    return { id: 'apps', subtab: parts[1] || '' };
+  }
   return { id: head, subtab: parts[1] || '' };
 }
 

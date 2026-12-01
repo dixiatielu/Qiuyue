@@ -1,8 +1,13 @@
+import { Icon } from '../icons.js';
 import { api, Card, ConfigField, failed, html, Loading, PageHeader, SaveBar, t, Tabs, toast, useConfigDraft, useState } from '../lib.js';
 
-/** The configuration sections that have no page of their own; models, plugins, and their endpoints live on theirs. */
+/** The configuration sections that have no page of their own; apps, accounts, and model endpoints live on theirs. */
 const sections = () => [
-  ['adapters', t('Platform accounts', '平台账号'), [{ path: 'adapters', type: 'json', label: t('Connections', '连接设置'), help: t('Each connection has an id, driver and accountId. Connection changes require a restart.', '每个连接包含 id、driver 和 accountId。连接修改在重启后生效。') }]],
+  ['apps', t('Apps runtime', '应用运行目录'), [
+    { path: 'appsDirectory', label: t('External apps directory', '外部应用目录'), placeholder: 'apps', help: t('Directory containing operator-installed external apps (each in apps/<appId>/ with app.json, optional catalog.json, and index.mjs).', '存放外部应用包的目录（每个应用位于 apps/<appId>/，含 app.json、可选 catalog.json 与 index.mjs）。') },
+    { path: 'appsDataDirectory', label: t('App data directory', '应用数据目录'), placeholder: 'data/apps', help: t('Base directory for per-instance isolated storage (data/apps/<instanceId>/).', '各应用实例的隔离数据根目录（按实例存放在 data/apps/<instanceId>/）。') },
+    { path: 'appReloadTimeoutMs', type: 'ms', min: 100, max: 900000, label: t('Hot-reload timeout (ms)', '热重载超时（毫秒）'), help: t('Maximum time to wait for in-flight thoughts and reviews before aborting a hot reload (100 ms – 15 min).', '热重载等待当前思考与复盘结束的最长时限（100 毫秒 – 15 分钟）。') },
+  ]],
   ['life', t('Life', '自主生活'), [
     { path: 'timeZone', label: t('Time zone (IANA)', '时区（IANA）'), placeholder: 'Asia/Shanghai', help: t('Used for chat records, calendar rhythm, and daily call budgets (e.g. Asia/Shanghai, America/New_York, UTC).', '用于聊天记录时间、日程节律与每日调用上限统计（例如 Asia/Shanghai、UTC）。') },
     { path: 'life.enabled', type: 'bool', label: t('Life on at first start', '首次启动时开启自主生活'), help: t('Only the first start reads this; afterwards use the switch on the status page.', '只在第一次启动时读取；之后用状态页的开关。') },
@@ -105,17 +110,29 @@ function RawEditor({ form }) {
 export function ConfigPage() {
   const form = useConfigDraft();
   const [tab, setTab] = useState('form');
-  const [section, setSection] = useState('life');
+  const [section, setSection] = useState('apps');
   if (!form.state.data) return html`<${Loading} state=${form.state} />`;
   const all = sections();
   return html`
-    <${PageHeader} title=${t('Configuration', '运行配置')} eyebrow="CONFIGURATION" description=${t('Connections, daily rhythm, memory budgets, and operating limits.', '把连接、生活节奏、记忆容量与运行边界整理在一起。')}>
-      <a class="button ghost" href="#/plugins">${t('Capabilities ↗', '能力与插件 ↗')}</a>
+    <${PageHeader} title=${t('Configuration', '运行配置')} eyebrow="CONFIGURATION" description=${t('App directories, daily rhythm, conversation policies, memory budgets, and operating limits.', '统一管理应用目录、生活节奏、会话策略、记忆容量与运行边界。')}>
+      <a class="button ghost" href="#/apps">${t('Apps & accounts ↗', '应用与账号 ↗')}</a>
       <a class="button ghost" href="#/models">${t('Models & keys ↗', '模型与凭据 ↗')}</a>
     <//>
     ${form.error ? html`<p class="note error">${t('The configuration on disk does not load: ', '磁盘上的配置无法加载：')}${form.error}</p>` : null}
+    <div class="card callout-card">
+      <div class="row between wrap">
+        <div class="row" style="gap:12px">
+          <span class="callout-icon"><${Icon} name="apps" /></span>
+          <div>
+            <strong>${t('Manage platform accounts, app instances, and tool permissions', '统一管理平台账号、应用实例与接口权限')}</strong>
+            <div class="muted small">${t('Built-in and external apps (QQ, Telegram, Discord, Bilibili, Xiaohongshu, Drawing, Web, etc.) are configured visually on the Apps & Accounts page.', '内置与外部应用（QQ、Telegram、Discord、B 站、小红书、画画、联网等）均在「应用与账号」页进行可视化配置与权限勾选。')}</div>
+          </div>
+        </div>
+        <a class="button primary tiny" href="#/apps">${t('Open Apps & accounts ↗', '前往应用与账号 ↗')}</a>
+      </div>
+    </div>
     <p class="muted small">${t('Saved changes take effect when the daemon restarts. Grey values are defaults; ↺ goes back to one.', '保存后在常驻进程重启时生效。灰色的值是默认值，↺ 恢复默认。')}
-      ${' '}${t('Models and endpoints are on the models page; plugins and QQ interface permissions on the plugins page.', '模型和各个端点在模型页；插件和 QQ 接口权限在插件页。')}</p>
+      ${' '}${t('Models and credentials are on the Models & keys page; app instances and operation permissions on the Apps page.', '模型与凭据在「模型与凭据」页；应用实例和全平台接口权限在「应用与账号」页。')}</p>
     <${Tabs} value=${form.raw ? tab : 'raw'} onChange=${setTab} tabs=${[['form', t('Grouped settings', '分组配置')], ['raw', t('Raw JSON', '原始 JSON')]]} />
     <div hidden=${!form.raw || tab !== 'form'} class="config-layout">
       <nav class="toc" aria-label=${t('Configuration groups', '配置分类')}>${all.map(([id, title]) => html`<button key=${id} class=${section === id ? 'active' : ''} aria-pressed=${section === id} onClick=${() => setSection(id)}>${title}</button>`)}</nav>

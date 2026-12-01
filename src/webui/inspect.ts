@@ -115,12 +115,14 @@ export function inspectConfig(config: Config, credential: CredentialReader = env
     const tools = createTools(config, store, offline, recall, host);
     const currentTools = tools.current();
     const enabled = host.enabledIds();
+    const instanceTools = Object.fromEntries(instances.map(instance => [instance.instanceId, instance.listToolNames()]));
     return {
       identities: [contextIdentity(config, tools)],
       plugins: enabled,
       apps: enabled,
       hasExternalApps,
       tools: currentTools.map(tool => tool.name),
+      instanceTools,
       credentials: appCredentials(config, credential, registry),
       activityPrompts: host.activityPrompts(new Set(currentTools.map(tool => tool.name))),
       platformNotes: host.platformNotes(),

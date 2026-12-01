@@ -101,10 +101,14 @@ function Providers({ profiles, secrets, form, assignments, compatKeysByApi }) {
     catch (error) { failed(error); }
   };
   const list = profiles.data.providers;
+  const drawingRaw = form.draft?.apps?.drawing;
+  const drawingEndpoint = drawingRaw && typeof drawingRaw === 'object'
+    ? { baseUrl: drawingRaw.settings?.baseUrl, apiKeyEnv: drawingRaw.tokenEnv ?? drawingRaw.settings?.apiKeyEnv ?? 'MODEL_API_KEY' }
+    : undefined;
   const uses = profile => [
     ['model', form.draft?.model], ['review.model', assignments?.review.thinking ?? form.draft?.review?.model],
     ['compaction:main', assignments?.main.compaction ?? form.draft?.compaction?.model], ['compaction:review', assignments?.review.compaction],
-    ['embedding', form.draft?.embedding], ['drawing', form.draft?.drawing],
+    ['embedding', form.draft?.embedding], ['app:drawing', drawingEndpoint],
   ].filter(([, section]) => safeSame(profile, section)).map(([name]) => name);
   return html`<${Card} title=${t('Providers', '模型供应商')} actions=${html`<button onClick=${() => setEditing({ id: crypto.randomUUID(), name: '', api: 'openai-completions', baseUrl: '', apiKeyEnv: 'MODEL_API_KEY' })}>${t('Add provider', '添加供应商')}</button>`}>
     <p class="muted small">${t('Endpoints you keep for choosing models. The daemon reads only config.json: choosing a provider below copies its address, API, and key variable into the model, embedding, or drawing settings.', '保存常用的接口端点，方便选择模型。常驻进程只读 config.json：在下方选择供应商时，会把它的地址、API 和密钥变量复制到模型、embedding 或画图设置里。')}</p>
@@ -315,8 +319,84 @@ function Secrets({ secrets }) {
   <//>`;
 }
 
-export function ModelsPage() {
-  const [tab, setTab] = useState('main');
+function DrawingAppEndpoint({ form, profiles }) {
+  const [models, setModels] = useState(null);
+  const rawEntry = form.draft?.apps?.drawing;
+  const effEntry = form.effective?.apps?.drawing;
+  const entryObj = rawEntry && typeof rawEntry === 'object'
+    ? rawEntry
+    : { app: 'drawing', enabled: typeof rawEntry === 'boolean' ? rawEntry : (effEntry?.enabled ?? false), settings: {} };
+  const effSettings = effEntry?.settings ?? {};
+  const curSettings = { ...effSettings, ...(entryObj.settings ?? {}) };
+  const tokenEnv = entryObj.tokenEnv ?? effEntry?.tokenEnv ?? 'MODEL_API_KEY';
+
+  const updateDrawing = patch => {
+    const next = {
+      app: 'drawing',
+      enabled: typeof rawEntry === 'boolean' ? rawEntry : (entryObj.enabled ?? false),
+      ...(entryObj.tokenEnv ? { tokenEnv: entryObj.tokenEnv } : {}),
+      ...(entryObj.essential !== undefined ? { essential: entryObj.essential } : {}),
+      settings: { ...(entryObj.settings ?? {}) },
+      ...patch,
+    };
+    if (patch.settings) next.settings = { ...(entryObj.settings ?? {}), ...patch.settings };
+    for (const [k, v] of Object.entries(next.settings)) if (v === undefined) delete next.settings[k];
+    if (next.tokenEnv === undefined) delete next.tokenEnv;
+    form.set('apps.drawing', next);
+  };
+
+  const pick = profile => updateDrawing({
+    tokenEnv: profile.apiKeyEnv,
+    settings: { baseUrl: profile.baseUrl },
+  });
+
+  return html`<${Card} title=${t('Drawing app endpoint', '画图应用接口')}
+    actions=${html`<${FromProvider} profiles=${profiles.filter(profile => profile.api !== 'google-generative-ai')} onPick=${pick} />
+      <button class="ghost" onClick=${() => listModels({ id: 'drawing', name: 'drawing', api: 'openai-completions', baseUrl: curSettings.baseUrl, apiKeyEnv: tokenEnv }, setModels)}>${t('List models', '获取模型列表')}</button>
+      <a class="button ghost tiny" href="#/apps">${t('Manage in Apps ↗', '在应用页管理 ↗')}</a>`}>
+    <p class="muted small">${t('Configures apps.drawing (OpenAI-compatible /images/generations and /images/edits). You can also enable, configure, or hot-reload Drawing on the Apps page.', '编辑 apps.drawing（兼容 OpenAI 的 /images/generations 与 /images/edits 接口）。也可以在「应用与账号」页启停、配置和热重载画图应用。')}</p>
+    <div class="fields">
+      <div class="field field-bool">
+        <div class="field-label"><label for="drawing-app-enabled">${t('Enabled', '启用画图应用')}</label></div>
+        <div class="field-control"><label class="switch"><input id="drawing-app-enabled" type="checkbox" checked=${Boolean(entryObj.enabled)} onChange=${event => updateDrawing({ enabled: event.currentTarget.checked })} /><span class="slider"></span></label></div>
+      </div>
+      <div class="field">
+        <div class="field-label"><label for="drawing-app-url">${t('Base URL', '接口地址')}</label></div>
+        <input id="drawing-app-url" value=${entryObj.settings?.baseUrl ?? ''} placeholder=${effSettings.baseUrl ?? 'https://api.openai.com/v1'} spellcheck="false"
+          onInput=${event => updateDrawing({ settings: { baseUrl: event.currentTarget.value || undefined } })} />
+      </div>
+      <div class="field">
+        <div class="field-label"><label for="drawing-app-model">${t('Image model', '画图模型')}</label></div>
+        <input id="drawing-app-model" list="drawing-models" value=${entryObj.settings?.model ?? ''} placeholder=${effSettings.model ?? ''} spellcheck="false"
+          onInput=${event => updateDrawing({ settings: { model: event.currentTarget.value || undefined } })} />
+        <${ModelList} id="drawing-models" models=${models} value=${entryObj.settings?.model} />
+      </div>
+      <div class="field">
+        <div class="field-label"><label for="drawing-app-token">${t('Credential env var (tokenEnv)', '凭据环境变量名（tokenEnv）')}</label></div>
+        <input id="drawing-app-token" class="mono" value=${entryObj.tokenEnv ?? ''} placeholder=${effEntry?.tokenEnv ?? 'MODEL_API_KEY'} spellcheck="false"
+          onInput=${event => updateDrawing({ tokenEnv: event.currentTarget.value.trim() || undefined })} />
+      </div>
+      <div class="field">
+        <div class="field-label"><label for="drawing-app-timeout">${t('Timeout (ms)', '超时（毫秒）')}</label></div>
+        <input id="drawing-app-timeout" type="number" class="num" min="1" value=${entryObj.settings?.timeoutMs ?? ''} placeholder=${String(effSettings.timeoutMs ?? 300000)}
+          onInput=${event => { const v = event.currentTarget.value.trim(); updateDrawing({ settings: { timeoutMs: v === '' ? undefined : Number.parseInt(v, 10) } }); }} />
+      </div>
+      <div class="field">
+        <div class="field-label"><label for="drawing-app-dir">${t('Folder for drawings', '保存目录')}</label></div>
+        <input id="drawing-app-dir" value=${entryObj.settings?.dir ?? ''} placeholder="data/drawings" spellcheck="false"
+          onInput=${event => updateDrawing({ settings: { dir: event.currentTarget.value || undefined } })} />
+      </div>
+    </div>
+  <//>`;
+}
+
+const VALID_MODEL_TABS = new Set(['main', 'review', 'compaction', 'embedding', 'drawing', 'providers', 'credentials']);
+
+export function ModelsPage({ subtab = '' }) {
+  const [tab, setTab] = useState(() => VALID_MODEL_TABS.has(subtab) ? subtab : 'main');
+  useEffect(() => {
+    if (VALID_MODEL_TABS.has(subtab)) setTab(subtab);
+  }, [subtab]);
   const form = useConfigDraft();
   const profiles = useAsync(() => api('/api/providers'));
   const secrets = useAsync(() => api('/api/secrets'));
@@ -335,11 +415,12 @@ export function ModelsPage() {
   const reviewTargets = assignments ? [{ label: t('Review', '复盘'), model: assignments.review.thinking, source: assignments.review.thinkingSource }] : [];
   const summaryTargets = assignments ? ['main', 'review'].map(owner => ({ label: owner === 'main' ? t('Primary context', '主思考上下文') : t('Review context', '复盘上下文'), model: { ...assignments[owner].compaction, thinkingLevel: assignments[owner].compactionThinkingLevel }, source: assignments[owner].compactionSource })) : [];
   return html`
-    <${PageHeader} title=${t('Models & credentials', '模型与凭据')} eyebrow="MODELS & CONNECTIONS" description=${t('Configure thinking, review, compaction, embedding, drawing endpoints, and local private credentials.', '配置主思考、记忆复盘、上下文压缩、Embedding、绘画模型与本地凭据。')}>
+    <${PageHeader} title=${t('Models & credentials', '模型与凭据')} eyebrow="MODELS & CONNECTIONS" description=${t('Configure thinking, review, compaction, embedding, drawing endpoints, and local private credentials for all models and apps.', '配置主思考、记忆复盘、上下文压缩、Embedding、绘画接口，以及所有模型与应用的本地私密凭据。')}>
+      <a class="button ghost" href="#/apps">${t('Apps & accounts ↗', '应用与账号 ↗')}</a>
       <a class="button ghost" href="#/analytics">${t('Cost & cache ↗', '用量与缓存 ↗')}</a>
       <a class="button ghost" href="#/workbench/eval">${t('Behavioral eval ↗', '行为评测 ↗')}</a>
     <//>
-    <${Tabs} value=${tab} onChange=${setTab} tabs=${[['main', t('Primary thinking', '主思考')], ['review', t('Memory review', '记忆复盘')], ['compaction', t('Context compaction', '上下文压缩')], ['embedding', 'Embedding'], ['drawing', t('Drawing', '画图模型')], ['providers', t('Providers', '供应商')], ['credentials', t('Credentials', '凭据')]]} />
+    <${Tabs} value=${tab} onChange=${setTab} tabs=${[['main', t('Primary thinking', '主思考')], ['review', t('Memory review', '记忆复盘')], ['compaction', t('Context compaction', '上下文压缩')], ['embedding', 'Embedding'], ['drawing', t('Drawing', '画图模型')], ['providers', t('Providers', '供应商')], ['credentials', t('Credentials', '凭据'), secrets.data.entries.length]]} />
     ${resolved.error ? html`<p class="note error">${resolved.error.message}</p>` : assignments?.readiness.problems.length ? html`<div class="note warn">${assignments.readiness.problems.map(problem => html`<div>${problem}</div>`)}</div>` : null}
     ${assignments?.readiness.warnings?.length ? html`<div class="note warn">${assignments.readiness.warnings.map(warning => html`<div>${warning}</div>`)}</div>` : null}
     <div hidden=${tab !== 'providers'}><${Providers} profiles=${profiles} secrets=${secrets.data.entries} form=${form} assignments=${assignments} compatKeysByApi=${compatKeysByApi} /></div>
@@ -371,9 +452,7 @@ export function ModelsPage() {
         { path: 'selfNames', type: 'list', label: t('Names people call her', '别人对她的称呼'), help: t('One per line; these are left out when matching, so being named does not match every memory that names her.', '每行一个；匹配时会忽略这些称呼，避免消息因为提到她就匹配上所有提到她的记忆。') },
       ]} />
     </div><div hidden=${tab !== 'drawing'}>
-    <${Endpoint} form=${form} profiles=${list} section="drawing" title=${t('Drawing', '画画')}
-      help=${t('An OpenAI-compatible /images/generations and /images/edits endpoint for the drawing plugin. Drawings take half a minute or more and are not limited in number; mind the endpoint quota.', '供画画插件使用的兼容 OpenAI 的 /images/generations 与 /images/edits 接口。画一张图要半分钟以上，次数不设上限，请留意接口额度。')}
-      fields=${[{ path: 'timeoutMs', type: 'ms', label: t('Timeout (ms)', '超时（毫秒）') }, { path: 'dir', label: t('Folder for drawings', '保存目录') }]} />
+    <${DrawingAppEndpoint} form=${form} profiles=${list} />
     </div><div hidden=${tab !== 'credentials'}><${Secrets} secrets=${secrets} /></div>
     <${SaveBar} form=${form} onSaved=${() => { profiles.reload(); secrets.reload(); }} />`;
 }

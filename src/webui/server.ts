@@ -12,7 +12,17 @@ import { callControl } from '../control.js';
 import { canonicalLinkPair } from '../store/person-links.js';
 import { errorText } from '../domain.js';
 import type { ActivityPrompt } from '../app-host.js';
-import type { AppManagerStatus } from '../app-manager.js';
+import type { AppManagerStatus, AppReloadResult } from '../app-manager.js';
+import {
+  CREDENTIAL_ENV_PATTERN,
+  assertValidInstanceId,
+  formatAppToolName,
+  manifestCredentialFields,
+  normalizeToolPermissions,
+  permitsOperation,
+  type ResolvedAppTraits,
+} from '../app-manifest.js';
+import type { AppRegistryEntry } from '../app-registry.js';
 import { BUILTIN_APP_IDS } from '../apps/index.js';
 import { systemInstructions } from '../prompts.js';
 import { ui } from '../ui-language.js';
@@ -58,6 +68,125 @@ function tail(path: string, lines: number, bytes = 256_000) {
   const buffer = Buffer.alloc(length); const fd = openSync(path, 'r');
   try { readSync(fd, buffer, 0, length, size - length); } finally { closeSync(fd); }
   return buffer.toString('utf8').split('\n').slice(-lines - 1).join('\n');
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const SINGLETON_FALLBACK_TOKENS: Readonly<Record<string, string>> = Object.freeze({
+  drawing: 'MODEL_API_KEY',
+  'web-search': 'DEEPSEEK_API_KEY',
+});
+
+function mergeAppSettings(
+  defaults: Record<string, unknown> | undefined,
+  rawSettings: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = {
+    ...structuredClone(defaults ?? {}),
+    ...structuredClone(rawSettings ?? {}),
+  };
+  if (isPlainObject(defaults?.features) && isPlainObject(rawSettings?.features)) {
+    merged.features = {
+      ...structuredClone(defaults.features),
+      ...structuredClone(rawSettings.features),
+    };
+  }
+  return merged;
+}
+
+function resolveInstanceTokenEnv(
+  appId: string,
+  entry: AppRegistryEntry | undefined,
+  rawObj: Record<string, unknown>,
+  mergedSettings: Record<string, unknown>,
+): string | null {
+  if (typeof rawObj.tokenEnv === 'string' && rawObj.tokenEnv.trim()) return rawObj.tokenEnv.trim();
+  if (entry?.traits.account?.defaultTokenEnv) return entry.traits.account.defaultTokenEnv;
+  if (entry) {
+    for (const field of manifestCredentialFields(entry.manifest)) {
+      const value = mergedSettings[field];
+      if (typeof value === 'string' && value.trim()) return value.trim();
+    }
+  }
+  return SINGLETON_FALLBACK_TOKENS[appId] ?? null;
+}
+
+function buildAppInstancePayload(
+  appId: string,
+  existing: unknown,
+  patch: Record<string, unknown>,
+  isCreate: boolean,
+): Record<string, unknown> {
+  const base: Record<string, unknown> =
+    typeof existing === 'boolean'
+      ? { app: appId, enabled: existing }
+      : isPlainObject(existing)
+        ? structuredClone(existing)
+        : {};
+  const next: Record<string, unknown> = { ...base, app: appId };
+
+  if (patch.enabled !== undefined) {
+    if (typeof patch.enabled !== 'boolean') throw new HttpError(400, 'enabled must be a boolean.');
+    next.enabled = patch.enabled;
+  } else if (isCreate && next.enabled === undefined) {
+    next.enabled = true;
+  }
+
+  if (Object.hasOwn(patch, 'essential')) {
+    if (patch.essential === null || patch.essential === undefined) delete next.essential;
+    else if (typeof patch.essential === 'boolean') next.essential = patch.essential;
+    else throw new HttpError(400, 'essential must be a boolean or null.');
+  }
+
+  if (Object.hasOwn(patch, 'accountId')) {
+    if (patch.accountId === null || patch.accountId === undefined || patch.accountId === '') {
+      delete next.accountId;
+    } else if (typeof patch.accountId === 'string') {
+      next.accountId = patch.accountId.trim();
+    } else {
+      throw new HttpError(400, 'accountId must be a string or null.');
+    }
+  }
+
+  if (Object.hasOwn(patch, 'tokenEnv')) {
+    if (patch.tokenEnv === null || patch.tokenEnv === undefined || patch.tokenEnv === '') {
+      delete next.tokenEnv;
+    } else if (typeof patch.tokenEnv === 'string') {
+      next.tokenEnv = patch.tokenEnv.trim();
+    } else {
+      throw new HttpError(400, 'tokenEnv must be a string or null.');
+    }
+  }
+
+  if (Object.hasOwn(patch, 'tools')) {
+    if (patch.tools === null || patch.tools === undefined) {
+      delete next.tools;
+    } else {
+      const normalized = normalizeToolPermissions(patch.tools);
+      next.tools = {
+        allow: normalized.allow === '*' ? '*' : [...normalized.allow].sort(),
+        deny: [...normalized.deny].sort(),
+      };
+    }
+  }
+
+  if (Object.hasOwn(patch, 'settings')) {
+    if (patch.settings === null || patch.settings === undefined) {
+      delete next.settings;
+    } else if (isPlainObject(patch.settings)) {
+      const cleaned = Object.fromEntries(
+        Object.entries(structuredClone(patch.settings)).filter(([, value]) => value !== undefined),
+      );
+      if (Object.keys(cleaned).length > 0) next.settings = cleaned;
+      else delete next.settings;
+    } else {
+      throw new HttpError(400, 'settings must be an object.');
+    }
+  }
+
+  return next;
 }
 
 /** The management page: reads and saves the operator's files, follows the daemon, and asks it to act through the management interface (ADR-0020). */
@@ -236,18 +365,215 @@ export class WebUi {
 
     const listApps = async () => {
       const { raw, config, error } = this.current();
+      const configHash = (() => { try { return hash(this.files.configText()); } catch { return ''; } })();
       let running: AppManagerStatus | null = null;
       let runtimeError: string | undefined;
       try { running = await callControl(this.paths.socket, { args: ['apps', 'status'] }) as AppManagerStatus; }
       catch (err) { runtimeError = errorText(err); }
-      const appsDir = config?.appsDirectory ?? resolve(dirname(this.files.configPath), typeof raw.appsDirectory === 'string' && raw.appsDirectory.trim() ? raw.appsDirectory : 'apps');
-      const registry = createConfigAppRegistry(appsDir);
+
+      const daemon = this.reader.daemon();
+      const daemonRunning = Boolean(running) || (daemon !== undefined && alive(daemon.pid));
+      const baseDir = dirname(this.files.configPath);
+      const appsDirectory = config?.appsDirectory ?? resolve(baseDir, typeof raw.appsDirectory === 'string' && raw.appsDirectory.trim() ? raw.appsDirectory : 'apps');
+      const appsDataDirectory = config?.appsDataDirectory ?? resolve(baseDir, typeof raw.appsDataDirectory === 'string' && raw.appsDataDirectory.trim() ? raw.appsDataDirectory : 'data/apps');
+      const appReloadTimeoutMs = config?.appReloadTimeoutMs ?? (typeof raw.appReloadTimeoutMs === 'number' ? raw.appReloadTimeoutMs : 120_000);
+
+      // Strictly static discovery (app.json + catalog.json): never executes external index.mjs (ADR-0020).
+      const registry = createConfigAppRegistry(appsDirectory);
       const discoveredEntries = registry.list();
+      const diagnostics = registry.diagnostics();
       const metadata = Object.fromEntries(discoveredEntries.map(entry => [entry.id, entry.manifest]));
-      const errors = Object.fromEntries(registry.diagnostics().map(diag => [diag.id, diag.error]));
-      const configuredInstances = Object.keys(config?.apps ?? (raw.apps && typeof raw.apps === 'object' && !Array.isArray(raw.apps) ? raw.apps : {}));
+      const errors = Object.fromEntries(diagnostics.map(diag => [diag.id, diag.error]));
+
+      const templates = discoveredEntries.map(entry => ({
+        id: entry.id,
+        origin: entry.origin,
+        manifest: entry.manifest,
+        traits: entry.traits,
+        category: entry.manifest.category ?? 'utility',
+        hasCatalog: Boolean(entry.catalog),
+        catalogActionCount: entry.catalog?.actions.length ?? 0,
+        catalogSource: entry.catalog?.source ?? null,
+        ...(entry.catalogError ? { catalogError: entry.catalogError } : {}),
+        directory: entry.directory ?? null,
+      }));
+
+      const rawAppsObj: Record<string, unknown> = isPlainObject(raw.apps) ? raw.apps : {};
+      const inspected = config ? this.continuity(config) : null;
+      const inspectedInstanceTools = config ? this.inspected?.result.instanceTools : undefined;
+
+      // Read credential status metadata only (masked value / source / set boolean — never raw secret values).
+      const credRefs = appCredentialReferences({ appsDirectory, apps: config?.apps ?? (rawAppsObj as Record<string, any>) }, registry);
+      const credNames = new Set<string>([
+        ...credRefs.map(ref => ref.name),
+        ...Object.values(SINGLETON_FALLBACK_TOKENS),
+      ]);
+      for (const value of Object.values(rawAppsObj)) {
+        if (isPlainObject(value) && typeof value.tokenEnv === 'string' && CREDENTIAL_ENV_PATTERN.test(value.tokenEnv)) {
+          credNames.add(value.tokenEnv);
+        }
+      }
+      const credentials = this.files.credentials();
+      const credStatusMap = new Map(
+        credentials.list([...credNames]).map(item => [
+          item.name,
+          { name: item.name, set: item.set, source: item.source, writable: item.writable, maskedValue: item.value },
+        ]),
+      );
+      const resolveCredStatus = (name: string) => {
+        const cached = credStatusMap.get(name);
+        if (cached) return cached;
+        const item = credentials.list([name]).find(entry => entry.name === name);
+        const status = item
+          ? { name: item.name, set: item.set, source: item.source, writable: item.writable, maskedValue: item.value }
+          : { name, set: false, source: 'missing' as const, writable: true, maskedValue: '' };
+        credStatusMap.set(name, status);
+        return status;
+      };
+
+      const runningMap = new Map((running?.apps ?? []).map(app => [app.instanceId, app]));
+      const orderedIds: string[] = [];
+      const seenIds = new Set<string>();
+      const pushId = (id: string) => { if (!seenIds.has(id)) { seenIds.add(id); orderedIds.push(id); } };
+
+      for (const id of Object.keys(rawAppsObj)) pushId(id);
+      for (const entry of discoveredEntries) {
+        if (!entry.traits.multiInstance && entry.manifest.defaultEnabled === true) pushId(entry.id);
+      }
+      for (const live of running?.apps ?? []) pushId(live.instanceId);
+
+      const instances = orderedIds.map(instanceId => {
+        const rawEntry = Object.hasOwn(rawAppsObj, instanceId) ? rawAppsObj[instanceId] : undefined;
+        const rawObj: Record<string, unknown> = isPlainObject(rawEntry) ? rawEntry : {};
+        const cfgEntry = config?.apps[instanceId];
+        const live = runningMap.get(instanceId);
+        const appId = cfgEntry?.app
+          ?? (typeof rawObj.app === 'string' && rawObj.app.trim() ? rawObj.app.trim() : undefined)
+          ?? live?.appId
+          ?? instanceId;
+        const regEntry = registry.get(appId);
+        const traits: ResolvedAppTraits = regEntry?.traits ?? {
+          multiInstance: false,
+          reload: live?.reload ?? 'hot',
+          essential: live?.essential ?? false,
+        };
+        const configured = Object.hasOwn(rawAppsObj, instanceId);
+        const autoEnabled = !configured && Boolean(regEntry && !regEntry.traits.multiInstance && regEntry.manifest.defaultEnabled === true);
+        const removedFromConfig = !configured && !autoEnabled && Boolean(live);
+        const enabled = cfgEntry
+          ? cfgEntry.enabled
+          : typeof rawEntry === 'boolean'
+            ? rawEntry
+            : isPlainObject(rawEntry)
+              ? (typeof rawEntry.enabled === 'boolean' ? rawEntry.enabled : true)
+              : autoEnabled
+                ? true
+                : false;
+        const essential = cfgEntry?.essential
+          ?? (typeof rawObj.essential === 'boolean' ? rawObj.essential : undefined)
+          ?? live?.essential
+          ?? traits.essential;
+        const essentialOverride = cfgEntry?.essential !== undefined
+          ? cfgEntry.essential
+          : (typeof rawObj.essential === 'boolean' ? rawObj.essential : null);
+        const accountId = cfgEntry?.accountId
+          ?? (typeof rawObj.accountId === 'string' && rawObj.accountId.trim() ? rawObj.accountId.trim() : undefined)
+          ?? live?.account?.accountId
+          ?? null;
+        const account = traits.account && accountId
+          ? { platform: traits.account.platform, accountId }
+          : (live?.account ?? null);
+
+        const rawSettings = isPlainObject(rawObj.settings) ? structuredClone(rawObj.settings) : {};
+        const settings = mergeAppSettings(regEntry?.manifest.defaults, rawSettings);
+        const rawTokenEnv = typeof rawObj.tokenEnv === 'string' && rawObj.tokenEnv.trim() ? rawObj.tokenEnv.trim() : null;
+        const tokenEnv = resolveInstanceTokenEnv(appId, regEntry, rawObj, settings);
+        const tokenStatus = tokenEnv ? resolveCredStatus(tokenEnv) : null;
+
+        let tools: { allow: '*' | string[]; deny: string[] } = { allow: '*', deny: [] };
+        if (cfgEntry) {
+          tools = cfgEntry.tools;
+        } else if (rawObj.tools !== undefined) {
+          try { tools = normalizeToolPermissions(rawObj.tools); } catch { /* fallback for invalid draft */ }
+        }
+
+        const hasCatalog = Boolean(regEntry?.catalog);
+        const catalogActionCount = regEntry?.catalog?.actions.length ?? 0;
+        const allowedOperationCount = hasCatalog && regEntry?.catalog
+          ? regEntry.catalog.actions.filter(action => permitsOperation(tools, action.name)).length
+          : null;
+
+        let toolNames: string[] = [];
+        if (enabled) {
+          if (regEntry?.origin === 'builtin' && inspectedInstanceTools?.[instanceId]) {
+            toolNames = inspectedInstanceTools[instanceId]!;
+          } else if (regEntry?.catalog) {
+            toolNames = regEntry.catalog.actions
+              .filter(action => permitsOperation(tools, action.name))
+              .map(action => formatAppToolName(instanceId, action.name, traits.multiInstance));
+          }
+        }
+
+        const reloadMode = live?.reload ?? traits.reload ?? 'hot';
+        const restartRequired = live ? live.restartRequired : reloadMode === 'restart';
+        const pending = live?.pending ?? false;
+        const state = daemonRunning
+          ? (live ? live.state : (enabled ? 'unloaded' : 'disabled'))
+          : (regEntry?.catalogError && enabled ? 'failed' : enabled ? 'stopped' : 'disabled');
+        const instanceError = live?.error
+          ?? regEntry?.catalogError
+          ?? (!regEntry ? (registry.error(appId) ?? `Unknown app "${appId}".`) : null);
+
+        return {
+          instanceId,
+          appId,
+          origin: regEntry?.origin ?? live?.origin ?? 'unknown',
+          name: regEntry?.manifest.name ?? live?.name ?? appId,
+          version: regEntry?.manifest.version ?? live?.version ?? (regEntry?.origin === 'builtin' ? 'built-in' : null),
+          description: regEntry?.manifest.description ?? '',
+          category: regEntry?.manifest.category ?? live?.category ?? 'utility',
+          configured,
+          autoEnabled,
+          removedFromConfig,
+          enabled,
+          essential,
+          essentialOverride,
+          account,
+          accountId,
+          tokenEnv,
+          rawTokenEnv,
+          tokenStatus,
+          tools,
+          settings,
+          rawSettings,
+          traits,
+          hasCatalog,
+          catalogActionCount,
+          allowedOperationCount,
+          reloadMode,
+          restartRequired,
+          pending,
+          state,
+          loadedAt: live?.loadedAt ?? null,
+          error: instanceError,
+          toolCount: toolNames.length,
+          toolNames,
+        };
+      });
+
+      const configuredInstances = Object.keys(config?.apps ?? rawAppsObj);
       const ids = [...new Set([...BUILTIN_APP_IDS, ...discoveredEntries.map(entry => entry.id), ...configuredInstances, ...(running?.apps.map(app => app.instanceId) ?? [])])];
+
       return {
+        templates,
+        instances,
+        diagnostics,
+        daemonRunning,
+        appsDirectory,
+        appsDataDirectory,
+        appReloadTimeoutMs,
+        configHash,
+        // Existing compatibility fields retained for seamless consumers and tests:
         ids,
         metadata,
         errors,
@@ -255,18 +581,44 @@ export class WebUi {
         discovered: discoveredEntries,
         configured: config?.apps ?? raw.apps ?? {},
         switches: config?.apps ?? raw.apps ?? {},
-        inspected: config ? this.continuity(config) : null,
+        inspected,
         error: error ?? null,
         running,
         runtimeError,
-        directory: appsDir,
+        directory: appsDirectory,
       };
     };
 
-    const reloadApps = ({ body }: { body: any }) => {
-      const target = body.id ?? body.target ?? 'all';
-      if (typeof target !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(target)) throw new HttpError(400, 'Invalid app or instance ID.');
-      return callControl(this.paths.socket, { args: ['apps', 'reload', target] });
+    const reloadApps = async ({ body }: { body: any }) => {
+      const target = body.target ?? body.id ?? 'all';
+      if (typeof target !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(target)) {
+        throw new HttpError(400, 'Invalid app or instance ID.');
+      }
+      const result = await this.control(['apps', 'reload', target]) as AppReloadResult;
+      const results: { instanceId: string; status: 'reloaded' | 'restart_required' | 'error'; reason?: string; error?: string }[] = [];
+      for (const instanceId of result.changed ?? []) {
+        results.push({ instanceId, status: 'reloaded' });
+      }
+      for (const instanceId of result.skippedRestartRequired ?? []) {
+        results.push({
+          instanceId,
+          status: 'restart_required',
+          ...(result.reason ? { reason: result.reason } : {}),
+        });
+      }
+      if (result.status === 'failed') {
+        results.push({
+          instanceId: result.target,
+          status: 'error',
+          ...(result.error ? { error: result.error } : {}),
+        });
+      }
+      this.inspected = undefined;
+      return {
+        ...result,
+        reloaded: result.changed ?? [],
+        results,
+      };
     };
 
     const loadCatalog = (appId: string | undefined) => {
@@ -274,15 +626,130 @@ export class WebUi {
       const { raw, config } = this.current();
       const appsDir = config?.appsDirectory ?? resolve(dirname(this.files.configPath), typeof raw.appsDirectory === 'string' && raw.appsDirectory.trim() ? raw.appsDirectory : 'apps');
       const registry = createConfigAppRegistry(appsDir);
+      if (!registry.has(appId)) throw new HttpError(404, `Unknown app "${appId}".`);
       const catalog = registry.catalog(appId);
       if (!catalog) throw new HttpError(404, `No static catalog available for app "${appId}".`);
       return catalog;
+    };
+
+    const createAppInstanceConfig = ({ body }: { body: any }) => {
+      const raw = this.files.raw();
+      const appsDir = resolve(dirname(this.files.configPath), typeof raw.appsDirectory === 'string' && raw.appsDirectory.trim() ? raw.appsDirectory : 'apps');
+      const registry = createConfigAppRegistry(appsDir);
+      const appId = typeof body.app === 'string' ? body.app.trim() : '';
+      const instanceId = typeof body.instanceId === 'string' ? body.instanceId.trim() : '';
+      if (!appId) throw new HttpError(400, 'app is required.');
+      const entry = registry.get(appId);
+      if (!entry) {
+        const discoveryError = registry.error(appId);
+        throw new HttpError(400, discoveryError ? `App "${appId}" failed discovery: ${discoveryError}` : `Unknown app "${appId}".`);
+      }
+      assertValidInstanceId(instanceId, entry.id, entry.traits.multiInstance);
+
+      const currentApps: Record<string, unknown> = isPlainObject(raw.apps) ? { ...raw.apps } : {};
+      if (Object.hasOwn(currentApps, instanceId)) {
+        throw new HttpError(409, `App instance "${instanceId}" already exists.`);
+      }
+      currentApps[instanceId] = buildAppInstancePayload(entry.id, undefined, body, true);
+      const nextRaw = { ...raw, apps: currentApps };
+      const saved = this.files.saveConfig(nextRaw, typeof body.hash === 'string' ? body.hash : undefined);
+      this.inspected = undefined;
+      return {
+        instanceId,
+        instance: saved.apps[instanceId],
+        hash: hash(this.files.configText()),
+        context: this.continuity(saved),
+        reloadMode: entry.traits.reload,
+        restartRequired: entry.traits.reload === 'restart',
+      };
+    };
+
+    const updateAppInstanceConfig = ({ params, body }: { params: string[]; body: any }) => {
+      const instanceId = decoded(params[0]!);
+      if (!instanceId) throw new HttpError(400, 'Invalid instance ID.');
+      const raw = this.files.raw();
+      const appsDir = resolve(dirname(this.files.configPath), typeof raw.appsDirectory === 'string' && raw.appsDirectory.trim() ? raw.appsDirectory : 'apps');
+      const registry = createConfigAppRegistry(appsDir);
+      const currentApps: Record<string, unknown> = isPlainObject(raw.apps) ? { ...raw.apps } : {};
+      const existsInConfig = Object.hasOwn(currentApps, instanceId);
+      const existing = existsInConfig ? currentApps[instanceId] : undefined;
+
+      let appId: string;
+      if (existsInConfig) {
+        appId = isPlainObject(existing) && typeof existing.app === 'string' && existing.app.trim()
+          ? existing.app.trim()
+          : instanceId;
+        if (typeof body.app === 'string' && body.app.trim() && body.app.trim() !== appId) {
+          throw new HttpError(400, `Cannot change app type of existing instance "${instanceId}" from "${appId}" to "${body.app}".`);
+        }
+      } else {
+        const singleton = registry.get(instanceId);
+        if (!singleton || singleton.traits.multiInstance) {
+          throw new HttpError(404, `App instance "${instanceId}" was not found.`);
+        }
+        appId = singleton.id;
+      }
+
+      const entry = registry.get(appId);
+      if (!entry) {
+        const discoveryError = registry.error(appId);
+        throw new HttpError(400, discoveryError ? `App "${appId}" failed discovery: ${discoveryError}` : `Unknown app "${appId}".`);
+      }
+
+      currentApps[instanceId] = buildAppInstancePayload(entry.id, existing, body, !existsInConfig);
+      const nextRaw = { ...raw, apps: currentApps };
+      const saved = this.files.saveConfig(nextRaw, typeof body.hash === 'string' ? body.hash : undefined);
+      this.inspected = undefined;
+      return {
+        instanceId,
+        instance: saved.apps[instanceId],
+        hash: hash(this.files.configText()),
+        context: this.continuity(saved),
+        reloadMode: entry.traits.reload,
+        restartRequired: entry.traits.reload === 'restart',
+      };
+    };
+
+    const deleteAppInstanceConfig = ({ params, body }: { params: string[]; body: any }) => {
+      const instanceId = decoded(params[0]!);
+      if (!instanceId) throw new HttpError(400, 'Invalid instance ID.');
+      const raw = this.files.raw();
+      const currentApps: Record<string, unknown> = isPlainObject(raw.apps) ? { ...raw.apps } : {};
+      if (!Object.hasOwn(currentApps, instanceId)) {
+        throw new HttpError(404, `App instance "${instanceId}" was not found.`);
+      }
+      const existing = currentApps[instanceId];
+      const appId = isPlainObject(existing) && typeof existing.app === 'string' && existing.app.trim()
+        ? existing.app.trim()
+        : instanceId;
+      const appsDir = resolve(dirname(this.files.configPath), typeof raw.appsDirectory === 'string' && raw.appsDirectory.trim() ? raw.appsDirectory : 'apps');
+      const registry = createConfigAppRegistry(appsDir);
+      const entry = registry.get(appId);
+      if (entry && !entry.traits.multiInstance) {
+        throw new HttpError(400, `Singleton app "${instanceId}" cannot be deleted; disable it instead.`);
+      }
+
+      delete currentApps[instanceId];
+      const nextRaw = { ...raw, apps: currentApps };
+      const saved = this.files.saveConfig(nextRaw, typeof body.hash === 'string' ? body.hash : undefined);
+      this.inspected = undefined;
+      return {
+        deleted: true,
+        instanceId,
+        hash: hash(this.files.configText()),
+        context: this.continuity(saved),
+        reloadMode: entry?.traits.reload ?? 'hot',
+        restartRequired: entry?.traits.reload === 'restart',
+      };
     };
 
     this.on('GET', '/api/apps', listApps);
     this.on('GET', '/api/plugins', listApps);
     this.on('POST', '/api/apps/reload', reloadApps);
     this.on('POST', '/api/plugins/reload', reloadApps);
+    this.on('POST', '/api/apps/instances', createAppInstanceConfig);
+    this.on('PUT', '/api/apps/instances/:instanceId', updateAppInstanceConfig);
+    this.on('DELETE', '/api/apps/instances/:instanceId', deleteAppInstanceConfig);
     this.on('GET', '/api/apps/:appId/catalog', ({ params }) => loadCatalog(decoded(params[0]!)));
     this.on('GET', '/api/adapters/:driver/catalog', ({ params }) => loadCatalog(decoded(params[0]!)));
     this.on('GET', '/api/snowluma', () => loadCatalog('snowluma'));
@@ -515,12 +982,31 @@ export class WebUi {
     }
     const appsDirectory = config?.appsDirectory ?? resolve(dirname(this.files.configPath), typeof raw.appsDirectory === 'string' && raw.appsDirectory.trim() ? raw.appsDirectory : 'apps');
     const appsMap = config?.apps ?? (raw.apps && typeof raw.apps === 'object' && !Array.isArray(raw.apps) ? raw.apps : {});
-    for (const ref of appCredentialReferences({ appsDirectory, apps: appsMap })) {
+    const registry = createConfigAppRegistry(appsDirectory);
+    const refsByName = new Map<string, { appId: string; instanceId?: string; origin: 'builtin' | 'external' | 'unknown'; source: string; field?: string }[]>();
+    for (const ref of appCredentialReferences({ appsDirectory, apps: appsMap }, registry)) {
       use(ref.name, `app:${ref.instanceId ?? ref.appId}`);
+      const list = refsByName.get(ref.name) ?? [];
+      list.push({
+        appId: ref.appId,
+        ...(ref.instanceId !== undefined ? { instanceId: ref.instanceId } : {}),
+        origin: registry.get(ref.appId)?.origin ?? 'unknown',
+        source: ref.source,
+        ...(ref.field !== undefined ? { field: ref.field } : {}),
+      });
+      refsByName.set(ref.name, list);
     }
     try { for (const profile of this.providers.list(raw)) use(profile.apiKeyEnv, `provider:${profile.name}`); } catch { /* unreadable providers add no names */ }
     const credentials = this.files.credentials();
-    return { file: credentials.paths.file, revision: credentials.revision, entries: credentials.list([...usedBy.keys()]).map(item => ({ ...item, usedBy: [...new Set(usedBy.get(item.name) ?? [])] })) };
+    return {
+      file: credentials.paths.file,
+      revision: credentials.revision,
+      entries: credentials.list([...usedBy.keys()]).map(item => ({
+        ...item,
+        usedBy: [...new Set(usedBy.get(item.name) ?? [])],
+        appRefs: refsByName.get(item.name) ?? [],
+      })),
+    };
   }
   private authorized(request: IncomingMessage) {
     const expected = Buffer.from(this.token);

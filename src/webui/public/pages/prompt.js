@@ -12,9 +12,9 @@ function FinalPrompt({ template }) {
   if (!preview.data) return html`<${Loading} state=${preview} />`;
   return html`<${Card} title=${t('Final assembled system prompt', '最终拼装的系统提示词')} actions=${html`<span class="muted small mono">${t(`${preview.data.chars} chars`, `${preview.data.chars} 字`)}</span><button class="ghost tiny" onClick=${preview.reload}>${t('Refresh', '刷新')}</button>`}>
     <p class="muted small">${preview.data.pluginSource === 'running'
-      ? t('Activity guidance comes from the running plugins. Saved changes take effect after reload or restart.', '活动提示词来自正在运行的插件；已保存的修改需重载或重启后生效。')
+      ? t('Activity guidance comes from the running apps. Saved changes take effect after reload or restart.', '活动提示词来自正在运行的应用；已保存的修改需重载或重启后生效。')
       : preview.data.pluginSource === 'builtin'
-        ? t('The running plugin preview is unavailable. Only built-in activities from saved settings are shown; user plugin guidance is omitted.', '无法获取运行中插件的提示词；当前只显示已保存配置对应的内置活动，不包含用户插件提示词。')
+        ? t('The running app preview is unavailable. Only built-in activities from saved settings are shown; external app guidance is omitted.', '无法获取运行中应用的提示词；当前只显示已保存配置对应的内置活动，不包含外部应用提示词。')
         : t('Activity guidance is unavailable until the configuration can be loaded or the daemon is running.', '配置可加载或常驻进程运行后，才能预览活动提示词。')}</p>
     <pre class="preview">${preview.data.text}</pre>
   <//>`;
