@@ -8,8 +8,10 @@ import { SnowLumaActionError as SnowLumaApiError } from '../src/adapters/snowlum
 import { Store, eventRef } from '../src/store.js';
 import { SemanticRecall } from '../src/recall.js';
 import { StickerStore } from '../src/plugins/stickers-store.js';
-import { StickerRecall, stickerLines } from '../src/plugins/stickers-recall.js';
+import { StickerRecall, stickerCooldownPenalty, stickerLines } from '../src/plugins/stickers-recall.js';
 import { stickersPlugin } from '../src/plugins/stickers.js';
+import { isLookup } from '../src/tools.js';
+import type { Embedder } from '../src/embedding.js';
 import { findSnowLumaAction } from '../src/adapters/snowluma/catalog.js';
 import { sanitizeToolSchema } from '../src/schema.js';
 import { deferred, event, fixture } from './helpers.js';
@@ -326,4 +328,135 @@ test('a description changed while embedding was under way never stores the old v
     await recommendations.idle();
     assert.ok(stickerRows(store).every(([, , desc]) => desc === '少女打伞，适合表达天气不好'));
   } finally { release.resolve(); await Promise.all([recommendations.stop(), semantics.stop()]); store.close(); }
+});
+
+test('search_stickers is read-only and review-allowed, fuses semantic and lexical matches, falls back on outage, and hides when disabled', async () => {
+  const store = new Store(':memory:'); store.bindPlatformAccount('qq_main', { platform: 'qq', accountId: String(900) });
+  saveSticker(store, 'food', '少女捧着包子流口水，适合表达想吃小笼包');
+  saveSticker(store, 'rain', '少女在雨里打伞，适合表达天气不好');
+  saveSticker(store, 'joy', '小猫欢呼跳跃，适合表达开心');
+  let down = false;
+  const base = topics('topics', () => down ? new Error('connect ECONNREFUSED') : undefined);
+  // Treat "馋嘴" as semantically aligned with "小笼包" even without lexical overlap.
+  const embedder: Embedder = {
+    model: base.model,
+    embed: (texts, signal) => base.embed(texts.map(text => text.replaceAll('馋嘴', '小笼包')), signal),
+  };
+  const semantics = new SemanticRecall(embeddingConfig(), store, embedder);
+  let stickerRecall!: StickerRecall;
+  const f = fixture(undefined, store, semantics, (s, cfg) => {
+    const saved = new StickerStore(s, { id: 'qq_main', accountId: '900' });
+    stickerRecall = new StickerRecall(cfg.embedding, saved, semantics);
+    return [stickersPlugin(qqConfig(cfg), saved, stickerRecall)];
+  });
+  f.brain.thought.lifeOnly = false;
+  f.reviewer.thought.lifeOnly = false;
+  const runSearch = async (args: Record<string, unknown>, review = false) => {
+    const tool = (review ? f.reviewTools : f.tools).current().find(item => item.name === 'qq_main__search_stickers')!;
+    assert.ok(tool, 'qq_main__search_stickers must be registered');
+    const res = await tool.execute('s', args);
+    return JSON.parse((res.content[0] as { text: string }).text) as { items: { emoji_id: string; desc: string; similarity?: number }[]; total: number; retrieval: string; semanticUnavailable?: boolean };
+  };
+  try {
+    semantics.start(); await f.plugins.start(); await semantics.idle(); await stickerRecall.idle();
+    // Read-only lookup and review-allowed.
+    assert.ok(isLookup(f.tools, 'qq_main__search_stickers'));
+    assert.ok(f.reviewTools.current().some(item => item.name === 'qq_main__search_stickers'));
+    assert.match(f.tools.current().find(item => item.name === 'qq_main__search_stickers')!.description, /qq_main__send_custom_face/);
+
+    // Semantic match without lexical overlap (in review context too).
+    const byMeaning = await runSearch({ query: '馋嘴' }, true);
+    assert.equal(byMeaning.retrieval, 'hybrid');
+    assert.equal(byMeaning.items[0]?.emoji_id, 'food');
+    assert.ok((byMeaning.items[0]?.similarity ?? 0) >= 0.65);
+
+    // Keyword match via Chinese segmentation.
+    const byWords = await runSearch({ query: '小猫开心' });
+    assert.equal(byWords.items[0]?.emoji_id, 'joy');
+
+    // Empty query browses saved collection most-recent-first, respecting limit.
+    const browse = await runSearch({ limit: 2 });
+    assert.equal(browse.retrieval, 'recent');
+    assert.equal(browse.total, 3);
+    assert.deepEqual(browse.items.map(i => i.emoji_id), ['joy', 'rain']);
+
+    // Embedding outage falls back gracefully to keyword search.
+    down = true;
+    const fallback = await runSearch({ query: '打伞天气' });
+    assert.equal(fallback.retrieval, 'keywords');
+    assert.equal(fallback.semanticUnavailable, true);
+    assert.equal(fallback.items[0]?.emoji_id, 'rain');
+
+    // Deleted stickers never appear, and no external action was created by read-only search.
+    const actionsBefore = store.actions().length;
+    stickerAction(store, 'delete_custom_face', { emoji_id: 'rain' });
+    assert.equal((await runSearch({ query: '打伞' })).total, 0);
+    assert.equal(store.actions().length, actionsBefore + 1);
+
+    // Disabling qq-stickers hides the tool from main and review.
+    f.cfg.plugins['qq-main-qq-stickers'] = false;
+    assert.ok(!f.tools.current().some(item => item.name === 'qq_main__search_stickers'));
+    assert.ok(!f.reviewTools.current().some(item => item.name === 'qq_main__search_stickers'));
+  } finally { await Promise.all([f.plugins.stop(), semantics.stop()]); store.close(); }
+});
+
+test('sticker suggestions apply adaptive MAD threshold on large collections and recent-usage cooldown/demotion', async () => {
+  const MIN = 60_000;
+  const now = Date.now();
+  assert.equal(stickerCooldownPenalty(undefined, now), 0);
+  assert.equal(stickerCooldownPenalty({ count: 1, lastAt: now - 2 * MIN }, now), 'suppress');
+  const midOnce = stickerCooldownPenalty({ count: 1, lastAt: now - 25 * MIN }, now);
+  const midRepeated = stickerCooldownPenalty({ count: 3, lastAt: now - 25 * MIN }, now);
+  assert.ok(typeof midOnce === 'number' && midOnce > 0.04 && typeof midRepeated === 'number' && midRepeated > midOnce);
+  assert.equal(stickerCooldownPenalty({ count: 5, lastAt: now - 65 * MIN }, now), 0);
+
+  // Build 22 described stickers: 20 low-background (sim 0.40..0.44) + 2 target matches (sim 0.60, below baseline 0.65 -> rescued by adaptive threshold!).
+  const store = new Store(':memory:'); store.bindPlatformAccount('qq_main', { platform: 'qq', accountId: String(900) });
+  const embedder: Embedder = {
+    model: 'sticker-adaptive',
+    async embed(texts) {
+      return texts.map(text => {
+        if (text.includes('触发心情')) return Float32Array.from([1, 0, 0]);
+        if (text.includes('目标甲')) return Float32Array.from([0.61, Math.sqrt(1 - 0.61 * 0.61), 0]);
+        if (text.includes('目标乙')) return Float32Array.from([0.59, Math.sqrt(1 - 0.59 * 0.59), 0]);
+        const idx = Number(/背景(\d+)/.exec(text)?.[1] ?? 0);
+        const sim = 0.40 + (idx % 5) * 0.01;
+        return Float32Array.from([sim, Math.sqrt(1 - sim * sim), 0]);
+      });
+    },
+  };
+  for (let i = 0; i < 20; i++) saveSticker(store, `bg-${i}`, `背景${i}普通表情`);
+  saveSticker(store, 'target-a', '目标甲表情');
+  saveSticker(store, 'target-b', '目标乙表情');
+  const cfg = embeddingConfig({ model: 'sticker-adaptive', stickerThreshold: 0.65, stickerLimit: 2 });
+  const semantics = new SemanticRecall(cfg, store, embedder);
+  const saved = new StickerStore(store, { id: 'qq_main', accountId: '900' });
+  const recall = new StickerRecall(cfg.embedding, saved, semantics);
+  try {
+    semantics.start(); recall.start(); await semantics.idle(); await recall.idle();
+    const msg = event(store, '今天这个触发心情太真实了');
+    await semantics.idle();
+    // Adaptive MAD threshold rescues both target-a (0.61) and target-b (0.59) over the 0.40-0.44 background, ranking target-a first.
+    assert.deepEqual(recall.suggestions([msg], new Set(), now).map(item => item.emojiId), ['target-a', 'target-b']);
+
+    // Failed/unknown sends do NOT trigger cooldown.
+    const failed = beginAction(store, 'fail-send', 'send_custom_face', { group_id: 100, emoji_id: 'target-a' }, []).action;
+    store.finishAction(failed.id, 'failed', { error: 'network' });
+    assert.deepEqual(recall.suggestions([msg], new Set(), now).map(item => item.emojiId), ['target-a', 'target-b']);
+
+    // Successful send puts target-a into immediate hard cooldown (10 min): suppressed in suggestions, still searchable via search().
+    const sent = beginAction(store, 'ok-send', 'send_custom_face', { group_id: 100, emoji_id: 'target-a' }, []).action;
+    store.finishAction(sent.id, 'success', { message_id: 1 });
+    store.db.prepare('UPDATE actions SET created_at=? WHERE id=?').run(now - 3 * MIN, sent.id);
+    assert.deepEqual(recall.suggestions([msg], new Set(), now).map(item => item.emojiId), ['target-b']);
+    assert.ok((await recall.search('目标甲')).items.some(item => item.emoji_id === 'target-a'));
+
+    // At 25 min ago (soft demotion): target-a gets penalized (~0.056) and drops below target-b / threshold, so target-b still leads.
+    store.db.prepare('UPDATE actions SET created_at=? WHERE id=?').run(now - 25 * MIN, sent.id);
+    assert.equal(recall.suggestions([msg], new Set(), now)[0]?.emojiId, 'target-b');
+
+    // Past 60 min cooldown: target-a returns to #1 cleanly.
+    store.db.prepare('UPDATE actions SET created_at=? WHERE id=?').run(now - 65 * MIN, sent.id);
+    assert.deepEqual(recall.suggestions([msg], new Set(), now).map(item => item.emojiId), ['target-a', 'target-b']);
+  } finally { await Promise.all([recall.stop(), semantics.stop()]); store.close(); }
 });

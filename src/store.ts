@@ -25,8 +25,9 @@ import {
   type StoreNotice,
 } from './store/schema.js';
 import { readActionRow, readEvent, readEventRow } from './store/queries.js';
-import { MemoryStore } from './store/memory.js';
+import { MemoryStore, type RecallMeta } from './store/memory.js';
 import { ConversationStore } from './store/conversations.js';
+import { PersonLinkStore, type PersonLink } from './store/person-links.js';
 
 export {
   actionFingerprint,
@@ -36,6 +37,8 @@ export {
   type DevelopmentLimits,
   type MemoryInput,
   type PendingTiming,
+  type PersonLink,
+  type RecallMeta,
   type RevisionReach,
   type Revisit,
   type StoreNotice,
@@ -47,6 +50,7 @@ export class Store {
   private notices: StoreNotice[] = [];
   private readonly memories: MemoryStore;
   private readonly conversations: ConversationStore;
+  private readonly personLinks: PersonLinkStore;
 
   constructor(path: string, lifeEnabled = false) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -54,6 +58,7 @@ export class Store {
     this.db = new DatabaseSync(path);
     initStoreSchema(this.db, lifeEnabled);
     this.memories = new MemoryStore(this);
+    this.personLinks = new PersonLinkStore(this);
     this.conversations = new ConversationStore({
       db: this.db,
       transaction: work => this.transaction(work),
@@ -348,6 +353,7 @@ export class Store {
   noteRecalled(how: 'spontaneous' | 'deliberate', memories: { id: string; similarity?: number }[], detail: { runId?: string; reviewing?: boolean } = {}) { return this.memories.noteRecalled(how, memories, detail); }
   recalls(memoryId: string) { return this.memories.recalls(memoryId); }
   recallableIds() { return this.memories.recallableIds(); }
+  recallableMeta() { return this.memories.recallableMeta(); }
   searchableIds(historical: boolean) { return this.memories.searchableIds(historical); }
   dropOtherVectors(model: string) { return this.memories.dropOtherVectors(model); }
   memoryVectors(model: string) { return this.memories.memoryVectors(model); }
@@ -361,6 +367,12 @@ export class Store {
   markRevisited(memoryIds: string[], now = Date.now()) { return this.memories.markRevisited(memoryIds, now); }
   randomMemory(kinds: MemoryKind[], before = Number.MAX_SAFE_INTEGER) { return this.memories.randomMemory(kinds, before); }
   lastMemoryAt(kind: MemoryKind) { return this.memories.lastMemoryAt(kind); }
+
+  // Cross-platform person linking delegates (ADR-0001)
+  linkPersons(refA: string, refB: string) { return this.personLinks.link(refA, refB); }
+  unlinkPersons(refA: string, refB: string) { return this.personLinks.unlink(refA, refB); }
+  linkedPersons(personRef: string) { return this.personLinks.linkedPersons(personRef); }
+  listPersonLinks() { return this.personLinks.list(); }
 
   // Conversation, action ledger, and budget delegates
   latestGroupMessage(conversation: string) { return this.conversations.latestGroupMessage(conversation); }

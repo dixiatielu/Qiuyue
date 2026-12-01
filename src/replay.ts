@@ -78,7 +78,28 @@ export async function replay(databasePath: string, config: Config, embedder: Emb
       for (const row of live.prepare('SELECT * FROM memory_vectors WHERE model=?').iterate(embedder.model)) vector.run(row.memory_id!, row.chunk!, row.model!, row.line!, row.vector!);
       const accounts = live.prepare("SELECT value FROM settings WHERE key='platformAccounts'").get();
       if (accounts) store.setSetting('platformAccounts', JSON.parse(String(accounts.value)));
+      if (live.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='person_links'").get()) {
+        const insertLink = store.db.prepare('INSERT OR IGNORE INTO person_links(person_a,person_b,created_at) VALUES (?,?,?)');
+        for (const row of live.prepare('SELECT person_a, person_b, created_at FROM person_links').all()) insertLink.run(row.person_a!, row.person_b!, row.created_at!);
+      }
     });
+    // Historical recall history for fading evaluation at each replayed timestamp without future leakage.
+    const recallTrace = live.prepare("SELECT at, data FROM trace WHERE kind='memory_recalled' ORDER BY at, id").all().map(row => {
+      const data = JSON.parse(String(row.data)) as { how?: string; memories?: { id?: string }[] };
+      return {
+        at: Number(row.at),
+        how: data.how === 'deliberate' ? 'deliberate' as const : 'spontaneous' as const,
+        ids: (data.memories ?? []).map(item => String(item.id ?? '')).filter(Boolean),
+      };
+    });
+    const liveRecalls = live.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_recalls'").get()
+      ? live.prepare('SELECT memory_id, spontaneous, deliberate, last_at FROM memory_recalls').all().map(row => ({
+        memoryId: String(row.memory_id),
+        spontaneous: Number(row.spontaneous),
+        deliberate: Number(row.deliberate),
+        lastAt: Number(row.last_at),
+      }))
+      : [];
     // When each memory was held: from when it was written until it was replaced, retired, or withdrawn.
     const sourcesOf = new Map<string, string[]>();
     for (const [owner, source] of links) sourcesOf.set(owner, [...sourcesOf.get(owner) ?? [], source]);
@@ -114,19 +135,46 @@ export async function replay(databasePath: string, config: Config, embedder: Emb
     const concerns = new Map(memories.map(row => [String(row.id), JSON.parse(String(row.conversations_json)) as string[]]));
     const recallable = memories.filter(row => !development.has(String(row.kind)) && lines.has(String(row.id))).map(row => String(row.id));
     const setHeld = store.db.prepare('UPDATE memories SET active=? WHERE id=?');
+    const clearRecalls = store.db.prepare('DELETE FROM memory_recalls');
+    const insertRecall = store.db.prepare('INSERT INTO memory_recalls(memory_id,spontaneous,deliberate,last_at) VALUES (?,?,?,?)');
     const eventRow = live.prepare('SELECT * FROM events WHERE id=?');
     const results: ReplayResult[] = [];
     const clock = Date.now;
     for (const item of cases) {
       const rows = item.triggers.map(trigger => { const row = eventRow.get(trigger); if (!row) throw new Error(`Case ${item.id}: event ${trigger} does not exist.`); return row; });
       const at = item.at ?? Math.min(...rows.map(row => Number(row.at)));
-      store.transaction(() => { for (const row of memories) setHeld.run(heldAt(String(row.id), at) ? 1 : 0, String(row.id)); });
-      // Recency in a search is counted from the moment replayed, not from today.
+      store.transaction(() => {
+        for (const row of memories) setHeld.run(heldAt(String(row.id), at) ? 1 : 0, String(row.id));
+        clearRecalls.run();
+        const history = new Map<string, { spontaneous: number; deliberate: number; lastAt: number }>();
+        for (const entry of recallTrace) {
+          if (entry.at >= at) break;
+          for (const memoryId of entry.ids) {
+            if (!written.has(memoryId) || !heldAt(memoryId, at)) continue;
+            const prev = history.get(memoryId) ?? { spontaneous: 0, deliberate: 0, lastAt: 0 };
+            prev[entry.how]++;
+            prev.lastAt = Math.max(prev.lastAt, entry.at);
+            history.set(memoryId, prev);
+          }
+        }
+        for (const row of liveRecalls) {
+          if (row.lastAt >= at || !written.has(row.memoryId) || !heldAt(row.memoryId, at)) continue;
+          const prev = history.get(row.memoryId);
+          history.set(row.memoryId, {
+            spontaneous: Math.max(prev?.spontaneous ?? 0, row.spontaneous),
+            deliberate: Math.max(prev?.deliberate ?? 0, row.deliberate),
+            lastAt: Math.max(prev?.lastAt ?? 0, row.lastAt),
+          });
+        }
+        for (const [memoryId, stats] of history) insertRecall.run(memoryId, stats.spontaneous, stats.deliberate, stats.lastAt);
+      });
+      // Recency and fading are counted from the moment replayed, not from today.
       Date.now = () => at;
+      recall.resetBursts();
       try {
         const events = rows.map(row => store.receive({ key: `replay:${item.id}:${row.id}`, kind: String(row.kind), at: Number(row.at), text: String(row.text), payload: JSON.parse(String(row.payload)), ...(row.source ? { source: JSON.parse(String(row.source)) } : {}) }, true)).filter((event): event is EnvironmentEvent => event !== undefined);
         await recall.idle();
-        const view = memoriesInView(config, store, recall, events);
+        const view = memoriesInView(config, store, recall, events, at);
         const held = new Set(item.gold.flatMap(gold => [...versions(gold)]).filter(memoryId => written.has(memoryId) && heldAt(memoryId, at)));
         const recalled = view.recalled.map(found => found.memory.id);
         const result: ReplayResult = { id: item.id, at, outcome: 'unrecorded', ...(item.did ? { did: item.did } : {}), held: held.size, recalled: recalled.length, other: recalled.filter(memoryId => !held.has(memoryId)).length };

@@ -86,3 +86,67 @@ test('a replay asks what was in view at a past moment, with the memories held th
     await assert.rejects(replay(path, cfg, topics('another-model'), cases), /holds no memory vectors for another-model/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('replay evaluates fading at simulated historical timestamps without future leakage and honors cross-platform person links', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qiuyue-replay-fade-')); const path = join(dir, 'life.sqlite');
+  const cfg = embeddingConfig({ model: 'fade-replay', threshold: 0.65, searchThreshold: 0.55, limit: 3 });
+  const store = new Store(path); store.bindPlatformAccount('qq_main', { platform: 'qq', accountId: String(900) });
+  const start = Date.now() - 120 * DAY;
+  const embedder = {
+    model: 'fade-replay',
+    async embed(texts: string[]) {
+      return texts.map(text => {
+        if (text.includes('旧话题')) return Float32Array.from([1, 0, 0]);
+        if (text.includes('甲琐事') || text.includes('乙常提') || text.includes('丙重要')) return Float32Array.from([0.70, Math.sqrt(1 - 0.70 * 0.70), 0]);
+        return Float32Array.from([0, 0, 1]);
+      });
+    },
+  };
+  try {
+    const src = store.receive(qqEvent({ key: 'src', kind: 'message', at: start, text: '初始消息', groupId: 200, actorId: 7, payload: {} }, store), true)!;
+    const writeAt = (day: number, input: Parameters<Store['writeMemory']>[0]) => {
+      const m = store.writeMemory(input, false);
+      store.db.prepare('UPDATE memories SET created_at=? WHERE id=?').run(start + day * DAY, m.id);
+      return m;
+    };
+    const trivia = writeAt(0, { kind: 'experience', title: '甲琐事', content: '甲琐事的内容记录', importance: 1, sources: [src.id] });
+    const recalledTrivia = writeAt(0, { kind: 'experience', title: '乙常提', content: '乙常提的内容记录', importance: 1, sources: [src.id] });
+    const important = writeAt(0, { kind: 'experience', title: '丙重要', content: '丙重要的内容记录', importance: 9, sources: [src.id] });
+    const linkedImp = writeAt(0, { kind: 'impression', title: '跨平台印象', content: '老熟人', importance: 7, scope: 'person:qq:user:7', sources: [src.id] });
+    store.linkPersons('qq:user:7', 'telegram:user:42');
+
+    // Record recall history: recalledTrivia recalled on day 88 (before day 90), trivia recalled ONLY on day 100 (AFTER day 90 — must not leak into day 90!).
+    const logRecall = (memoryId: string, day: number) => {
+      store.db.prepare('INSERT INTO trace(at,kind,data) VALUES (?,?,?)').run(start + day * DAY, 'memory_recalled', JSON.stringify({ how: 'spontaneous', memories: [{ id: memoryId }] }));
+      store.db.prepare('INSERT INTO memory_recalls(memory_id,spontaneous,deliberate,last_at) VALUES (?,1,0,?) ON CONFLICT(memory_id) DO UPDATE SET spontaneous=spontaneous+1,last_at=excluded.last_at').run(memoryId, start + day * DAY);
+    };
+    logRecall(recalledTrivia.id, 88);
+    logRecall(trivia.id, 100);
+
+    const indexing = new SemanticRecall(cfg, store, embedder); indexing.start(); await indexing.idle(); await indexing.stop();
+    const askEarly = store.receive(qqEvent({ key: 'ask-early', kind: 'message', at: start + 2 * DAY, text: '聊聊旧话题', groupId: 100, actorId: 8, payload: {} }, store), true)!;
+    const askLate = store.receive(qqEvent({ key: 'ask-late', kind: 'message', at: start + 90 * DAY, text: '聊聊旧话题', groupId: 100, actorId: 8, payload: {} }, store), true)!;
+    const tgHello = store.receive({
+      key: 'tg-hello', kind: 'message', at: start + 5 * DAY, text: '在吗',
+      source: { platform: 'telegram', accountId: '900', instance: 'tg_main', conversation: 'telegram:900:private:42', conversationType: 'private', actor: 'telegram:user:42', own: false, addressed: true, attention: 'normal' },
+      payload: {},
+    }, true)!;
+    store.close();
+
+    const cases: ReplayCase[] = [
+      { id: 'early-trivia', triggers: [askEarly.id], gold: [trivia.id] },
+      { id: 'late-trivia-faded', triggers: [askLate.id], gold: [trivia.id], query: '甲琐事' },
+      { id: 'late-recalled-kept', triggers: [askLate.id], gold: [recalledTrivia.id] },
+      { id: 'late-important-kept', triggers: [askLate.id], gold: [important.id] },
+      { id: 'linked-supplied', triggers: [tgHello.id], gold: [linkedImp.id] },
+    ];
+    const report = await replay(path, cfg, embedder, cases);
+    assert.deepEqual(Object.fromEntries(report.results.map(item => [item.id, item.outcome])), {
+      'early-trivia': 'recalled',
+      'late-trivia-faded': 'findable',
+      'late-recalled-kept': 'recalled',
+      'late-important-kept': 'recalled',
+      'linked-supplied': 'supplied',
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

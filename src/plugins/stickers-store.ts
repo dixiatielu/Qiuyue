@@ -2,8 +2,22 @@ import type { AdapterConfig } from '../config.js';
 import { nativeToolName } from '../platform.js';
 import type { Action } from '../domain.js';
 import type { Store } from '../store.js';
+import { tokenizeSearchTerms } from '../store/memory.js';
 
 const parse = <T>(value: unknown): T => JSON.parse(String(value)) as T;
+
+export interface StickerSearchItem {
+  emoji_id: string;
+  desc: string;
+  similarity?: number;
+}
+
+export interface StickerSearchResult {
+  items: StickerSearchItem[];
+  total: number;
+  retrieval: 'hybrid' | 'keywords' | 'recent';
+  semanticUnavailable?: boolean;
+}
 
 /** The collection is derived from actual QQ action receipts; existing rows and vectors are retained. */
 export class StickerStore {
@@ -64,5 +78,59 @@ export class StickerStore {
     const row = this.db.prepare(`SELECT json_extract(result,'$.emoji_id') AS id FROM actions WHERE kind='${this.kind('add_custom_face')}' AND status='success' AND ${md5 ? "instr(upper(json_extract(result,'$.emoji_id')), ?)" : "instr(json_extract(args,'$.file'), ?)"} ORDER BY created_at DESC LIMIT 1`).get(md5 ? `_${md5.toUpperCase()}_` : market!);
     const emojiId = row?.id == null ? undefined : String(row.id);
     return emojiId && this.stickerSaved(emojiId) ? { emojiId, desc: this.stickerNote(emojiId) } : undefined;
+  }
+  /** Recent successful send_custom_face usage counts and latest timestamps within windowMs, for anti-repeat cooldown. */
+  recentStickerUses(windowMs = 3_600_000, now = Date.now()): Map<string, { count: number; lastAt: number }> {
+    const uses = new Map<string, { count: number; lastAt: number }>();
+    const since = now - windowMs;
+    for (const row of this.db.prepare("SELECT json_extract(args,'$.emoji_id') AS emoji_id, created_at FROM actions WHERE kind=? AND status='success' AND created_at>=? AND created_at<=? ORDER BY created_at DESC LIMIT 200").all(this.kind('send_custom_face'), since, now)) {
+      if (row.emoji_id == null) continue;
+      const emojiId = String(row.emoji_id);
+      if (!emojiId) continue;
+      const at = Number(row.created_at);
+      const prev = uses.get(emojiId);
+      if (prev) { prev.count++; prev.lastAt = Math.max(prev.lastAt, at); }
+      else uses.set(emojiId, { count: 1, lastAt: at });
+    }
+    return uses;
+  }
+  /** Search saved stickers by description keywords fused via RRF with optional semantic similarity scores, or browse recent saved stickers when query is empty. */
+  searchStickers(query?: string, limit = 8, semantic: ReadonlyMap<string, number> = new Map()): { items: StickerSearchItem[]; total: number } {
+    const saved = this.savedStickers();
+    const normalizedQuery = (query ?? '').normalize('NFKC').toLowerCase().trim();
+    if (!normalizedQuery) {
+      const recent = [...saved].reverse();
+      return {
+        items: recent.slice(0, limit).map(({ emojiId, desc }) => ({ emoji_id: emojiId, desc })),
+        total: recent.length,
+      };
+    }
+    const tokens = tokenizeSearchTerms(normalizedQuery);
+    const scored = saved.map(({ emojiId, desc }) => {
+      const descNorm = desc.normalize('NFKC').toLowerCase();
+      const idNorm = emojiId.toLowerCase();
+      let lexical = 0;
+      for (const { term, weight } of tokens) {
+        if (descNorm.includes(term) || idNorm.includes(term)) lexical += weight;
+      }
+      if (lexical > 0 && normalizedQuery.length >= 2 && descNorm.includes(normalizedQuery)) lexical += 3;
+      return { emojiId, desc, lexical, semantic: semantic.get(emojiId) ?? 0, rrf: 0 };
+    });
+    const lexicalRanked = scored.filter(item => item.lexical > 0).sort((a, b) => b.lexical - a.lexical);
+    const semanticRanked = scored.filter(item => item.semantic > 0).sort((a, b) => b.semantic - a.semantic);
+    for (const list of [semanticRanked, lexicalRanked]) {
+      list.forEach((item, rank) => { item.rrf += 1 / (60 + rank); });
+    }
+    const ranked = scored
+      .filter(item => item.rrf > 0)
+      .sort((a, b) => b.rrf - a.rrf || b.semantic - a.semantic || b.lexical - a.lexical);
+    return {
+      items: ranked.slice(0, limit).map(({ emojiId, desc, semantic: sim }) => ({
+        emoji_id: emojiId,
+        desc,
+        ...(sim > 0 ? { similarity: Math.round(sim * 1000) / 1000 } : {}),
+      })),
+      total: ranked.length,
+    };
   }
 }
