@@ -10,6 +10,7 @@ data/
 *.sock
 coverage/
 /plugins/
+/apps/
 .qiuyue-cache/
 credentials.json
 credentials.json.*.tmp
@@ -24,3 +25,8 @@ system-prompt.md.*.tmp
 *.before-identities-*
 *.identities-*.tmp
 *.identities.lock
+
+# Offline apps migration backups and temporary locks may contain private configuration.
+*.pre-apps-migration.*
+*.apps-migrate-*.tmp
+*.apps-migrate.lock
