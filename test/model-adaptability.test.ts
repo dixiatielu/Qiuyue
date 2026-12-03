@@ -521,6 +521,36 @@ test('PiBrain recovers once from provider context overflow and recoverable lengt
   } finally { f.store.close(); }
 });
 
+test('PiBrain recovers from a LiteLLM gateway rejecting an oversized request before any provider sees it', async () => {
+  const f = fixture();
+  f.cfg.compaction.keepRecentTokens = 200;
+  f.cfg.compaction.retries = 0;
+  try {
+    for (let i = 0; i < 2; i++) {
+      event(f.store, `Old topic ${i}: ` + 'detail '.repeat(120));
+      f.faux.setResponses([answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg(`Reply ${i}: ` + 'history '.repeat(120)) }))]);
+      await f.brain.run(f.store.claim(10)!);
+    }
+    // Text of the gateway's 400 on 2026-12-03, when only a deployment with a smaller window than the model's was available.
+    const rejected = '400: {"message":"litellm.ContextWindowExceededError: litellm.BadRequestError: litellm._pre_call_checks: Context Window exceeded for given call. No models have context window large enough for this call.\\nModel=gemini-4-hydrogen, Max Input Tokens=200000, Got=209338"}';
+    const evt = event(f.store, 'Question the gateway rejects as too large');
+    f.faux.setResponses([
+      { ...answer(''), stopReason: 'error', errorMessage: rejected } as AssistantMessage,
+      context => {
+        assert.match(String(context.messages.at(-1)?.content), /^Internal working context consolidation:/);
+        return answer('Compacted summary before the gateway retry.');
+      },
+      context => {
+        assert.match(JSON.stringify(context.messages), /Compacted summary before the gateway retry/);
+        return answer('Recovered after gateway rejection');
+      },
+    ]);
+    await f.brain.run(f.store.claim(10)!);
+    assert.equal(f.store.event(evt.id)?.status, 'processed');
+    assert.ok(f.store.logs(50).some(log => log.kind === 'context_overflow_recovered' && (log.data as any).reason === 'overflow'));
+  } finally { f.store.close(); }
+});
+
 test('text-only compaction.model is accepted by readiness and summarizes a context containing images cleanly', async () => {
   const requests: any[] = [];
   const server = createServer(async (req, res) => {

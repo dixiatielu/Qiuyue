@@ -117,6 +117,12 @@ export interface CompactionHost {
   runtimeContext(thinking?: boolean): RuntimeSnapshot;
 }
 
+/** LiteLLM's router rejects an oversized request before any provider sees it, in words Pi does not know (2026-12-03). */
+const GATEWAY_OVERFLOW = /ContextWindowExceededError|context window exceeded for given call/i;
+function isOverflow(message: AssistantMessage, window: number): boolean {
+  return isContextOverflow(message, window) || message.stopReason === 'error' && GATEWAY_OVERFLOW.test(message.errorMessage ?? '');
+}
+
 /** Working-context shrinking, continuity summarization, background idle consolidation, and overflow recovery. */
 export class ContextCompactor {
   private background?: BackgroundCompaction;
@@ -315,7 +321,7 @@ export class ContextCompactor {
     if (!last || preempted || signal.aborted) return false;
     const { config, store, owner } = this.host;
     const desiredMaxOutput = Math.min(modelUse(config, owner).limits.outputReserveTokens, model.maxTokens);
-    const overflow = isContextOverflow(last, window);
+    const overflow = isOverflow(last, window);
     const recoverableLength = !overflow && isRecoverableLength(last, desiredMaxOutput);
     if (!overflow && !recoverableLength) return false;
     if (overflow && last.stopReason === 'stop') {
