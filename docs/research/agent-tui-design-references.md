@@ -43,7 +43,9 @@ At the time of inspection, [src/tui.ts](../../src/tui.ts) already provided an al
 
 The current interface should therefore not be described as merely a scrolling log, nor should switching to Ink, OpenTUI, or another framework be a prerequisite for improving its appearance. Validate visual changes on the existing pi-tui components first.
 
-## Proposed design directions (not implemented)
+## Proposed design directions (at the review date)
+
+> Status note: semantic themes ([src/tui-theme.ts](../../src/tui-theme.ts)), `/` administrative command completion ([src/tui-commands.ts](../../src/tui-commands.ts)), and conversation-first timeline rendering ([src/tui.ts](../../src/tui.ts)) were subsequently implemented; see the [usage guide](../usage.md#live-view) for current TUI behavior.
 
 ### 1. Keep one primary emphasis per screen
 
@@ -95,16 +97,8 @@ These recommendations do not conflict with existing ADRs. Future input modes for
 
 Check at least 80×24 and 120×32 terminals in these states: idle, thinking, tool execution, awaiting a message receipt, successful external action, unknown outcome, Agent Pause, and disconnection/reconnection. The aim is to make the same data easier to read without letting decoration consume more rows.
 
-## Local rendering check and design previews
+## Baseline rendering observation at the snapshot
 
-The current `DisplayModel` and `Timeline` rendering functions were run directly at 80 columns with synthetic Chinese example events, without connecting to real QQ or calling a model. The default output for a completed run contained only the following, translated into English here:
+At the review date, `DisplayModel` and `Timeline` collapsed completed runs to a single statistics line by default (`✓ 20:41:00 Run finished · 8s · 1 action succeeded · 2 model requests · 2 tools ▸`), showing the triggering message and outgoing content summary only after expansion while printing unsent model text in full. Retaining readable results of actual external actions and collapsing technical execution details was therefore prioritized ahead of color changes alone. [Timeline implementation](../../src/tui.ts), [Sources for action states and run summaries](../../src/monitor.ts)
 
-```text
-✓ 20:41:00 Run finished · 8s · 1 action succeeded · 2 model requests · 2 tools ▸
-```
-
-The triggering message and the sending tool's content summary appeared only after expansion. Normal action entries were still omitted, while "Model output · Not sent to QQ" appeared with its full body. This indicates that the priority should be retaining readable results of actual external actions and collapsing technical execution details; changing colors alone cannot fix the hierarchy. [Timeline implementation](../../src/tui.ts), [Sources for action states and run summaries](../../src/monitor.ts)
-
-The design previews in the conversation offered "Conversation first" and "Compact observation" variants. Both used example data and had not been applied to the actual TUI. The previews supported expanding tool details, filtering administrative commands, and switching themes and runtime states through design controls. The web mockups expressed information hierarchy and terminal character layout; the actual terminal must still respect the character grid, CJK width, and terminal palette. Browser layout checks cannot replace terminal acceptance checks.
-
-For implementation, start with rendering and theming in `src/tui.ts`: retain sent content, de-emphasize repeated times and native tool names, reduce persistent statistics, and clearly distinguish body text from model output. `src/monitor.ts` already provides action arguments, states, and sources as a basis for displaying results. Combining a tool and an action into one expandable entry would require an explicit correlation identifier, not guesses from message content or adjacency. Where fields such as group names or rest state are not explicitly available, continue using existing source identifiers and known states rather than inferring them in the interface.
+For implementation in `src/tui.ts`: retain sent content, de-emphasize repeated times and native tool names, reduce persistent statistics, and clearly distinguish body text from model output. `src/monitor.ts` already provides action arguments, states, and sources as a basis for displaying results. Combining a tool and an action into one expandable entry requires an explicit correlation identifier, not guesses from message content or adjacency. Where fields such as group names or rest state are not explicitly available, continue using existing source identifiers and known states rather than inferring them in the interface.

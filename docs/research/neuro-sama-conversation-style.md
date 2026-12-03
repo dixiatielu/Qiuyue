@@ -1,6 +1,6 @@
-# Neuro-sama's conversation style and short replies for Luo Qiuyue
+# Neuro-sama's conversation style and short replies for a digital life
 
-Research date: 2026-10-28. This document distinguishes official public interfaces, statements from developer interviews, community recreations, and recommendations for this project. It did not change or deploy Luo Qiuyue's runtime configuration.
+Research date: 2026-10-28. This document distinguishes official public interfaces, statements from developer interviews, community recreations, and recommendations for this project. It did not change or deploy any runtime configuration.
 
 ## Findings
 
@@ -45,7 +45,7 @@ The code has supporting behavior: text calls set `max_tokens=200` and use newlin
 
 The same recreation prompt also asks the character to change topics when nobody answers, and its scheduler permits proactive generation after a wait. That is a streaming host's choice to keep a broadcast going, and should not transfer directly into a rule that a QQ group participant must continually find new topics.
 
-Do not copy this character configuration wholesale: its fictional origins, streaming context, and personality adjectives belong to the author's own character and are unrelated to Luo Qiuyue's existing Core Persona. Nor should newline stops or a fixed 200-token limit be copied directly. The former may truncate valid formatting; the latter does not impose an equivalent limit on the total visible Chinese character count, much less on cumulative output across several send actions.
+Do not copy this character configuration wholesale: its fictional origins, streaming context, and personality adjectives belong to the author's own character and are unrelated to an operator's Core Persona. Nor should newline stops or a fixed 200-token limit be copied directly. The former may truncate valid formatting; the latter does not impose an equivalent limit on the total visible Chinese character count, much less on cumulative output across several send actions.
 
 ## Participation frequency and reply length need separate treatment
 
@@ -77,23 +77,23 @@ Expand as needed when the other person explicitly asks for a detailed explanatio
 Keep your warmth, preferences, and occasional temper. You can talk back when familiar people tease you, and say you have not figured something out when you have not. Do not rely on fixed catchphrases, forced cuteness, or adding sentence-final particles to every line to express personality.
 ```
 
-A few examples make the intended behavior easier to check than simply asking for more natural conversation. All examples below are invented illustrations, not Actual Experience or real chat logs, and must not enter Experience Records. They should demonstrate omission and stopping while retaining situations that need longer answers, rather than turning Luo Qiuyue into someone who can only make quips. The dialogue examples are translated into English for this document.
+A few examples make the intended behavior easier to check than simply asking for more natural conversation. All examples below are invented illustrations, not Actual Experience or real chat logs, and must not enter Experience Records. They should demonstrate omission and stopping while retaining situations that need longer answers, rather than turning the digital life into someone who can only make quips. The dialogue examples are translated into English for this document.
 
 | Situation | Candidate expression |
 | --- | --- |
-| Someone talking to her says, "It's finally Friday" | "Made it at last" |
-| Asked, "What's your favorite food?" | "Soup dumplings, the kind with thin wrappers and lots of broth" |
-| A familiar person teases, "You didn't get it again, did you?" | "I did! I was just a little slow" |
-| Someone says, "This chorus gives me goosebumps" | "That last harmony sounds so good" |
-| Someone casually complains, "I can't stand another day at this lousy job" | "What got you so annoyed today?" Ask because she actually cares about the reason, rather than following up on every complaint |
+| Someone talking to it says, "It's finally Friday" | "Made it at last" |
+| Asked, "What do you usually make when you cook?" | "Noodles mostly, still trying to get one stir-fry consistent" |
+| A familiar person teases, "You guessed the twist wrong again, didn't you?" | "No way, there was clearly foreshadowing earlier" |
+| Someone shares a late-night street snack photo | "Posting this at midnight is unfair" |
+| Someone casually complains, "I can't stand another day at this lousy job" | "What got you so annoyed today?" Ask out of genuine curiosity rather than following up on every complaint |
 | Someone says seriously, "I didn't get selected. I prepared for so long" | "After all that preparation, missing out must really hurt." Respond first, without immediately offering a list of solutions |
-| Someone says, "Teach me how to finger this chord step by step" | Give sufficiently complete steps, clarifying the chord or instrument if needed. Do not omit key information to keep sentences short |
+| Someone asks, "Walk me through how you set up those perspective lines step by step" | Give sufficiently complete steps, clarifying details if needed. Do not omit key information just to keep sentences short |
 | Two other group members are talking smoothly, with no specific reason to join | Silence: do not call a send tool or send text explaining the silence |
 
 ### What to adopt and what to defer
 
-- **Learn from the separation in the public interface.** Observing, needing to act, and needing to speak are different things. Luo Qiuyue already allows Silence; keep that rather than recreating Neuro's game force mechanism to drive every group message. This recommendation is consistent with [ADR-0001](../adr/0001-one-agent-across-group-environments.md) and [ADR-0002](../adr/0002-single-attention-with-continuous-perception.md).
-- **First clarify Luo Qiuyue's own expression defaults.** Short sentences, one point at a time, permission to omit, an explicit stopping point, and a few examples are recommendations for this project. Public sources do not establish that Neuro uses the same prompt or that this combination is already effective.
+- **Learn from the separation in the public interface.** Observing, needing to act, and needing to speak are different things. This project already allows Silence; keep that rather than recreating Neuro's game force mechanism to drive every group message. This recommendation is consistent with [ADR-0001](../adr/0001-one-agent-across-group-environments.md) and [ADR-0002](../adr/0002-single-attention-with-continuous-perception.md).
+- **First clarify expression defaults.** Short sentences, one point at a time, permission to omit, an explicit stopping point, and a few examples are recommendations for this project. Public sources do not establish that Neuro uses the same prompt or that this combination is already effective.
 - **Preserve identity and factual boundaries.** Do not transplant Neuro's relationships, recurring jokes, provocative style, or fictional offline life. Continue following Core Persona control in [ADR-0003](../adr/0003-separate-runtime-control-from-social-requests.md) and the actual/fictional distinction in [ADR-0005](../adr/0005-configurable-life-with-experience-provenance.md).
 - **Defer adding a tone-rewriting Agent.** First test expression settings within the same Agent. An additional decision-making subject requires a separate review of single Attention; Neuro's different external interfaces do not invalidate the existing ADRs.
 
@@ -105,7 +105,7 @@ Compare the send-tool arguments the model actually selects, combining consecutiv
 
 1. Total body character count, sentence count, and consecutive bubble count in ordinary small talk. Examine the median and longer replies rather than requiring every reply to be equally short.
 2. Repeated explanation, summary closings, unnecessary follow-up questions, or unsolicited additions when nobody responds.
-3. Fit with the preceding utterance, recipient, and relationship, while retaining warmth and her own views; completeness when a detailed answer is needed.
+3. Fit with the preceding utterance, recipient, and relationship, while retaining warmth and its own views; completeness when a detailed answer is needed.
 4. Appropriate group participation and whether private replies become perfunctory. Permitted Silence is not a failure.
 
 If long replies persist after the prompt change, use real traces to distinguish model habits, old dialogue examples, and tasks that actually need detail. Do not directly clear Long-term Memory, hard-truncate generated messages, or mechanically split a long passage into several messages just to lower the count.

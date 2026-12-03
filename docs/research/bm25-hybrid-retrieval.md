@@ -1,6 +1,6 @@
 # BM25 and hybrid retrieval for digital-life memory
 
-Reviewed: 2026-10-30. This investigation used official documentation, repository source code, and papers; it did not run a retrieval benchmark. The local experiment used Node's built-in SQLite (3.53.4) to check FTS5 behavior, not to evaluate the complete system. This is a research snapshot; see [src/store.ts](../../src/store.ts) for the current implementation and [Memory system options](memory-system-options.md) for the subsequent comparison. Branch-based source links below are mutable and do not pin the exact code reviewed on that date.
+Reviewed: 2026-10-30. This investigation used official documentation, repository source code, and papers; it did not run a retrieval benchmark. The local experiment used Node's built-in SQLite (3.53.4) to check FTS5 behavior, not to evaluate the complete system. This is a research snapshot; see [src/store/memory.ts](../../src/store/memory.ts) (which subsequently added `Intl.Segmenter` Chinese word tokenization) for the current implementation and [Memory system options](memory-system-options.md) for the subsequent comparison. Branch-based source links below are mutable and do not pin the exact code reviewed on that date.
 
 ## Findings
 
@@ -49,9 +49,9 @@ An inference from the query format is that BM25 was less central because queries
 - `bm25()` returns a real number, and **smaller values mean greater relevance**. The standard ordering is `ORDER BY bm25(ft)`; scores depend on query phrases and document term statistics. [FTS5 section 5.1.1](https://sqlite.org/fts5.html#the_bm25_function)
 - The trigram tokenizer indexes each sequence of three consecutive characters and supports substring matching. **Substrings shorter than three Unicode characters match no rows**. With `detail=none/column`, query tokens cannot exceed three characters. [FTS5 section 4.3.4](https://sqlite.org/fts5.html#the_trigram_tokenizer)
 - By default, unicode61 treats Unicode categories `L*`, `N*`, and `Co` as token characters and makes each uninterrupted run a token. Chinese characters belong to `Lo`, so **an uninterrupted Chinese phrase without spaces or punctuation becomes one token**. [FTS5 section 4.3.1](https://sqlite.org/fts5.html#unicode61_tokenizer)
-- The recorded local experiment used SQLite 3.53.4 and the synthetic Chinese text `"\u6211\u4eca\u5929\u5fc3\u60c5\u5f88\u597d\uff0c\u60f3\u53bb\u516c\u56ed"` ("I feel good today and want to go to the park"). Language-specific literals here use JavaScript/JSON Unicode escapes; decode them before passing them to SQLite, which does not interpret these escapes in SQL string literals. On a trigram table, a `MATCH` query for the decoded two-character term `"\u5fc3\u60c5"` ("mood") returned zero rows, while `"\u5fc3\u60c5\u5f88"` ("mood" followed by the character meaning "very") returned one. A unicode61 vocabulary contained `["\u60f3\u53bb\u516c\u56ed", "\u6211\u4eca\u5929\u5fc3\u60c5\u5f88\u597d"]` ("want to go to the park" and "I feel good today"), and a query for `"\u5fc3\u60c5"` returned zero rows. The original character boundaries are the subject of the experiment.
+- The recorded local experiment used SQLite 3.53.4 and a synthetic two-clause Chinese sentence meaning "I feel good today, want to go to the park" (JSON escape `"\u6211\u4eca\u5929\u5fc3\u60c5\u5f88\u597d\uff0c\u60f3\u53bb\u516c\u56ed"`). On a trigram table, a `MATCH` query for the two-character word *xinqing* ("mood", `"\u5fc3\u60c5"`) returned zero rows, while adding the following character ("mood + very", `"\u5fc3\u60c5\u5f88"`) returned one. A `unicode61` vocabulary indexed only the two full clauses ("want to go to the park" and "I feel good today"), so a query for *xinqing* returned zero rows there as well.
 
-Consequently, an FTS branch using `tokenize='trigram'` and `term.length >= 3` cannot match two-character Chinese words such as `\u5fc3\u60c5` (mood), `\u5317\u4eac` (Beijing), or `\u5988\u5988` (mother). The reviewed `Store.search` also had `instr()` substring matching, which could still find these terms; this FTS limitation was not a limitation of the entire search. The FTS branch did not call `bm25()`. Adding that ordering could change the rank of matched candidates, but could not recover candidates missed through tokenization.
+Consequently, an FTS branch using `tokenize='trigram'` and `term.length >= 3` cannot match two-character Chinese words such as *xinqing* ("mood"), *Beijing* ("Beijing"), or *mama* ("mother"). The reviewed `Store.search` also had `instr()` substring matching, which could still find these terms; this FTS limitation was not a limitation of the entire search. The FTS branch did not call `bm25()`. Adding that ordering could change the rank of matched candidates, but could not recover candidates missed through tokenization.
 
 ## 6. Benchmark evidence for BM25 versus dense retrieval
 
@@ -65,12 +65,12 @@ jieba builds a DAG from a prefix dictionary, uses dynamic programming to select 
 
 The expected effects on FTS are:
 
-| Approach | Two-character word `\u5fc3\u60c5` (mood) | Strengths | Limitations |
+| Approach | Two-character word *xinqing* ("mood") | Strengths | Limitations |
 | --- | --- | --- | --- |
 | trigram | No match: fewer than three characters | No added dependency; substring matching | Misses two-character terms; larger index |
 | Raw unicode61 | No match within an uninterrupted phrase | Works for English and numbers | Poor segmentation of Chinese |
 | unicode61 with jieba preprocessing | Matches as one word token | Word-level IDF; segmentation closer to Chinese usage | Writes and queries must use the same dictionary; nicknames and out-of-vocabulary words may be split incorrectly |
-| Single-character or bigram index | Matches, with more noise | No dictionary needed | Frequent characters such as `\u7684` (a possessive/attributive particle), `\u6211` ("I"), and `\u662f` ("to be") dilute IDF |
+| Single-character or bigram index | Matches, with more noise | No dictionary needed | Frequent single-character words such as *de* (possessive particle), *wo* ("I"), and *shi* ("to be") dilute IDF |
 
 Two-character words are common in modern Chinese, while trigram requires three characters. **Keeping trigram and adding `bm25()` ordering therefore offers limited help with this specific problem**. More promising approaches are a segmented word index, or retaining `instr()` for exact entities while using vectors for semantics.
 

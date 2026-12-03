@@ -2,8 +2,8 @@
   "id": "searxng",
   "apiVersion": 3,
   "version": "1.0.0",
-  "name": "开放联网搜索",
-  "description": "可切换后端的开源联网搜索应用，支持自托管 SearXNG JSON API 以及 Tavily、博查（Bocha）、Brave Search 预设；内置限速、每日预算与冷却保护，并将检索结果记为可引用经历。",
+  "name": "Open Web Search",
+  "description": "Switchable web search app supporting self-hosted SearXNG JSON API as well as Tavily, Bocha, and Brave Search presets, with built-in rate limits, UTC daily budgets, cooldowns, and experience provenance.",
   "category": "utility",
   "catalogFile": "catalog.json",
   "defaultEnabled": false,
@@ -35,56 +35,56 @@
           "bocha",
           "brave"
         ],
-        "title": "搜索后端",
-        "description": "可选 searxng（自托管 JSON API）、tavily、bocha 或 brave。"
+        "title": "Search provider",
+        "description": "Choose searxng (self-hosted JSON API), tavily, bocha, or brave."
       },
       "baseUrl": {
         "type": "string",
-        "title": "SearXNG 服务地址",
-        "description": "仅 provider 为 searxng 时使用（支持本机或自托管服务，不跟随重定向）。使用 tavily、bocha、brave 时固定请求各自官方 HTTPS 接口。"
+        "title": "SearXNG base URL",
+        "description": "Used only when provider is searxng (supports loopback or LAN instances without following redirects). tavily, bocha, and brave always call their official HTTPS endpoints."
       },
       "apiKeyEnv": {
         "type": "string",
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
         "credential": true,
-        "title": "搜索 API 凭据名称",
-        "description": "凭据值在模型页单独填写；可由实例顶层 tokenEnv 覆盖。tavily、bocha、brave 必填；searxng 仅在服务启用 Bearer 鉴权时使用。"
+        "title": "Search API credential name",
+        "description": "Set the secret value on the Credentials page; top-level tokenEnv overrides it. Required for tavily, bocha, and brave; optional Bearer auth for searxng."
       },
       "maxResults": {
         "type": "integer",
         "minimum": 1,
         "maximum": 20,
-        "title": "单次最多返回条数"
+        "title": "Max results per query"
       },
       "language": {
         "type": "string",
         "maxLength": 32,
-        "title": "默认语言（可选）",
-        "description": "例如 zh-CN、en-US；留空表示不限定语言。"
+        "title": "Default language (optional)",
+        "description": "For example zh-CN or en-US; leave empty for unfiltered language."
       },
       "timeoutMs": {
         "type": "integer",
         "minimum": 1000,
         "maximum": 120000,
-        "title": "请求超时（毫秒）"
+        "title": "Request timeout (ms)"
       },
       "requestGapMs": {
         "type": "integer",
         "minimum": 200,
         "maximum": 60000,
-        "title": "请求间隔（毫秒）"
+        "title": "Minimum request gap (ms)"
       },
       "requestsPerDay": {
         "type": "integer",
         "minimum": 1,
         "maximum": 5000,
-        "title": "每日请求上限（UTC）"
+        "title": "Daily request cap (UTC)"
       },
       "cooldownMs": {
         "type": "integer",
         "minimum": 60000,
         "maximum": 86400000,
-        "title": "限流后的冷却时间（毫秒）"
+        "title": "Rate-limit cooldown (ms)"
       }
     },
     "required": [

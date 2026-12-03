@@ -107,7 +107,7 @@ function App({ initial }) {
     <aside class="side">
       <a class="brand" href="#/overview">
         <span class="brand-moon" aria-hidden="true"></span>
-        <span>${t('Qiuyue', '洛秋月')}<small>QUIET MOON WORKBENCH</small></span>
+        <span>${t('Qiuyue', '秋月')}<small>QUIET MOON WORKBENCH</small></span>
       </a>
       <nav aria-label=${t('Main navigation', '主导航')}>
         ${groups.map(group => html`<${Fragment} key=${group.label}>
@@ -136,7 +136,7 @@ function App({ initial }) {
     <div class="workspace">
       <header class="topbar">
         <div class="breadcrumb">
-          <span class="crumb-root">${t('Qiuyue', '洛秋月')}</span>
+          <span class="crumb-root">${t('Qiuyue', '秋月')}</span>
           <span class="crumb-sep">/</span>
           <span class="crumb-group">${current.group}</span>
           <span class="crumb-sep">/</span>
@@ -161,6 +161,6 @@ function App({ initial }) {
 const root = document.getElementById('app');
 api('/api/overview').then(initial => {
   setLang(initial.lang);
-  document.title = t('Qiuyue · Operator Workbench', '洛秋月 · 运营工作台');
+  document.title = t('Qiuyue · Operator Workbench', '秋月 · 运营工作台');
   render(html`<${App} initial=${initial} />`, root);
 }, error => { root.textContent = error.message; });

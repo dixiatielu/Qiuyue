@@ -120,7 +120,112 @@ function formatMsHint(ms) {
   return '';
 }
 
-function localizedSchemaMeta(key, prop, parentKey) {
+const APP_ZH_META = {
+  snowluma: ['QQ (SnowLuma)', '通过 SnowLuma OneBot WebSocket 接入 QQ 账号，内置整合收藏表情、系统表情与空间分享。'],
+  telegram: ['Telegram', '通过 Telegram Bot API HTTP、文件上传与可选长轮询接入机器人账号。'],
+  discord: ['Discord', '通过 Discord Gateway v10 与 REST API v10 接入机器人账号。'],
+  drawing: ['图像生成 (Drawing)', '通过兼容 OpenAI 的接口异步生成或基于参考图编辑图片（imagen）。'],
+  gallery: ['作品画廊 (Gallery)', '持久化管理数字生命自己创作的画作，支持语义/关键词检索与跨平台复用。'],
+  'web-reader': ['网页阅读 (Web Reader)', '带 SSRF 防护的公开网页正文 Markdown 提取与分页阅读（read_webpage）。'],
+  'web-search': ['联网搜索 (Web Search)', '通过可配置的搜索接口检索公开网页信息（search_web）。'],
+  bilibili: ['B 站', '搜索、查看关注 UP 主动态并阅读视频简介、字幕和评论，分段观看视频，支持登录账号点赞/收藏及转发 QQ 小程序卡片。'],
+  xiaohongshu: ['小红书', '通过已登录的 xiaohongshu-mcp 搜索、图文一起阅读、解析短链、分段观看视频笔记，支持原生点赞/收藏并向 QQ 分享链接。'],
+  music: ['音乐与歌词', '搜索歌曲与歌手、阅读歌词、维护本地听歌记录，并提供 30 秒音频试听（可选对接自建网易云接口）与 QQ 分享。'],
+  searxng: ['开放联网搜索', '可切换后端的联网搜索应用，支持自建 SearXNG 以及 Tavily、博查（Bocha）、Brave Search 预设。'],
+  'voice-tts': ['自定义语音合成 (Voice TTS)', '通过兼容 OpenAI 的 /audio/speech 接口异步合成自定义语音，维护本地语音库，试听后发送到 QQ 或 Telegram。'],
+};
+
+function localizeApp(appId, name, description) {
+  const zh = APP_ZH_META[appId];
+  if (!zh) return { name, description };
+  return {
+    name: name ? t(name, zh[0]) : t(appId, zh[0]),
+    description: description ? t(description, zh[1]) : description,
+  };
+}
+
+function localizeManifest(appId, manifest) {
+  if (!manifest) return manifest;
+  const loc = localizeApp(appId, manifest.name, manifest.description);
+  return { ...manifest, name: loc.name, description: loc.description };
+}
+
+const SCHEMA_ZH_COMMON = {
+  timeoutMs: ['请求超时（毫秒）'],
+  requestGapMs: ['最小请求间隔（毫秒）'],
+  requestsPerDay: ['每日请求上限（UTC）'],
+  cooldownMs: ['限流冷却时间（毫秒）'],
+  maxResults: ['单次最多返回条数'],
+  maxBytes: ['单次最大响应字节数'],
+  maxFileBytes: ['最大文件字节数'],
+  maxMediaBytes: ['最大媒体字节数'],
+  maxStreamBytes: ['流式响应最大字节数'],
+  requestTimeoutMs: ['单次请求超时（毫秒）'],
+  reconnect: ['断线自动重连'],
+};
+
+const SCHEMA_ZH_BY_APP = {
+  snowluma: {
+    url: ['SnowLuma WebSocket 地址', 'SnowLuma OneBot 服务端 WebSocket 地址（ws:// 或 wss://，不含凭据、查询参数或锚点）。'],
+    groups: ['历史补查群号列表', '仅用于重连后补查群消息历史，可留空，不限制实时事件接收。'],
+  },
+  telegram: {
+    url: ['Telegram API 地址'],
+    receive: ['更新接收方式', 'polling 为长轮询拉取，manual 由显式 getUpdates 调用拉取。'],
+    pollTimeoutSeconds: ['长轮询超时（秒）'],
+  },
+  discord: {
+    apiBaseUrl: ['REST API 根地址'],
+    gatewayUrl: ['Gateway WebSocket 地址'],
+    intents: ['Gateway Intents 位掩码'],
+    allowGuildIds: ['允许感知的服务器 ID 白名单', '留空表示感知全部已加入服务器；私信始终感知。'],
+  },
+  drawing: {
+    baseUrl: ['图像接口 Base URL'],
+    model: ['图像生成模型 ID'],
+    dir: ['画作保存目录'],
+    apiKeyEnv: ['API 凭据名称（可选回退）'],
+  },
+  gallery: {
+    dir: ['作品库目录（可选覆盖）'],
+  },
+  'web-search': {
+    searchUrl: ['搜索接口 URL'],
+    searchKeyEnv: ['搜索凭据名称（可选回退）'],
+  },
+  bilibili: {
+    cookieEnv: ['B 站 Cookie 凭据名称（可选回退）', '优先使用实例顶层 tokenEnv；公开视频可匿名读取，字幕、关注动态、点赞与收藏需登录 Cookie。'],
+    favoriteFolderId: ['B 站收藏夹 ID', '0 表示唯一名为“默认收藏夹”的收藏夹；也可指定账号下的收藏夹 ID，keep 仅修改该收藏夹。'],
+  },
+  xiaohongshu: {
+    baseUrl: ['小红书服务地址', '已部署并登录的 xpzouying/xiaohongshu-mcp HTTP 地址，支持本机服务。'],
+    tokenEnv: ['服务鉴权凭据名称（可选回退）', '对应服务的 AUTH_TOKEN；优先使用实例顶层 tokenEnv，未开启鉴权可留空，切勿填浏览器 Cookie。'],
+  },
+  music: {
+    country: ['iTunes 曲库地区', '两位大写国家或地区代码（如 CN、JP、US）。'],
+    customApiBaseUrl: ['可选自建音乐接口地址', '留空仅使用公开 iTunes Search 与 LRCLIB；可填自建 NetEaseCloudMusicApi 地址（不跟随重定向）。'],
+    apiKeyEnv: ['自定义接口凭据名称（可选）', '仅在 customApiBaseUrl 启用 Bearer 鉴权时使用；可由顶层 tokenEnv 覆盖。'],
+  },
+  searxng: {
+    provider: ['搜索后端', '可选 searxng（自建 JSON API）、tavily、bocha 或 brave。'],
+    baseUrl: ['SearXNG 服务地址', '仅 provider 为 searxng 时使用（支持本机或内网地址，不跟随重定向）；其余后端固定请求官方 HTTPS 接口。'],
+    apiKeyEnv: ['搜索 API 凭据名称', '在凭据页保存密钥值；tavily、bocha、brave 必填，searxng 仅在开启 Bearer 鉴权时使用。'],
+    language: ['默认语言（可选）', '例如 zh-CN 或 en-US；留空表示不限定语言。'],
+  },
+  'voice-tts': {
+    baseUrl: ['TTS 接口 Base URL', '兼容 OpenAI 的接口根地址（请求 <baseUrl>/audio/speech），例如 https://api.openai.com/v1 或本地语音网关。'],
+    model: ['语音模型 ID'],
+    voice: ['默认音色 / 说话人 ID'],
+    format: ['默认音频格式', '可选 mp3、ogg（Ogg Opus）或 wav；Telegram sendVoice 与原生听觉模型均支持 mp3 与 ogg。'],
+    speed: ['默认语速（0.25 - 4.0）'],
+    apiKeyEnv: ['TTS API 凭据名称', '在凭据页保存密钥值；无需鉴权的本地网关可留空，也可由顶层 tokenEnv 覆盖。'],
+    timeoutMs: ['单次合成超时（毫秒）'],
+    requestsPerDay: ['每日合成次数上限（UTC）'],
+    allowLocalBaseUrl: ['允许访问本机 / 内网 TTS 网关', '默认关闭（仅允许公网 IP 防护 SSRF）；对接本机或局域网语音网关时显式开启。'],
+  },
+};
+
+function localizedSchemaMeta(appId, key, prop, parentKey) {
   if (parentKey === 'features') {
     const featureMap = {
       stickers: [t('Stickers', '收藏表情'), t('Enable add_custom_face description enhancement, search_stickers, vector recall, and chat annotations.', '启用 add_custom_face 描述增强、search_stickers、表情向量检索与聊天标注。')],
@@ -132,11 +237,15 @@ function localizedSchemaMeta(key, prop, parentKey) {
   if (key === 'features' && prop?.type === 'object') {
     return { title: t(prop.title ?? 'Features', 'QQ 伴生能力'), description: prop.description ?? '' };
   }
-  return { title: prop?.title ?? key, description: prop?.description ?? '' };
+  const zh = SCHEMA_ZH_BY_APP[appId]?.[key] ?? SCHEMA_ZH_COMMON[key];
+  return {
+    title: zh?.[0] ? t(prop?.title ?? key, zh[0]) : (prop?.title ?? key),
+    description: zh?.[1] ? t(prop?.description ?? '', zh[1]) : (prop?.description ?? ''),
+  };
 }
 
 /** Recursively renders JSON Schema properties (`configSchema` + `defaults`) as native controls. */
-function SchemaFields({ schema, defaults, value, onChange, secretMap, prefix = 'schema', parentKey = '' }) {
+function SchemaFields({ appId = '', schema, defaults, value, onChange, secretMap, prefix = 'schema', parentKey = '' }) {
   const [draftTexts, setDraftTexts] = useState({});
   if (!schema || typeof schema !== 'object' || !schema.properties) return null;
   const entries = Object.entries(schema.properties);
@@ -158,7 +267,7 @@ function SchemaFields({ schema, defaults, value, onChange, secretMap, prefix = '
     ${scalarEntries.length ? html`<div class="fields">
       ${scalarEntries.map(([key, prop]) => {
         const fieldId = `${prefix}-${key}`;
-        const meta = localizedSchemaMeta(key, prop, parentKey);
+        const meta = localizedSchemaMeta(appId, key, prop, parentKey);
         const rawVal = currentObj[key];
         const fallback = defaultObj[key];
         const unset = rawVal === undefined;
@@ -273,11 +382,12 @@ function SchemaFields({ schema, defaults, value, onChange, secretMap, prefix = '
     </div>` : null}
 
     ${nestedEntries.map(([key, prop]) => {
-      const meta = localizedSchemaMeta(key, prop, parentKey);
+      const meta = localizedSchemaMeta(appId, key, prop, parentKey);
       return html`<fieldset key=${key} class="app-schema-group">
         <legend>${meta.title}</legend>
         ${meta.description ? html`<p class="muted small" style="margin:0 0 10px">${meta.description}</p>` : null}
         <${SchemaFields}
+          appId=${appId}
           schema=${prop}
           defaults=${defaultObj[key] ?? {}}
           value=${currentObj[key] ?? {}}
@@ -632,6 +742,7 @@ function InstanceEditorModal({ instance, template, secretMap, configHash, initia
       <div class="app-modal-section">
         <h3>${t('App settings', '应用参数设置')}</h3>
         <${SchemaFields}
+          appId=${instance.appId}
           schema=${manifest.configSchema}
           defaults=${manifest.defaults ?? {}}
           value=${settings}
@@ -811,6 +922,7 @@ function AddInstanceModal({ templates, takenIds, initialAppId, secretMap, config
           <div class="app-modal-section">
             <h3>${t('3. Settings', '3. 应用参数设置')}</h3>
             <${SchemaFields}
+              appId=${template.id}
               schema=${template.manifest.configSchema}
               defaults=${template.manifest.defaults ?? {}}
               value=${settings}
@@ -894,8 +1006,11 @@ export function AppsPage() {
   if (!info.data) return html`<${Loading} state=${info} />`;
 
   const data = info.data;
-  const templates = data.templates ?? [];
-  const instances = data.instances ?? [];
+  const templates = (data.templates ?? []).map(tpl => ({ ...tpl, manifest: localizeManifest(tpl.id, tpl.manifest) }));
+  const instances = (data.instances ?? []).map(inst => {
+    const loc = localizeApp(inst.appId, inst.name, inst.description);
+    return { ...inst, name: loc.name, description: loc.description };
+  });
   const diagnostics = data.diagnostics ?? [];
   const templateMap = new Map(templates.map(tpl => [tpl.id, tpl]));
   const takenIds = new Set(instances.filter(inst => inst.configured).map(inst => inst.instanceId));

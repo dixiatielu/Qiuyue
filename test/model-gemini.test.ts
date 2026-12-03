@@ -178,7 +178,7 @@ test('custom Gemini thinking-level models fall back to a supported thinkingLevel
   const credential = (name: string) => name === gemini.apiKeyEnv ? 'native-test-key' : undefined;
   try {
     const cases = [
-      { id: 'gemini-4-hydrogen', expected: { thinkingLevel: 'LOW' } },
+      { id: 'gemini-4-pro', expected: { thinkingLevel: 'LOW' } },
       { id: 'gemini-3-flash-preview', expected: { thinkingLevel: 'MINIMAL' } },
       { id: 'gemini-2.5-flash', expected: { thinkingBudget: 0 } },
     ];

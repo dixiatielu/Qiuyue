@@ -17,7 +17,7 @@
 
 ## 快速开始
 
-以下以内置 `snowluma` 应用接入 QQ 为例。Telegram、预装 Discord、多账号或可选外部应用（`npm run build:apps`）见[应用与账号说明](docs/apps.md)；从旧版配置升级请先按[停机迁移说明](docs/apps.md#offline-migration)执行 `apps migrate`，再启动新版。
+以下以内置 `snowluma` 应用接入 QQ 为例。Telegram、预装 Discord、多账号或可选外部应用（`npm run build:apps`）见[应用与账号说明](docs/apps.zh.md)；从旧版配置升级请先按[停机迁移说明](docs/apps.zh.md#offline-migration)执行 `apps migrate`，再启动新版。
 
 ### 1. 准备环境
 
@@ -41,8 +41,8 @@ npm run dev -- models openai
 
 查看其他服务商的模型时，将 `openai` 替换为对应名称，然后编辑：
 
-- **`config.json`：** 设置 `apps.qq_main.settings.url`，将 `apps.qq_main.accountId` 设为已登录 QQ 账号的十进制字符串，填写 `model.provider` / `model.id`，将 `personaFile` 改为 `persona.md`。`apps.qq_main.settings.groups` 指定需要补查历史的群，可为空，不限制实时事件。（如使用 Telegram 或 Discord，可改为启用 `apps.telegram_main` 或 `apps.discord_main`。）中文界面可设置 `uiLanguage: "zh"`。
-- **`persona.md`：** 描述数字生命的身份、性格与初始偏好。
+- **`config.json`：** 设置 `apps.qq_main.settings.url`，将 `apps.qq_main.accountId` 设为已登录 QQ 账号的十进制字符串，填写 `model.provider` / `model.id`，将 `personaFile` 改为 `persona.md`。`apps.qq_main.settings.groups` 指定需要补查历史的群，可为空，不限制实时事件。（如使用 Telegram 或 Discord，可改为启用 `apps.telegram_main` 或 `apps.discord_main`。）管理界面默认英文（`"en"`），中文界面可设置 `uiLanguage: "zh"`。
+- **`persona.md`：** 描述数字生命的身份、性格与初始偏好（中文模板见 [`persona.example.md`](persona.example.md)，英文模板见 [`persona.example.en.md`](persona.example.en.md)）。
 - **`credentials.json`：** 在 `credentials` 中填写凭据值，保留 `version` 和 `changes`：模型用 `MODEL_API_KEY`，SnowLuma 按需填写 `SNOWLUMA_TOKEN`（启用 Telegram / Discord 时对应填写 `TELEGRAM_BOT_TOKEN` / `DISCORD_BOT_TOKEN`），网页搜索用 `DEEPSEEK_API_KEY`，管理网页登录可设置 `WEBUI_TOKEN`。外部环境变量优先于凭据文件，程序不读取 `.env`。
 
 > 示例配置开放了全部 SnowLuma 接口，且不限制模型调用与行动次数。启动前请按需调整 `apps.qq_main.tools` 和 `limits`。自主生活默认关闭。
@@ -93,8 +93,8 @@ TypeScript 服务在 Agent 思考期间持续接收事件。内置与外部应�
 ## 文档
 
 - [使用指南](docs/usage.zh.md)：模型、凭据、可选能力、TUI、WebUI 与作品库。
-- [应用与账号](docs/apps.md)：内置 QQ / Telegram / Discord / 创作 / 网页应用、外部应用（`npm run build:apps`）、权限、SDK v3 与 `apps migrate`。
-- [外部线上生活](docs/online-life.md)：可选 B 站、小红书、音乐与歌词、开放联网搜索及语音合成接入。
+- [应用与账号](docs/apps.zh.md)：内置 QQ / Telegram / Discord / 创作 / 网页应用、外部应用（`npm run build:apps`）、权限、SDK v3 与 `apps migrate`。
+- [外部线上生活](docs/online-life.zh.md)：可选 B 站、小红书、音乐与歌词、开放联网搜索及语音合成接入。
 - [术语表](GLOSSARY.md) · [架构决策](docs/adr/)：领域概念与设计依据。
 - [贡献指南](CONTRIBUTING.md)：Issue、PR 与本地检查，欢迎使用中文或英文参与。
 

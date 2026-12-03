@@ -1,0 +1,31 @@
+{
+  "id": "clock",
+  "apiVersion": 3,
+  "name": "Clock",
+  "version": "1.0.0",
+  "description": "Read the current local date and time in a configured timezone.",
+  "category": "utility",
+  "defaultEnabled": false,
+  "traits": {
+    "multiInstance": false,
+    "reload": "hot",
+    "essential": false
+  },
+  "defaults": {
+    "timeZone": "Asia/Shanghai"
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "timeZone": {
+        "type": "string",
+        "title": "Time zone",
+        "description": "IANA time zone identifier such as Asia/Shanghai or Europe/London."
+      }
+    },
+    "required": [
+      "timeZone"
+    ]
+  }
+}

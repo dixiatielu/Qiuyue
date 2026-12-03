@@ -1,5 +1,7 @@
 # Apps
 
+[Back to README](../README.md) · [简体中文](apps.zh.md)
+
 One Agent owns the persona, long-term memory, pursuits, continuing state, and action ledger across every platform ([ADR-0001](adr/0001-one-agent-across-group-environments.md)). Rather than splitting chat transports and capabilities into separate "platform adapters" and "plugins", Qiuyue unifies all platforms and capability packages under a single first-class **`App`** and **`App Instance`** model ([ADR-0031](adr/0031-unify-adapters-and-plugins-as-apps.md), [Glossary](../GLOSSARY.md)).
 
 Built-in apps in `src/apps/<appId>/` and operator-installed external apps in `apps/<appId>/` (configured by `appsDirectory`) implement the **exact same contract** with zero privilege distinction:
@@ -351,7 +353,7 @@ The public App SDK v3 contract lives in [`src/app-sdk.ts`](../src/app-sdk.ts) an
 
 ### Minimal external app example
 
-Create `apps/clock/app.json`:
+Create `apps/clock/app.json` (see [`examples/apps/clock/`](../examples/apps/clock/)):
 
 ```json
 {

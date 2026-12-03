@@ -6,8 +6,8 @@ Contributions to the code, documentation, and project direction are welcome. You
 
 Search existing issues before opening a new one. Use the bug report or feature request form when applicable; blank issues remain available for other topics. Requirements and specifications belong in GitHub Issues; pull requests provide implementations.
 
-- **Bug reports:** Include the version or commit, Node.js version, operating system, minimal reproduction steps, expected and actual behavior, and sanitized logs. Include adapter and plugin names and versions when relevant.
-- **Feature requests:** Describe the use case, proposed behavior, acceptance criteria, and effects on existing configuration, data, or plugins. Discuss substantial features or architecture changes in an issue before implementation.
+- **Bug reports:** Include the version or commit, Node.js version, operating system, minimal reproduction steps, expected and actual behavior, and sanitized logs. Include app names and versions when relevant.
+- **Feature requests:** Describe the use case, proposed behavior, acceptance criteria, and effects on existing configuration, data, or apps. Discuss substantial features or architecture changes in an issue before implementation.
 - **Private information:** Use synthetic or sanitized examples. Keep API keys, tokens, private chat records, personal information, `config.json`, `credentials.json`, and runtime databases out of public issues, pull requests, and test fixtures. For exploitable vulnerabilities, use private vulnerability reporting if enabled; otherwise, ask the maintainer for a private contact channel before sharing details.
 
 Maintainers use the [five canonical triage labels](docs/agents/triage-labels.md) to track status. A label indicates the current state, not a delivery commitment.
@@ -41,7 +41,7 @@ Run tests relevant to your change before the full checks. If you cannot complete
 - Preserve the boundary between runtime management and social requests. Follow the relevant ADRs for pause behavior, configuration, and control of the core persona.
 - Preserve unknown action outcomes. A timeout, cancellation, or restart does not prove failure and must not cause blind retries of external actions.
 - When changing storage, migrations, deletion, or recall, account for evidence provenance, related indexes, and dependent content.
-- When changing adapters, plugins, or configuration, explain compatibility effects and respect the configured capability boundaries.
+- When changing apps, the App SDK, or configuration, explain compatibility effects and respect the configured capability boundaries.
 
 ## Codex PR review
 

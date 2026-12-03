@@ -32,7 +32,7 @@
 
 自定义端点支持 `openai-completions`、`openai-responses`、`anthropic-messages`、Gemini 原生的 `google-generative-ai`，以及 Gemini Interactions API（`google-interactions`）。自定义端点会按 `model.baseModel`、精确 `model.id`、去除供应商前缀的 ID 或最长目录 ID 前缀自动继承 Pi 内置目录中的**模型固有元数据**（如 `thinkingLevelMap`、图片缩放限制，以及 `forceAdaptiveThinking`、`thinkingFormat`、`requiresReasoningContentOnAssistantMessages` 等模型固有 `compat`），同时不会把依赖网关行为的选项（如对话中增量工具声明或严格模式）泄漏到未知网关。`config.json` 中显式填写的字段始终优先。
 
-管理页支持模型列表、连接测试与自动能力探测。可以运行 `npm run dev -- models probe [main|review|compaction] --config config.json` 或在管理页「模型」点击 **探测能力**，一次性检测基础连通、关闭思考压缩、连续用户消息、图像理解、多轮工具调用回放、严格 Schema 及对话中增量工具声明，并可一键应用建议的 `compat` 与参数。
+管理页为供应商及主思考、复盘、压缩三项模型分配提供 **Gemini (native)** 与 **Gemini (Interactions)** 选项，支持模型列表、连接测试与自动能力探测。可以运行 `npm run dev -- models probe [main|review|compaction] --config config.json` 或在管理页「模型」点击 **探测能力**，一次性检测基础连通、关闭思考压缩、连续用户消息、图像理解、多轮工具调用回放、严格 Schema 及对话中增量工具声明，并可一键应用建议的 `compat` 与参数。
 
 切换模型前后，还可以运行 `npm run dev -- models eval [main|review] --config config.json`（支持 `--case <id1,id2>` 筛选或 `--cases <cases.json>` 自定义用例集），在完全隔离的内存数据库与模拟适配器下离线评测行为回归（不产生真实外发消息或数据库写入）：`main` 套件覆盖群聊沉默克制、直呼回应、接梗玩闹而不泄露看图解说腔、单条消息风格、记忆来源卫生、ADR-0008 未知结果查证、ADR-0023 按需加载工具以及 ADR-0003 运行控制边界；`review` 套件覆盖外部证据约束、不因单次调侃臆造个人习惯、来源卫生与停用被证伪条目。
 
@@ -104,7 +104,7 @@ QQ、Telegram 与 Discord 的语音消息会随观察一起送给支持音频的
 | `runTimeoutMs` | 一轮思考超过该时长即中止。 |
 | `maxTurnsPerRun` | 一轮思考达到该模型调用次数后结束。 |
 
-`debounceMs`（默认 1200）和 `maxDelayMs`（默认 4000）控制聊天安静多久后才开始思考（0 表示立即开始）。可选的 `groupDebounceMs` 和 `groupMaxDelayMs` 省略时默认沿用 `debounceMs` / `maxDelayMs`；设大一些（如 `8000` / `20000`）可合并未点名的普通群聊，同时保持私聊与直接点名快速响应。`maxPreemptions`（默认 2）是连续几次允许新的、对她说的消息让她重新决定，0 表示关闭。
+`debounceMs`（默认 1200）和 `maxDelayMs`（默认 4000）控制聊天安静多久后才开始思考（0 表示立即开始）。可选的 `groupDebounceMs` 和 `groupMaxDelayMs` 省略时默认沿用 `debounceMs` / `maxDelayMs`；设大一些（如 `8000` / `20000`）可合并未点名的普通群聊，同时保持私聊与直接点名快速响应。`maxPreemptions`（默认 2）是连续几次允许新的、直接对数字生命说的消息让它重新决定，0 表示关闭。
 
 ### 会话策略 (`policies`)
 
@@ -115,7 +115,7 @@ QQ、Telegram 与 Discord 的语音消息会随观察一起送给支持音频的
 
 ## 人设与系统提示词
 
-在 `persona.md` 中描述数字生命的身份、世界观、性格和初始偏好。[示例人设](../persona.example.md) 提供可逐段删改的完整角色，以及常见表达和相处习惯的写法。这些是可发展的初始倾向，不是所有人物都必须遵守的表达模板；平台活动和使用说明由各应用提供，不必写进人设。
+在 `persona.md` 中描述数字生命的身份、世界观、性格和初始偏好。示例人设（[中文](../persona.example.md) · [English](../persona.example.en.md)）提供可逐段删改的完整角色，以及常见表达和相处习惯的写法。这些是可发展的初始倾向，不是所有人物都必须遵守的表达模板；平台活动和使用说明由各应用提供，不必写进人设。
 
 内置系统提示词位于 [`src/prompts/system.md`](../src/prompts/system.md)，随运行时代码维护，与运营者的 `personaFile` 分开。提示词在启动时读取一次，`npm run build` 会将它复制到 `dist`。修改后重新构建并重启常驻进程；开发模式只需重启。如需修改提示词而不改动仓库文件，可将 `systemPromptFile` 指向自己的副本（可在[管理网页](#管理网页)中创建和编辑）。该文件会替代内置提示词，必须保留 `{{persona}}` 占位符和 `<!-- current-context -->` 一行，同样在重启后生效。
 
@@ -147,7 +147,7 @@ QQ、Telegram 与 Discord 的语音消息会随观察一起送给支持音频的
 npm start -- replay data/eval/cases.json --config config.json
 ```
 
-样本文件是一个 JSON 数组，和私有数据放在一起。每个样本有 `id`；`triggers`，那次思考看到的事件 ID；`gold`，写下了这一刻所需内容的记忆 ID（任一版本均可）。当时没有任何记忆写下它时，`gold` 留空。`query` 是主动回忆时会用的查询，`did` 是秋月当时实际的表现（`used`、`missed`、`wrong`），`where` 和 `note` 供标注者自己使用。把一条记忆写进 `gold` 前先读它：引用了某条事件不等于写下了那里发生的事。
+样本文件是一个 JSON 数组，和私有数据放在一起。每个样本有 `id`；`triggers`，那次思考看到的事件 ID；`gold`，写下了这一刻所需内容的记忆 ID（任一版本均可）。当时没有任何记忆写下它时，`gold` 留空。`query` 是主动回忆时会用的查询，`did` 是数字生命当时实际的表现（`used`、`missed`、`wrong`），`where` 和 `note` 供标注者自己使用。把一条记忆写进 `gold` 前先读它：引用了某条事件不等于写下了那里发生的事。
 
 每个样本的结果是 `supplied`（作为个人发展随思考提供）、`recalled`（自己想起）、`listed`（标题随思考列出，读一次即可）、`findable`（只有主动回忆能找到）、`missed`（持有但两者都够不着）或 `unrecorded`（没有记下）。报告只含 ID、计数、相似度和名次，不含记忆或消息的内容。
 
@@ -159,7 +159,7 @@ npm start -- tui --config config.json
 
 退出实时界面不会停止常驻进程。
 
-实时界面默认以交流为主：收到的消息和秋月的对外行动在一轮结束后仍然可见，工具过程与模型输出按需展开。模型输出标明“未发送到聊天”，消息行动分别显示已发送、等待远端回执、失败或结果未知。长正文默认预览八行，可展开全文。顶部显示连接与暂停状态，底部显示当前步骤耗时和上下文用量；配色适应终端的浅色、深色背景。新收到但尚未进入模型的事件放在待纳入区域。超过两分钟没有新输出会提示“等待较久”，这不代表已经确认卡住。
+实时界面默认以交流为主：收到的消息和数字生命的对外行动在一轮结束后仍然可见，工具过程与模型输出按需展开。模型输出标明“未发送到聊天”，消息行动分别显示已发送、等待远端回执、失败或结果未知。长正文默认预览八行，可展开全文。顶部显示连接与暂停状态，底部显示当前步骤耗时和上下文用量；配色适应终端的浅色、深色背景。新收到但尚未进入模型的事件放在待纳入区域。超过两分钟没有新输出会提示“等待较久”，这不代表已经确认卡住。
 
 用 `Alt↑↓` 选择记录、`Tab` 展开详情，或用 `/details` 查看完整记录和流式进度；`/filter errors` 查看失败和结果未知的记录，`/filter all` 清除筛选。输入 `/` 浏览管理命令，用 `↑↓` 选择、`Tab` 补全，再按回车执行；`Esc` 关闭候选列表并保留输入。`/status` 查看调用与行动统计，`Esc` 关闭状态或帮助。
 
@@ -194,4 +194,4 @@ npm start -- webui --config config.json
 - **可选外部应用（5 个）：** `packages/` 下的 `bilibili`、`xiaohongshu`、`music`、`voice-tts` 与 `searxng`。执行 `npm run build:apps` 构建至 `output/apps/<id>/`（含 `index.mjs`、`app.json`、`catalog.json`），再复制到 `apps/<id>/`。
 - **离线迁移：** 使用旧版 `adapters`、`plugins`、`extensions`、`web`、`drawing` 或 `snowluma` 顶层键的安装，需先停止常驻进程和管理网页，使用 `npm run dev -- apps migrate --dry-run --config config.json` 预览后执行 `npm run dev -- apps migrate --config config.json`（自动生成 `0600` 备份并完整保留 SQLite 历史），再启动新版。
 
-完整配置、工具命名、权限、App SDK v3 开发与[停机迁移说明](apps.md#offline-migration)见[应用与账号说明](apps.md)；B 站、小红书、音乐与歌词、开放联网搜索及语音合成的安装与使用见[外部线上生活](online-life.md)。
+完整配置、工具命名、权限、App SDK v3 开发与[停机迁移说明](apps.zh.md#offline-migration)见[应用与账号说明](apps.zh.md)；B 站、小红书、音乐与歌词、开放联网搜索及语音合成的安装与使用见[外部线上生活](online-life.zh.md)。

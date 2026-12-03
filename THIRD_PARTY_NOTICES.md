@@ -4,7 +4,7 @@ The repository's MIT license applies to its original code. Dependencies and down
 
 ## SnowLuma
 
-The built-in adapter uses the official `@snowluma/sdk` 2.4.0 as an npm dependency for WebSocket communication, CQ message parsing, and streaming actions. It uses API definitions from SnowLuma commit `e44e4ced17c5911b9aa9db449ba29f2d9e567d2a`. The SDK and catalog retain the [SnowLuma Source-Available Non-Commercial License, version 1.0](https://github.com/SnowLuma/SnowLuma/blob/e44e4ced17c5911b9aa9db449ba29f2d9e567d2a/LICENSE); neither becomes MIT-licensed through this repository. The Chinese text takes precedence under that license.
+The built-in `snowluma` app uses the official `@snowluma/sdk` 2.4.0 as an npm dependency for WebSocket communication, CQ message parsing, and streaming actions. It uses API definitions from SnowLuma commit `e44e4ced17c5911b9aa9db449ba29f2d9e567d2a`. The SDK and catalog retain the [SnowLuma Source-Available Non-Commercial License, version 1.0](https://github.com/SnowLuma/SnowLuma/blob/e44e4ced17c5911b9aa9db449ba29f2d9e567d2a/LICENSE); neither becomes MIT-licensed through this repository. The Chinese text takes precedence under that license.
 
 SnowLuma's [SDK documentation](https://github.com/SnowLuma/SnowLuma/blob/e44e4ced17c5911b9aa9db449ba29f2d9e567d2a/packages/sdk/README.md) describes installing the package and using it in client applications. This project consumes the package without vendoring or modifying its source. Users install and run the SnowLuma server separately; this project does not bundle or deploy its server or proprietary native components.
 
@@ -16,11 +16,15 @@ Redistributing SDK code, modified catalogs, bundled dependencies, or historical 
 
 ## Telegram catalog
 
-`src/adapters/telegram/catalog.json` is generated from all API methods in `@grammyjs/types` 5.0.0, published by the [grammY types project](https://github.com/grammyjs/types) under MIT. Its copyright and full license are included at [`src/adapters/telegram/LICENSE`](src/adapters/telegram/LICENSE) and copied into builds. Generator inputs replace the generic upload type with a local upload descriptor and retain native parameter structure. This is a fixed type-package coverage statement, not an assertion of parity with future Telegram releases.
+[`src/apps/telegram/catalog.json`](src/apps/telegram/catalog.json) is generated from all API methods in `@grammyjs/types` 5.0.0, published by the [grammY types project](https://github.com/grammyjs/types) under MIT. Its copyright and full license are included at [`src/apps/telegram/LICENSE`](src/apps/telegram/LICENSE) and copied into builds. Generator inputs replace the generic upload type with a local upload descriptor and retain native parameter structure. This is a fixed type-package coverage statement, not an assertion of parity with future Telegram releases.
+
+## Discord catalog
+
+[`src/apps/discord/catalog.json`](src/apps/discord/catalog.json) describes Discord REST API v10 operations under the repository's [MIT license](LICENSE), referencing Discord's public REST API v10 specification without vendoring upstream SDK code.
 
 ## Web content extraction
 
-`src/plugins/web-reader.ts` uses `@mozilla/readability` 0.6.0 (Apache-2.0), `linkedom` 0.18.15 (ISC), and `turndown` 7.2.5 (MIT) as standard npm dependencies to extract main article content and convert HTML to Markdown. Their transitive dependencies use MIT, ISC, Apache-2.0, and BSD-2-Clause licenses.
+[`src/apps/web-reader/index.ts`](src/apps/web-reader/index.ts) uses `@mozilla/readability` 0.6.0 (Apache-2.0), `linkedom` 0.18.15 (ISC), and `turndown` 7.2.5 (MIT) as standard npm dependencies to extract main article content and convert HTML to Markdown. Their transitive dependencies use MIT, ISC, Apache-2.0, and BSD-2-Clause licenses.
 
 ## Other dependencies
 

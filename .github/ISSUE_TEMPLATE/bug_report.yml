@@ -20,11 +20,11 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Include your operating system, Node.js version, and relevant adapter or plugin names and versions.
+      description: Include your operating system, Node.js version, and relevant app names and versions.
       placeholder: |
         Operating system:
         Node.js version:
-        Adapters and plugins:
+        Enabled apps:
     validations:
       required: true
   - type: textarea

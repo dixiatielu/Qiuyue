@@ -2,8 +2,8 @@
   "id": "xiaohongshu",
   "apiVersion": 3,
   "version": "1.0.0",
-  "name": "小红书",
-  "description": "通过已登录的 xiaohongshu-mcp 搜索、图文一起阅读、支持解析 xhslink.com 短链、亲自观看视频笔记（长视频分段看），执行账号原生点赞／取消点赞和收藏／取消收藏，并把笔记的分享链接单独发到 QQ 聊天。",
+  "name": "Xiaohongshu",
+  "description": "Search and read notes with attached images through a logged-in xiaohongshu-mcp service, resolve xhslink.com short links, watch video notes in segments, like/favorite on the account, and share note links to QQ chats.",
   "category": "social",
   "catalogFile": "catalog.json",
   "defaultEnabled": false,
@@ -32,38 +32,38 @@
         "type": "integer",
         "minimum": 1000,
         "maximum": 120000,
-        "title": "请求超时（毫秒）"
+        "title": "Request timeout (ms)"
       },
       "requestGapMs": {
         "type": "integer",
         "minimum": 500,
         "maximum": 60000,
-        "title": "请求间隔（毫秒）"
+        "title": "Minimum request gap (ms)"
       },
       "requestsPerDay": {
         "type": "integer",
         "minimum": 1,
         "maximum": 2000,
-        "title": "每日请求上限（UTC）"
+        "title": "Daily request cap (UTC)"
       },
       "cooldownMs": {
         "type": "integer",
         "minimum": 60000,
         "maximum": 86400000,
-        "title": "平台限流后的冷却时间（毫秒）"
+        "title": "Rate-limit cooldown (ms)"
       },
       "baseUrl": {
         "type": "string",
         "minLength": 1,
-        "title": "小红书服务地址",
-        "description": "已部署并登录的 xpzouying/xiaohongshu-mcp HTTP 地址，支持本机服务。"
+        "title": "Xiaohongshu service URL",
+        "description": "HTTP base URL of a deployed and signed-in xpzouying/xiaohongshu-mcp service (loopback supported)."
       },
       "tokenEnv": {
         "type": "string",
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
         "credential": true,
-        "title": "服务鉴权凭据名称（可选回退）",
-        "description": "对应服务的 AUTH_TOKEN；优先使用实例顶层 tokenEnv，服务未开启鉴权时可不提供。此处不填写 Cookie。"
+        "title": "Service auth credential name (optional fallback)",
+        "description": "Matches the service's AUTH_TOKEN; top-level tokenEnv takes precedence, and unauthenticated local services can leave it unset. Do not enter browser cookies here."
       }
     },
     "required": [

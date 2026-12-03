@@ -3,7 +3,7 @@
 Research date: 2026-10-28. This document records an investigation of primary documentation and source code. It is not an accepted implementation plan; no deployment, QQ login, or actual publishing was performed.
 Source-code findings are pinned to the inspected commits. Product documentation and examples do not establish the actual behavior of every current version. The sections below distinguish built-in framework capabilities, third-party plugins, and design recommendations.
 
-Status: historical research from 2026-10-28. The local gaps and proposed work below describe that snapshot. Current image access and plugin capabilities are documented in the [usage guide](../usage.md) and [plugin guide](../plugins.md); this document is not a current list of missing features.
+Status: historical research from 2026-10-28. The local gaps and proposed work below describe that snapshot. Current multimodal perception, on-demand tool loading (`find_tools`), and unified app capabilities are documented in the [usage guide](../usage.md), [Apps guide](../apps.md), [ADR-0023](../adr/0023-load-seldom-used-tools-on-demand.md), [ADR-0029](../adr/0029-let-a-model-hear-and-watch-what-it-can-and-fold-it-like-an-image.md), and [ADR-0031](../adr/0031-unify-adapters-and-plugins-as-apps.md); this document is not a current list of missing features.
 
 ## Findings
 
@@ -18,7 +18,7 @@ Skills are suitable for reusable operating knowledge. A skill file does not itse
 This separation is explicit in AstrBot's distinction between Tools, MCP, Skills, and plugins, and its requirement for the ability to read skills.
 [AstrBot official Skills documentation](https://docs.astrbot.app/use/skills.html)
 
-| Project | Verified organization | Most relevant reference for Luo Qiuyue |
+| Project | Verified organization | Most relevant reference for Qiuyue |
 | --- | --- | --- |
 | MaiBot / MaiMai | Built-in meme resource management, Planner tools, visual candidates, and a selection workflow | The model needs meme resources it can actually understand and select |
 | AstrBot | Framework support for SKILL.md; third-party plugins separately provide tools, message hooks, and scheduling | Skill instructions, platform capabilities, and automatic triggers are implemented separately |
@@ -56,7 +56,7 @@ Registration explicitly switches between `show_emoji_list` and `send_emoji` acco
 
 An inference for this project: a meme skill requires candidates the model can understand. An image URL or ID alone does not mean the model can see its contents.
 MaiBot demonstrates one implementation path through visual candidates. Random sampling can still miss suitable resources, and the source code does not establish optimal retrieval quality.
-The temporary sub-agent is an observation about an external implementation. Introducing one into Luo Qiuyue would require a separate review against the architectural decision on single Attention.
+The temporary sub-agent is an observation about an external implementation. Introducing one into Qiuyue would require a separate review against the architectural decision on single Attention.
 
 ## AstrBot: Skills and functional plugins coexist
 
@@ -104,7 +104,7 @@ Here the scheduler determines when posting is possible, while context and the ge
 [Scheduling implementation](https://github.com/Zhalslar/astrbot_plugin_qzone/blob/0f5720f78d7bba45d94778580397e08fcfd02570/core/scheduler.py)
 [Content generation and persona context](https://github.com/Zhalslar/astrbot_plugin_qzone/blob/0f5720f78d7bba45d94778580397e08fcfd02570/core/llm_action.py#L183)
 
-Limitations: automatically selecting group-chat material for Qzone is this plugin's product choice; it cannot directly become Luo Qiuyue's rule for sharing experiences across Social Contexts.
+Limitations: automatically selecting group-chat material for Qzone is this plugin's product choice; it cannot directly become Qiuyue's rule for sharing experiences across Social Contexts.
 A publishing entry point in source code also does not establish the long-term availability of authentication, cookies, or specific interfaces in the current QQ environment. This research did not test them live.
 
 ## ElizaOS: Action examples, state, and posting services have separate roles
@@ -130,7 +130,7 @@ Its content-generation example combines recent posts, current topics, the charac
 This is an approach in which a service provides execution opportunities while character and context guide content. It does not establish an independent, persistent desire to post.
 [Twitter/X Developer Guide](https://docs.elizaos.ai/plugin-registry/platform/twitter/developer-guide)
 
-An inference for this project: how to publish to Qzone can be a skill; what happened recently, what she wants to express, and whether she has already posted should come from actual state.
+An inference for this project: how to publish to Qzone can be a skill; what happened recently, what the digital life wants to express, and whether it has already posted should come from actual state.
 An Environment Event or Self-directed Wake-up can provide a posting opportunity, but Silence should remain an option when the time arrives.
 This is a design recommendation for this project, not a claim that the plugins above implement the same digital life semantics.
 
@@ -145,30 +145,30 @@ This is a design recommendation for this project, not a claim that the plugins a
 
 The following findings come from primary documentation and source checks; they do not imply that all these projects support Qzone or meme collection.
 
-- **OpenClaw** explicitly defines skills as Markdown instructions teaching an Agent when and how to use tools. Available skills pass environment, configuration, and dependency checks; the system prompt provides a short catalog, and the model reads bodies on demand. The current documentation also provides `skills_search` to search installed, available skills and `skills_read` to read full bodies. Skill visibility does not grant tool permissions. The value for Luo Qiuyue is contextual operating knowledge while preserving native tool execution boundaries. [Skills](https://docs.openclaw.ai/tools/skills), [System prompt / Skills](https://docs.openclaw.ai/concepts/system-prompt#skills), [Source documentation](https://github.com/openclaw/openclaw/blob/main/docs/tools/skills.md), [Skill search and reading](https://docs.openclaw.ai/tools/skills#search-installed-skills). Proactive scheduled work is separately handled by persistent scheduling; skill loading and wake-up execution must not be conflated. [Automation](https://docs.openclaw.ai/automation).
+- **OpenClaw** explicitly defines skills as Markdown instructions teaching an Agent when and how to use tools. Available skills pass environment, configuration, and dependency checks; the system prompt provides a short catalog, and the model reads bodies on demand. The current documentation also provides `skills_search` to search installed, available skills and `skills_read` to read full bodies. Skill visibility does not grant tool permissions. The value for Qiuyue is contextual operating knowledge while preserving native tool execution boundaries. [Skills](https://docs.openclaw.ai/tools/skills), [System prompt / Skills](https://docs.openclaw.ai/concepts/system-prompt#skills), [Source documentation](https://github.com/openclaw/openclaw/blob/main/docs/tools/skills.md), [Skill search and reading](https://docs.openclaw.ai/tools/skills#search-installed-skills). Proactive scheduled work is separately handled by persistent scheduling; skill loading and wake-up execution must not be conflated. [Automation](https://docs.openclaw.ai/automation).
 - **Pi v1.4.0 coding-agent** uses a `name + description + location` catalog and reads `SKILL.md` when a task matches; the description should state the purpose and applicable scenarios. Source code provides `loadSkillsFromDir`, `loadSkills`, and `formatSkillsForPrompt`. These capabilities belong to the **coding-agent package**. Using the **agent-core package** does not imply that an application already has skill discovery, reading, or context management. [Versioned documentation](https://github.com/earendil-works/pi/blob/v1.4.0/packages/coding-agent/docs/skills.md), [Versioned skill implementation](https://github.com/earendil-works/pi/blob/v1.4.0/packages/coding-agent/src/core/skills.ts), [agent-core documentation](https://github.com/earendil-works/pi/blob/v1.4.0/packages/agent/README.md).
 - **The Agent Skills integration guide** describes the complete sequence: discover → expose a catalog → load bodies → manage long-term context. An Agent without file-reading capability can provide a dedicated activation tool rather than opening a general shell just to read skills. The guide also advises preventing skill bodies from being lost during context compaction and deduplicating repeated loads. This is integration guidance, not runtime behavior automatically conferred by the standard format. [Integration guide](https://agentskills.io/integrate-skills), [Format specification](https://agentskills.io/specification).
 
-**Recommendation for this project:** use a `SKILL.md`-compatible file organization, but provide Luo Qiuyue with a dedicated `load_skill(name)` that returns the body as a tool result. If supporting instructions exist, provide restricted resource reading as well. Do not leave bodies only in the repository with neither a visible catalog nor a way for the model to read them. Skill loading should neither change API permissions nor automatically execute scripts.
+**Recommendation for this project:** use a `SKILL.md`-compatible file organization, with a dedicated `load_skill(name)` tool that returns the body as a tool result. If supporting instructions exist, provide restricted resource reading as well. Do not leave bodies only in the repository with neither a visible catalog nor a way for the model to read them. Skill loading should neither change API permissions nor automatically execute scripts.
 
-## Luo Qiuyue's current implementation: tools exist, skill integration is missing
+## Qiuyue's implementation at the 2026-10-28 snapshot
 
-The following is a static implementation review dated 2026-10-28. It did not use production chats or call traces, so it cannot identify the sole cause of any particular inability to use a tool. Local implementation observations belong to that research snapshot.
+The following is a static implementation review dated 2026-10-28. It did not use production chats or call traces, so it cannot identify the sole cause of any particular inability to use a tool. Local implementation observations belong to that research snapshot; relative links point to the current checkout.
 
 | Observation | Code evidence | Implication |
 | --- | --- | --- |
-| The pinned catalog contains 209 native SnowLuma interfaces; default permissions are `allow: '*'`, and configuration determines actual availability | [Catalog](../../src/adapters/snowluma/catalog.ts), [Configuration](../../src/config.ts), [Tools](../../src/tools.ts) | Broad execution capability exists; interface count alone does not establish correct selection |
-| All enabled tools and their complete parameters are provided directly to the model; common interfaces have longer descriptions | [Tools](../../src/tools.ts), [Brain](../../src/brain.ts), [ADR-0010](../adr/0010-expose-native-snowluma-actions.md) | Tool detail lookup and skill loading serve different purposes |
-| `search_snowluma_tools` searches the catalog, and `load_snowluma_tools` returns parameters, results, examples, and other details; neither changes the available tool set | [Tools](../../src/tools.ts) | The existing load operation is neither a skill loader nor dynamic tool unlocking |
-| Meme and Qzone interfaces already have some usage guidance, including annotation after collection, actual IDs, visibility, and handling unknown outcomes | [Tools](../../src/tools.ts) | The problem cannot simply be attributed to a complete lack of call instructions; cross-step workflows and selection criteria should be completed |
-| The application depends on and directly creates an Agent from `@earendil-works/pi-agent-core`; there is currently no skills catalog injection or body-loading tool | [Dependencies](../../package.json), [Brain](../../src/brain.ts), [Tools](../../src/tools.ts) | Adding `SKILL.md` files alone will not take effect |
+| The pinned catalog contains native SnowLuma interfaces; default permissions are `allow: '*'`, and configuration determines actual availability | [Catalog](../../src/apps/snowluma/catalog.ts), [Configuration](../../src/config.ts), [Tools](../../src/tools.ts) | Broad execution capability exists; interface count alone does not establish correct selection |
+| At the snapshot, all enabled tools and their complete parameters were provided directly to the model (later revised to on-demand loading via `find_tools` in [ADR-0023](../adr/0023-load-seldom-used-tools-on-demand.md)) | [Tools](../../src/tools.ts), [Brain](../../src/brain.ts), [ADR-0010](../adr/0010-expose-native-snowluma-actions.md) | Tool detail lookup and skill loading serve different purposes |
+| `search_snowluma_tools` and `load_snowluma_tools` (later unified into `find_tools`) returned parameters, results, examples, and details without changing operator permissions | [Tools](../../src/tools.ts) | Documentation lookup is distinct from dynamic permission unlocking |
+| Meme and Qzone interfaces already have some usage guidance, including annotation after collection, actual IDs, visibility, and handling unknown outcomes | [QQ app](../../src/apps/snowluma/index.ts) | The problem cannot simply be attributed to a complete lack of call instructions; cross-step workflows and selection criteria should be completed |
+| The application depends on and directly creates an Agent from `@earendil-works/pi-agent-core`; there is no `SKILL.md` catalog injection or body-loading tool | [Dependencies](../../package.json), [Brain](../../src/brain.ts), [Tools](../../src/tools.ts) | Adding `SKILL.md` files alone will not take effect |
 | `schedule_activity`, an autonomous life switch, due wake-ups, current activities, and commitments already exist | [Tools](../../src/tools.ts), [Runtime](../../src/runtime.ts) | Autonomous activities can use these mechanisms without creating a separate scheduled persona for every social skill |
 
 ### A perception gap that a skill cannot fill
 
-Current message observations download images from `event.payload.message` as model image inputs; `view_event_image` also reads only that location. Native tool results are serialized as text and stored in `payload.result`; URLs within them do not automatically become image inputs. [Brain](../../src/brain.ts), [Tools](../../src/tools.ts).
+At the 2026-10-28 snapshot, message observations downloaded images only from `event.payload.message`, and `view_event_image` read only that location while native tool results were serialized as text in `payload.result` (generalized source/app image viewing was added subsequently). [Brain](../../src/brain.ts), [Tools](../../src/tools.ts).
 
-Consequently, when `fetch_custom_face_detail` returns a `url` with an empty `desc`, the current general tool pipeline lacks an entry point for directly viewing that saved image. The same issue applies to post-body images returned by Qzone interfaces. An image previously seen in a message or accompanied by a trustworthy description can still be selected on that basis; this does not mean every meme send fails. [Native interface result structures](../../src/adapters/snowluma/catalog.ts).
+Consequently, when `fetch_custom_face_detail` returned a `url` with an empty `desc`, the snapshot's tool pipeline lacked an entry point for directly viewing that saved image. The same issue applied to post-body images returned by Qzone interfaces. An image previously seen in a message or accompanied by a trustworthy description could still be selected on that basis; this does not mean every meme send fails. [Native interface result structures](../../src/apps/snowluma/catalog.ts).
 
 **Recommendation:** add image viewing based on real source results, for example using `sourceId + image index/resource identifier` to select images from meme library or Qzone results and return actual image content. Retain the existing address and size restrictions on image reading. A skill should guide when to view and how to describe; the runtime supplies working perception capabilities.
 
@@ -179,8 +179,8 @@ The unit here is a complete activity. The following are design recommendations; 
 | Proposed skill | When to consider using it | Workflow to cover | Completion evidence |
 | --- | --- | --- | --- |
 | `emoji-collection` | Seeing a liked meme worth using later; a Social Request to save one; organizing saved images without descriptions | Read the source → understand the image → check for duplicates within available information → save → use the returned ID to describe content and suitable contexts | Actual collection receipt; annotation result; original event or tool source |
-| `emoji-expression` | The current context suits an image response and Luo Qiuyue wants to participate | Read saved images → select by description, viewing images when descriptions are insufficient → confirm the group/private target → send → inspect the receipt | Actual message_id, or an explicit record of failure/unknown outcome |
-| `qzone-publish` | An experience, thought, or result of an interest is worth sharing; or she decides to respond to a Social Request to post | Review relevant experiences and recent posts → compose content/select images → assess the original sharing scope and intended visibility → publish → record the result | Actual tid/time; a draft must not be treated as published |
+| `emoji-expression` | The current context suits an image response and the digital life wants to participate | Read saved images → select by description, viewing images when descriptions are insufficient → confirm the group/private target → send → inspect the receipt | Actual message_id, or an explicit record of failure/unknown outcome |
+| `qzone-publish` | An experience, thought, or result of an interest is worth sharing; or it decides to respond to a Social Request to post | Review relevant experiences and recent posts → compose content/select images → assess the original sharing scope and intended visibility → publish → record the result | Actual tid/time; a draft must not be treated as published |
 | `qzone-social` | Wanting to catch up with friends; reaching a self-scheduled browsing time; having a relevant post reference | Browse → read details/view images as needed → decide whether to like or comment → correctly reference post and comment IDs → inspect the receipt | Real sources, targets, and action outcomes; choosing not to interact is also valid |
 
 The first iteration could implement only `emoji-collection` and `qzone-publish` to validate integration, then decide whether to separate sending and browsing based on actual skill length.
@@ -189,7 +189,7 @@ Each skill should include usage scenarios, inapplicable scenarios, required inpu
 
 For example, the collection workflow should state that `modify_custom_face` is used for annotation only after `add_custom_face` is confirmed successful and a real `emoji_id` is obtained. Descriptions must come only from viewed images. If the result is unknown, inspect `inspect_actions` and verify before proceeding, rather than blindly collecting again. [Current tool guidance and execution records](../../src/tools.ts), [ADR-0008](../adr/0008-preserve-unknown-action-outcomes.md).
 
-### When she wants to act needs separate consideration
+### When the digital life wants to act needs separate consideration
 
 A skill can teach how to complete an activity and suggest situations in which to consider it. It does not itself create events, interests, pending activities, or wake-ups.
 
@@ -207,7 +207,5 @@ When there is no actual information, silence, rest, or canceling a plan remain v
 
 Suggested validation scenarios: a request to save an image; autonomously finding a liked meme; duplicate collection; selecting saved images with empty descriptions; private and group targets; a Qzone draft reaching successful publication; sharing across different source scopes; a publishing timeout after possible remote success; continuing an activity after context compaction; and life mode being off. Permitted silence should not uniformly count as failure. For autonomous scenarios, assess reasons, appropriateness, and the completion chain rather than requiring action every time.
 
-**Relationship to ADRs:** adding operating knowledge and skill loading is consistent with [ADR-0010](../adr/0010-expose-native-snowluma-actions.md) as long as all enabled native APIs remain directly available. A separate proposal to expose API schemas to the model only after a skill is loaded would require explicitly revisiting that ADR. Separate decision-making subjects per group or skill would conflict with [ADR-0001](../adr/0001-one-agent-across-group-environments.md) and [ADR-0002](../adr/0002-single-attention-with-continuous-perception.md); these recommendations require no such change. Unknown outcomes continue to follow [ADR-0008](../adr/0008-preserve-unknown-action-outcomes.md).
-
-This research only added an investigation record. It did not implement skill loading, modify existing runtime code, or perform real QQ operations. The source structure of external projects does not establish reproducible results with Luo Qiuyue's model; the scenario validation above is still needed.
+**Relationship to ADRs:** adding operating knowledge and skill loading is consistent with [ADR-0010](../adr/0010-expose-native-snowluma-actions.md) as long as all enabled native APIs remain callable (see also [ADR-0023](../adr/0023-load-seldom-used-tools-on-demand.md) for `find_tools` on-demand schema loading). Separate decision-making subjects per group or skill would conflict with [ADR-0001](../adr/0001-one-agent-across-group-environments.md) and [ADR-0002](../adr/0002-single-attention-with-continuous-perception.md); these recommendations require no such change. Unknown outcomes continue to follow [ADR-0008](../adr/0008-preserve-unknown-action-outcomes.md). The source structure of external projects does not establish reproducible results on any particular model; the scenario validation above is still needed.
 

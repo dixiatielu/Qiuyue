@@ -57,7 +57,7 @@ const baseCustom: ModelConfig = {
 test('custom gateway models inherit model-intrinsic catalog metadata without leaking gateway-dependent flags', () => {
   const claude = resolveModelWithInfo({
     ...baseCustom,
-    id: 'claude-fable-5-2',
+    id: 'claude-fable-5-custom',
     api: 'anthropic-messages',
     thinkingLevel: 'off',
   });
@@ -531,8 +531,8 @@ test('PiBrain recovers from a LiteLLM gateway rejecting an oversized request bef
       f.faux.setResponses([answer(call('qq_main__send_group_msg', { group_id: 100, message: textMsg(`Reply ${i}: ` + 'history '.repeat(120)) }))]);
       await f.brain.run(f.store.claim(10)!);
     }
-    // Text of the gateway's 400 on 2026-12-03, when only a deployment with a smaller window than the model's was available.
-    const rejected = '400: {"message":"litellm.ContextWindowExceededError: litellm.BadRequestError: litellm._pre_call_checks: Context Window exceeded for given call. No models have context window large enough for this call.\\nModel=gemini-4-hydrogen, Max Input Tokens=200000, Got=209338"}';
+    // Gateway 400 when a route exposes a smaller context window than the configured model's window.
+    const rejected = '400: {"message":"litellm.ContextWindowExceededError: litellm.BadRequestError: litellm._pre_call_checks: Context Window exceeded for given call. No models have context window large enough for this call.\\nModel=gemini-4-pro, Max Input Tokens=200000, Got=209338"}';
     const evt = event(f.store, 'Question the gateway rejects as too large');
     f.faux.setResponses([
       { ...answer(''), stopReason: 'error', errorMessage: rejected } as AssistantMessage,
@@ -790,13 +790,13 @@ test('probeModel fails checks.tools if the gateway stringifies a structured arra
   }
 });
 
-test('requiresThoughtSignatures: a Claude-to-Gemini-3 handoff flattens unsigned tool turns, and a fresh context still seeds her earlier sends', async () => {
+test('requiresThoughtSignatures: a Claude-to-Gemini-3 handoff flattens unsigned tool turns, and a fresh context still seeds earlier sends', async () => {
   assert.equal(requiresThoughtSignatures({ api: 'google-generative-ai', id: 'gemini-3-flash-preview', reasoning: true }), true);
-  assert.equal(requiresThoughtSignatures({ api: 'google-generative-ai', id: 'gemini-4-hydrogen', reasoning: true }), true);
+  assert.equal(requiresThoughtSignatures({ api: 'google-generative-ai', id: 'gemini-4-pro', reasoning: true }), true);
   assert.equal(requiresThoughtSignatures({ api: 'google-vertex', id: 'gemini-3.1-pro-preview', reasoning: true }), true);
   assert.equal(requiresThoughtSignatures({ api: 'google-generative-ai', id: 'gemma-4-27b-it', reasoning: true }), true);
   assert.equal(requiresThoughtSignatures({ api: 'google-generative-ai', id: 'gemini-2.5-flash', reasoning: true }), false);
-  assert.equal(requiresThoughtSignatures({ api: 'google-interactions', id: 'gemini-4-hydrogen', reasoning: true }), false);
+  assert.equal(requiresThoughtSignatures({ api: 'google-interactions', id: 'gemini-4-pro', reasoning: true }), false);
   assert.equal(requiresThoughtSignatures({ api: 'anthropic-messages', id: 'claude-sonnet-4-6', reasoning: true }), false);
   assert.equal(requiresThoughtSignatures({ api: 'google-generative-ai', id: 'gemini-3-flash-preview', reasoning: false }), false);
 

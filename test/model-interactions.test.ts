@@ -12,13 +12,13 @@ import { AppHost } from '../src/app-host.js';
 import { defineApp } from '../src/app-sdk.js';
 import { config, createTools, event, makeTestAppInstance } from './helpers.js';
 
-const hydrogen: ModelConfig = {
-  provider: 'gateway', id: 'gemini-4-hydrogen', api: 'google-interactions',
+const interactionsModel: ModelConfig = {
+  provider: 'gateway', id: 'gemini-4-pro', api: 'google-interactions',
   apiKeyEnv: 'GEMINI_TEST_KEY', baseUrl: 'https://gateway.example/v1beta',
   input: ['text', 'image'], contextWindow: 1048576, maxTokens: 8192, reasoning: true, thinkingLevel: 'medium',
 };
 type Step = { type: string; [key: string]: any };
-/** The events the API sends for these steps, in the shapes recorded from gemini-4-hydrogen on 2026-11-23. */
+/** Streaming SSE events returned by the Gemini Interactions API for each step type. */
 function serverEvents(steps: Step[], status = 'completed', usage: Record<string, number> = { total_input_tokens: 100, total_output_tokens: 10, total_thought_tokens: 5, total_tokens: 115 }) {
   const events: Record<string, unknown>[] = [{ event_type: 'interaction.created', interaction: { id: '', status: 'in_progress' } }, { event_type: 'interaction.status_update', status: 'in_progress' }];
   steps.forEach((step, index) => {
@@ -66,12 +66,12 @@ test('a deferred tool is asked for, declared in place without changing the reque
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const address = server.address(); assert.ok(address && typeof address === 'object');
   const cfg = config();
-  cfg.model = { ...hydrogen, baseUrl: `http://127.0.0.1:${address.port}/gateway/v1beta` };
+  cfg.model = { ...interactionsModel, baseUrl: `http://127.0.0.1:${address.port}/gateway/v1beta` };
   const store = new Store(':memory:');
   const sent: string[] = [];
   let brain: PiBrain;
   const tools = createTools(cfg, store, { execute: async (kind, args) => { sent.push(`${kind}:${args.group_id}`); return { talkative: 7 }; } }, () => brain.thought);
-  const credential = (name: string) => name === hydrogen.apiKeyEnv ? 'interactions-test-key' : undefined;
+  const credential = (name: string) => name === interactionsModel.apiKeyEnv ? 'interactions-test-key' : undefined;
   const restart = () => new PiBrain(cfg, store, tools, undefined, undefined, undefined, credential);
   const declared = (request: typeof requests[number], name: string) => request.body.tools.find((tool: any) => tool.name === name);
   try {
@@ -84,7 +84,7 @@ test('a deferred tool is asked for, declared in place without changing the reque
       assert.equal(request.path, '/gateway/v1beta/interactions');
       assert.equal(request.key, 'interactions-test-key');
       assert.equal(request.authorization, undefined);
-      assert.deepEqual([request.body.model, request.body.store, request.body.stream], ['gemini-4-hydrogen', false, true]);
+      assert.deepEqual([request.body.model, request.body.store, request.body.stream], ['gemini-4-pro', false, true]);
       assert.deepEqual(request.body.generation_config, { thinking_level: 'medium', thinking_summaries: 'auto', max_output_tokens: 8192 });
       // The tool that loads the others is the API's client-side tool search; the deferred ones are listed in the instructions and not declared.
       assert.deepEqual([declared(request, 'find_tools').type, declared(request, 'find_tools').execution], ['tool_search', 'client']);
@@ -139,7 +139,7 @@ test('a deferred tool is asked for, declared in place without changing the reque
   }
 });
 
-const model = resolveModel(hydrogen);
+const model = resolveModel(interactionsModel);
 const tool = (name: string, description: string): Tool => ({ name, description, parameters: Type.Object({ id: Type.String() }) });
 const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const own = (content: AssistantMessage['content'], timestamp: number, stopReason: AssistantMessage['stopReason'] = 'toolUse'): AssistantMessage => ({ role: 'assistant', api: model.api, provider: model.provider, model: model.id, usage, stopReason, timestamp, content });
@@ -255,7 +255,7 @@ test('tools wait to be asked for only under a model that can take them mid-conve
     assert.deepEqual(names(plain.declared()), names(plain.current()));
     assert.match(plain.current().find(item => item.name === 'find_tools')!.description, /Every tool is already callable/);
 
-    cfg.model = hydrogen;
+    cfg.model = interactionsModel;
     const tools = createTools(cfg, store, { execute: async () => ({}) }, thoughtContext);
     const waiting = names(tools.deferred());
     assert.ok(tools.loading.enabled && waiting.length > 150 && waiting.every(name => name.startsWith('qq_main__')));
@@ -324,7 +324,7 @@ test('Pi\'s transports declare a loaded tool in place for Anthropic and OpenAI R
   assert.equal(addsToolsInPlace(model), true);
 
   const geminiCfg = config();
-  geminiCfg.model = { ...base, id: 'gemini-4-hydrogen', api: 'google-generative-ai' };
+  geminiCfg.model = { ...base, id: 'gemini-4-pro', api: 'google-generative-ai' };
   const store = new Store(':memory:');
   try {
     const tools = createTools(geminiCfg, store, { execute: async () => ({}) }, () => ({ generation: 0, sources: new Set<string>(), triggers: new Set<string>(), lifeOnly: false }));

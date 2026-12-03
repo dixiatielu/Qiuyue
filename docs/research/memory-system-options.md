@@ -24,25 +24,21 @@ These are migration acceptance criteria, not capabilities exclusive to a particu
 
 ### Implementation and limitations at the review date
 
-The reviewed workspace implemented the following:
+The reviewed workspace implemented the following (relative links point to the corresponding modules in the current layout):
 
-- `writeMemory` checks that sources exist and remain valid, inherits group context and fictional status from them, and recursively checks habits and impressions for external evidence. `supersedes` preserves version history and removes old versions and understandings dependent on them from everyday use. Checking that a source exists does not verify its truth; distinguishing statements from inferences still depends on the Agent's judgment. [Store implementation](../../src/store.ts#L275)
-- Spontaneous recall compares message vectors with memory-line vectors and filters by a threshold and count limit. Messages are embedded asynchronously on arrival so waiting for the endpoint does not block thinking. Deliberate `recall` combines lexical and semantic results using RRF and retains lexical results when embedding fails. [Recall implementation](../../src/recall.ts#L116)
-- Habits, practices, and impressions are supplied directly according to scope and the people present. Commitments, current activities, and continuing pursuits are also supplied directly rather than relying on a chance retrieval hit. Once memory enters the working context, incremental updates avoid repeated injection. [Runtime memory](../../src/brain.ts#L342), [ADR-0017](../adr/0017-tell-the-working-context-each-thing-once.md)
-- Explicit forgetting follows source and derivation relationships to clear records, associated state, and working contexts. Memory deletion also clears vector and full-text indexes. Ordinary retention cleanup preserves pending events and evidence that is still referenced. [Forgetting](../../src/store.ts#L457), [Retention](../../src/store.ts#L493)
+- `writeMemory` checks that sources exist and remain valid, inherits group context and fictional status from them, and recursively checks habits and impressions for external evidence. `supersedes` preserves version history and removes old versions and understandings dependent on them from everyday use. Checking that a source exists does not verify its truth; distinguishing statements from inferences still depends on the Agent's judgment. [Memory store](../../src/store/memory.ts)
+- Spontaneous recall compares message vectors with memory-line vectors and filters by a threshold and count limit. Messages are embedded asynchronously on arrival so waiting for the endpoint does not block thinking. Deliberate `recall` combines lexical and semantic results using RRF and retains lexical results when embedding fails. [Recall implementation](../../src/recall.ts)
+- Habits, practices, and impressions are supplied directly according to scope and the people present. Commitments, current activities, and continuing pursuits are also supplied directly rather than relying on a chance retrieval hit. Once memory enters the working context, incremental updates avoid repeated injection. [Runtime memory](../../src/runtime-context.ts), [ADR-0017](../adr/0017-tell-the-working-context-each-thing-once.md)
+- Explicit forgetting follows source and derivation relationships to clear records, associated state, and working contexts. Memory deletion also clears vector and full-text indexes. Ordinary retention cleanup preserves pending events and evidence that is still referenced. [Forgetting](../../src/store/memory.ts), [Retention](../../src/store.ts)
 
-These mechanisms do not establish that memory quality in real group chats is satisfactory. The confirmed limitations and questions to measure were:
+These mechanisms do not establish that memory quality in real group chats is satisfactory. The confirmed limitations and questions to measure at the review date were:
 
-- Lexical queries split on runs of letters and numbers, so continuous Chinese text often becomes one long query term. FTS5 uses trigrams and does not rank lexical candidates with `bm25()`. Two-character terms can still match through the `instr()` substring branch; saying that two-character Chinese cannot be retrieved would be inaccurate. Real queries are needed to compare improvements in Chinese segmentation, exact entities, and ranking. [Lexical search](../../src/store.ts#L392)
-- Semantic retrieval scans vectors in memory. Memories are indexed by line, with at most 40 eligible lines and 1,000 characters per line. Content beyond those limits may not enter the semantic index. Whether to replace the full scan should depend on measurements of actual scale, latency, and memory use. [Chunking](../../src/recall.ts#L31), [Vector comparison](../../src/recall.ts#L152)
-- Ordinary long-term memories have creation times, sources, and replacement chains, but no structured fact-validity interval independent of write time. Natural language can describe past changes; Graphiti's temporal model may add clear value when complex relationships must be queried at a specific point in time. [Memory type](../../src/domain.ts#L19)
-- Spontaneous recall returns nothing when a message has not yet been embedded or the endpoint is unavailable; it does not fall back to group matching. Habits and impressions are still supplied directly. This is a latency/relevance tradeoff whose missed-recall cost needs to be recorded. [Spontaneous recall](../../src/recall.ts#L116), [ADR-0009](../adr/0009-embedded-pi-with-local-state-and-cli.md)
+- Lexical queries originally split on runs of letters and numbers, so continuous Chinese text became one long query term (`Intl.Segmenter` Chinese word segmentation was added subsequently in [src/store/memory.ts](../../src/store/memory.ts)). FTS5 uses trigrams and does not rank lexical candidates with `bm25()`. Two-character terms still matched through the `instr()` substring branch.
+- Semantic retrieval scans vectors in memory. Memories are indexed by line, with at most 40 eligible lines and 1,000 characters per line. Content beyond those limits may not enter the semantic index. Whether to replace the full scan should depend on measurements of actual scale, latency, and memory use. [Chunking and vector comparison](../../src/recall.ts)
+- Ordinary long-term memories have creation times, sources, and replacement chains, but no structured fact-validity interval independent of write time. Natural language can describe past changes; Graphiti's temporal model may add clear value when complex relationships must be queried at a specific point in time. [Memory type](../../src/domain.ts)
+- Spontaneous recall returns nothing when a message has not yet been embedded or the endpoint is unavailable; it does not fall back to group matching. Habits and impressions are still supplied directly. This is a latency/relevance tradeoff whose missed-recall cost needs to be recorded. [Spontaneous recall](../../src/recall.ts), [ADR-0009](../adr/0009-embedded-pi-with-local-state-and-cli.md)
 
-The research record of 2026-11-02 reports running `node --import tsx --test --test-reporter=spec test/store.test.ts test/recall.test.ts test/development.test.ts`, with 37/37 tests passing at that time. This is a historical result, not a claim about the current test count or status. Those tests cover protocol behavior; they do not establish memory completeness, correctness of understanding, or appropriate recall timing. Retrieval tests use synthetic vectors, so they are neither an evaluation of Chinese embedding quality nor a comparison with external products.
-
-The original Chinese test data is represented here with JavaScript Unicode escapes. A separate experiment wrote the long-term understanding `\u5c0f\u660e\u8bf4\u6700\u8fd1\u559c\u6b22\u4e4c\u9f99\u8336` ("Xiaoming says he has recently liked oolong tea") to an in-memory database, with subject identifiers `['7', '\u5c0f\u660e']` (numeric ID and the name Xiaoming). `Store.search('\u559c\u6b22')` ("like") and `Store.search('\u5c0f\u660e \u4e4c\u9f99\u8336')` ("Xiaoming oolong tea") each returned one result; `Store.search('\u5c0f\u660e\u6700\u8fd1\u559c\u6b22\u4ec0\u4e48\u8336')` ("What tea has Xiaoming liked recently?") returned none. This verifies that short Chinese substring matching still works and that full-sentence lexical queries have a segmentation gap. The semantic branch may fill that gap, so this alone does not establish a failure of the complete retrieval path. The experiment neither read nor modified a production database.
-
-The synthetic example can be reproduced from the repository root. All people, messages, and identifiers below are test data, and only an in-memory database is used. Chinese test strings use JavaScript Unicode escapes, which preserve the original characters at runtime because their segmentation is the behavior under test.
+At the 2026-11-02 snapshot (prior to `Intl.Segmenter` query tokenization), a synthetic in-memory experiment stored a Chinese understanding meaning *"Xiaoming says he has recently liked oolong tea"* with subject identifiers for numeric ID `'7'` and *Xiaoming*: short keyword queries (*"like"* and *"Xiaoming oolong tea"*) matched, whereas an unsegmented full-sentence lexical query (*"What tea has Xiaoming liked recently?"*) returned zero rows without semantic fusion. Using canonical event sources on the current store (where `Intl.Segmenter` now also segments the full-sentence query):
 
 ```sh
 node --import tsx --input-type=module <<'JS'
@@ -51,11 +47,31 @@ const store = new Store(':memory:');
 try {
   const text = '\u5c0f\u660e\u8bf4\u6700\u8fd1\u559c\u6b22\u4e4c\u9f99\u8336';
   const source = store.receive({
-    key: 'synthetic:tea', kind: 'message', at: 1, actorId: 7, groupId: 100,
-    text, payload: { message: [{ type: 'text', data: { text } }] },
+    key: 'synthetic:tea',
+    kind: 'message',
+    at: 1,
+    source: {
+      platform: 'qq',
+      accountId: '10001',
+      instance: 'qq_main',
+      conversation: 'qq:10001:group:100',
+      conversationType: 'group',
+      actor: 'qq:user:7',
+      own: false,
+      addressed: false,
+      attention: 'normal',
+    },
+    text,
+    payload: { message: [{ type: 'text', data: { text } }] },
   });
-  store.writeMemory({ kind: 'understanding', title: 'Tea preference', content: text,
-    importance: 5, subjects: ['7', '\u5c0f\u660e'], sources: [source.id] }, false);
+  store.writeMemory({
+    kind: 'understanding',
+    title: 'Tea preference',
+    content: text,
+    importance: 5,
+    subjects: ['qq:user:7', '\u5c0f\u660e'],
+    sources: [source.id],
+  }, false);
   for (const query of ['\u559c\u6b22', '\u5c0f\u660e \u4e4c\u9f99\u8336', '\u5c0f\u660e\u6700\u8fd1\u559c\u6b22\u4ec0\u4e48\u8336']) {
     console.log(query, store.search(query).length);
   }

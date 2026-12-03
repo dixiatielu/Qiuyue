@@ -41,8 +41,8 @@ npm run dev -- models openai
 
 Replace `openai` with your provider when listing models, then edit:
 
-- **`config.json`:** Set `apps.qq_main.settings.url`, the logged-in QQ account as a decimal string in `apps.qq_main.accountId`, and `model.provider` / `model.id`. Set `personaFile` to `persona.md`. `apps.qq_main.settings.groups` selects groups for history recovery; it can be empty and does not restrict live events. (Enable `apps.telegram_main` or `apps.discord_main` instead if using Telegram or Discord.)
-- **`persona.md`:** Describe the identity, personality, and initial preferences you want the digital life to have.
+- **`config.json`:** Set `apps.qq_main.settings.url`, the logged-in QQ account as a decimal string in `apps.qq_main.accountId`, and `model.provider` / `model.id`. Set `personaFile` to `persona.md`. `apps.qq_main.settings.groups` selects groups for history recovery; it can be empty and does not restrict live events. (Enable `apps.telegram_main` or `apps.discord_main` instead if using Telegram or Discord.) `uiLanguage` defaults to `"en"` (set `"zh"` for a Chinese management interface).
+- **`persona.md`:** Describe the identity, personality, and initial preferences you want the digital life to have (see [`persona.example.en.md`](persona.example.en.md) for an English template or [`persona.example.md`](persona.example.md) for Chinese).
 - **`credentials.json`:** Fill in the values under `credentials`, keeping `version` and `changes`: `MODEL_API_KEY`, `SNOWLUMA_TOKEN` (or `TELEGRAM_BOT_TOKEN` / `DISCORD_BOT_TOKEN` for Telegram / Discord), `DEEPSEEK_API_KEY` for web search, and optionally `WEBUI_TOKEN` for management-page login. External environment variables take precedence; `.env` files are not read.
 
 > The example allows all SnowLuma APIs and sets no limits on model calls or actions. Adjust `apps.qq_main.tools` and `limits` before starting. Autonomous life is off by default.

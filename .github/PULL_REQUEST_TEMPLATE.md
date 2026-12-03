@@ -10,7 +10,7 @@
 
 ## Impact
 
-<!-- Describe effects on configuration, data migrations, plugin compatibility, or architecture decisions. Remove this section if it does not apply. -->
+<!-- Describe effects on configuration, data migrations, app compatibility, or architecture decisions. Remove this section if it does not apply. -->
 
 ## Checklist
 

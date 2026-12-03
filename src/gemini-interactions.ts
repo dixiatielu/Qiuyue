@@ -9,9 +9,8 @@ import { isMedia, mediaModality, type ContentBlock, type MediaContent } from './
  * through a conversation without replacing the request's tool list, and so the cached prefix (ADR-0023).
  *
  * Requests are stateless (`store: false`): the working context is the program's own, and it compacts, rolls back
- * and restores it. So each request replays the steps the API returned. Measured against gemini-4-hydrogen on
- * 2026-11-23: within the current turn the steps must come back exactly, thought signatures included, or the
- * request is refused; in earlier turns a call may stand without them.
+ * and restores it. So each request replays the steps the API returned: within the current turn the steps must come
+ * back exactly, thought signatures included, or the request is refused; in earlier turns a call may stand without them.
  */
 export const GEMINI_INTERACTIONS = 'google-interactions';
 
@@ -252,7 +251,7 @@ export const stream = (model: Model<Api>, context: TranscriptContext, options: I
 
 export const streamSimple = (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions & Pick<InteractionsOptions, 'toolLoader'>): AssistantMessageEventStream => {
   if (!options?.apiKey) throw new Error(`No API key for provider: ${model.provider}`);
-  // These models cannot turn thinking off. Low is the least every one of them accepts: gemini-4-hydrogen refuses minimal, and left unset it thinks about as much as at high.
+  // Reasoning-only Gemini 3+/4+ models cannot turn thinking off; low is the minimum level accepted across all of them (some reject minimal, and unset defaults near high).
   const level = options.reasoning ? clampThinkingLevel(model, options.reasoning) : 'off';
   return stream(model, context, { ...options, maxTokens: options.maxTokens ?? model.maxTokens, thinkingLevel: level === 'off' ? 'low' : level === 'max' ? 'xhigh' : level });
 };

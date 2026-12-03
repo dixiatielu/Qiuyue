@@ -2,8 +2,8 @@
   "id": "bilibili",
   "apiVersion": 3,
   "version": "1.0.0",
-  "name": "B 站",
-  "description": "搜索、查看已关注 UP 主的视频动态并阅读视频简介、可用字幕和评论，还能亲自观看视频（长视频分段看），保留续读进度；使用已登录账号原生点赞／取消点赞、收藏／取消收藏，并支持以 QQ 小程序卡片形式转发视频到聊天。",
+  "name": "Bilibili",
+  "description": "Search videos, check followed creators' video feeds, read descriptions, available subtitles, and comments, watch videos in segments with saved offsets, like/favorite on a logged-in account, and share videos to QQ chats as mini-app cards.",
   "category": "social",
   "catalogFile": "catalog.json",
   "defaultEnabled": false,
@@ -33,39 +33,39 @@
         "type": "integer",
         "minimum": 1000,
         "maximum": 120000,
-        "title": "请求超时（毫秒）"
+        "title": "Request timeout (ms)"
       },
       "requestGapMs": {
         "type": "integer",
         "minimum": 500,
         "maximum": 60000,
-        "title": "请求间隔（毫秒）"
+        "title": "Minimum request gap (ms)"
       },
       "requestsPerDay": {
         "type": "integer",
         "minimum": 1,
         "maximum": 2000,
-        "title": "每日请求上限（UTC）"
+        "title": "Daily request cap (UTC)"
       },
       "cooldownMs": {
         "type": "integer",
         "minimum": 60000,
         "maximum": 86400000,
-        "title": "平台限流后的冷却时间（毫秒）"
+        "title": "Rate-limit cooldown (ms)"
       },
       "cookieEnv": {
         "type": "string",
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
         "credential": true,
-        "title": "B 站 Cookie 凭据名称（可选回退）",
-        "description": "优先使用实例顶层 tokenEnv；未登录可尝试公开内容，字幕与账号交互接口要求登录 Cookie。"
+        "title": "Bilibili cookie credential name (optional fallback)",
+        "description": "Top-level tokenEnv takes precedence; public videos work anonymously, while subtitles, following feeds, likes, and favorites require a login cookie."
       },
       "favoriteFolderId": {
         "type": "integer",
         "minimum": 0,
         "maximum": 9007199254740991,
-        "title": "B 站收藏夹 ID",
-        "description": "0 表示唯一名为“默认收藏夹”的收藏夹；也可指定自己账号的收藏夹 ID。keep 只修改这个收藏夹，不影响其他收藏夹。原生收藏需要有效登录 Cookie。"
+        "title": "Bilibili favorite folder ID",
+        "description": "0 selects the unique folder named \"默认收藏夹\"; otherwise set a specific folder ID on your account. keep modifies only this folder."
       }
     },
     "required": [

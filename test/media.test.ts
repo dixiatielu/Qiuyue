@@ -18,7 +18,7 @@ const BYTES = Buffer.from('qiuyue-media-fixture-bytes-that-must-never-reach-a-di
 const voice: MediaContent = { type: 'media', mimeType: 'audio/ogg', data: BYTES, seconds: 12 };
 const clip: MediaContent = { type: 'media', mimeType: 'video/mp4', data: BYTES, seconds: 20 };
 const paper: MediaContent = { type: 'media', mimeType: 'application/pdf', data: BYTES, pages: 3 };
-const custom = (overrides: Partial<ModelConfig> = {}): ModelConfig => ({ provider: 'gateway', id: 'gemini-4-hydrogen', apiKeyEnv: 'MODEL_API_KEY', api: 'google-generative-ai', baseUrl: 'https://gateway.example/v1beta', input: ['text', 'image', 'audio', 'video', 'pdf'], contextWindow: 1_000_000, maxTokens: 65_536, ...overrides });
+const custom = (overrides: Partial<ModelConfig> = {}): ModelConfig => ({ provider: 'gateway', id: 'gemini-4-pro', apiKeyEnv: 'MODEL_API_KEY', api: 'google-generative-ai', baseUrl: 'https://gateway.example/v1beta', input: ['text', 'image', 'audio', 'video', 'pdf'], contextWindow: 1_000_000, maxTokens: 65_536, ...overrides });
 const gemini = () => {
   const model = builtinModels().getModels('google').find(candidate => candidate.api === 'google-generative-ai' && /^gemini-[3-9]/.test(candidate.id));
   assert.ok(model, 'the catalog lists a Gemini 3 or later model');

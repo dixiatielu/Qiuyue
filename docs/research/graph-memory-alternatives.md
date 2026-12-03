@@ -4,7 +4,7 @@ Reviewed: 2026-11-02. This investigation examined the authors' papers, official 
 
 ## Follow-up selection — 2026-11-05
 
-The user clarified that the immediate goal is a locally deployable graph engine for the previously discussed associative memory. **Start with Graphiti plus local Neo4j as a derived temporal relationship index; keep Hindsight as the main comparison candidate.** This is an architectural fit judgment, not a measured recall winner or an accepted implementation decision. The original investigation below remains a dated snapshot; this section records the new checks.
+For the immediate goal of a locally deployable graph engine for associative memory, **start with Graphiti plus local Neo4j as a derived temporal relationship index; keep Hindsight as the main comparison candidate.** This is an architectural fit judgment, not a measured recall winner or an accepted implementation decision. The original investigation below remains a dated snapshot; this section records the follow-up checks.
 
 ### Candidate order for this project
 
@@ -47,7 +47,7 @@ These are reasons to keep the graph rebuildable and gate returned evidence again
 
 Use the same synthetic or sanitized material for the current retrieval baseline and Graphiti. Cover cross-group identity and aliases, two-hop associations, historical validity, conflicting first-hand and third-party reports, fictional versus actual experience, deletion with multiple supporting sources, deletion during ingestion, and summary-rebuild failure. Check evidence, incorrect associations, stale results, p95 latency, model calls, and cost under the same context budget. Start with deliberate recall; spontaneous recall currently uses local precomputed vectors and must not acquire an unbounded remote wait.
 
-Only after these cases pass should a production recall path use the graph. Hindsight is the next comparison if Graphiti does not improve associative recall or its integration cost outweighs the gain. No services were deployed, no data was migrated, and no runtime code was changed during this follow-up. Documentation-only changes did not require rerunning application tests.
+Only after these cases pass should a production recall path use the graph. Hindsight is the next comparison if Graphiti does not improve associative recall or its integration cost outweighs the gain.
 
 ## Distinguishing graph mechanisms
 

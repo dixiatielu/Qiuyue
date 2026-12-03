@@ -36,7 +36,7 @@ body:
     id: impact
     attributes:
       label: Compatibility and design considerations
-      description: Describe any known effects on configuration, stored data, adapters, or plugins. Cite relevant ADRs if the proposal changes an existing decision. Leave blank if unknown.
+      description: Describe any known effects on configuration, stored data, or apps. Cite relevant ADRs if the proposal changes an existing decision. Leave blank if unknown.
   - type: textarea
     id: alternatives
     attributes:
