@@ -1,5 +1,5 @@
 import type { AgentMessage, StreamFn } from '@earendil-works/pi-agent-core';
-import { isContextOverflow, isRecoverableLength, normalizeContext, type AssistantMessage, type Message, type Model, type TextContent } from '@earendil-works/pi-ai';
+import { getCurrentSystemMessage, isContextOverflow, isRecoverableLength, normalizeContext, type AssistantMessage, type Message, type Model, type TextContent } from '@earendil-works/pi-ai';
 import type { Config } from './config.js';
 import type { CredentialReader } from './credentials.js';
 import { errorText } from './domain.js';
@@ -144,8 +144,10 @@ export class ContextCompactor {
     this.background = undefined;
     if (!this.matchesBackground(job, messages)) return messages;
     ensureCurrent(this.host.store, job.thought, job.controller.signal);
+    // Tools loaded within the replaced prefix stay declared: its system messages merge into one, as foreground compaction does.
+    const system = getCurrentSystemMessage(toModelMessages(messages.slice(0, job.prefix.length)))!;
     // Retained deltas may have lost their base. End with today's complete state, never the job's old snapshot.
-    const next = [messages[0]!, job.summary, ...messages.slice(job.prefix.length), runtimeMessage(runtimeUpdate(runtime)!)];
+    const next = [system, job.summary, ...messages.slice(job.prefix.length), runtimeMessage(runtimeUpdate(runtime)!)];
     const beforeTokens = estimatedContextTokens(messages); const afterTokens = estimatedContextTokens(next);
     if (afterTokens >= beforeTokens) return messages;
     this.host.meter.reset();
@@ -209,7 +211,8 @@ export class ContextCompactor {
     const { system, pinned, removed, kept } = compactionSplit(messages, Math.min(keepRecentTokens ?? config.compaction.keepRecentTokens, budget), budget, summaryLimit + 100, owner === 'review');
     if (!removed.length) throw new Error('No older exchanges can be safely compacted; reduce the latest input or increase the context budget.');
     const ids = store.archiveContext(removed, [...thought.sources]);
-    if (background) background.prefix = background.original.slice(0, 1 + removed.length).map(contextRecordId);
+    // `removed` skips system messages, such as a tool loaded mid-history; count the prefix by position so it ends on a whole exchange.
+    if (background) background.prefix = background.original.slice(0, messages.indexOf(removed.at(-1)!) + 1).map(contextRecordId);
     const { framing, references, reserve } = summaryEnvelope(ids);
     const outputLimit = summaryLimit - reserve;
     if (outputLimit < 64) throw new Error('The summary token limit is too small to retain the required source references.');

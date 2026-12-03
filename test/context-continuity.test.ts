@@ -503,6 +503,30 @@ test('idle consolidation compacts between runs and persists, so the next run doe
   } finally { f.store.close(); }
 });
 
+test('idle consolidation over a tool loaded mid-history replaces whole exchanges and keeps the loaded tool', async () => {
+  const f = await idleFixture();
+  try {
+    // A tool loaded on demand is declared by a system message in the middle of the history (ADR-0023).
+    // Summaries skip system messages; the replaced prefix must still end on a whole exchange.
+    const loaded = { name: 'loaded_mid_history', description: 'Loaded on demand', parameters: { type: 'object', properties: {} } };
+    const messages = f.brain.agent.state.messages;
+    const observation = messages.findIndex(message => message.role === 'observation');
+    messages.splice(observation + 1, 0, { role: 'system', content: '', toolsAdded: [loaded], timestamp: Date.now() } as Message);
+    f.faux.setResponses([answer('Idle handoff after a loaded tool')]);
+    await f.brain.consolidate();
+    const after = f.brain.agent.state.messages as Message[];
+    assert.ok(f.store.logs().some(log => log.kind === 'context_compacted'));
+    assert.match(JSON.stringify(after), /Idle handoff after a loaded tool/);
+    const calls = new Set(after.flatMap(message => message.role === 'assistant' ? message.content.flatMap(block => block.type === 'toolCall' ? [block.id] : []) : []));
+    for (const result of after.filter(message => message.role === 'toolResult')) assert.ok(calls.has(result.toolCallId), `orphaned result of ${result.toolName}`);
+    assert.ok(getCurrentTools(after).some(tool => tool.name === loaded.name));
+    event(f.store, 'After consolidation');
+    f.faux.setResponses([answer('Continue')]);
+    await f.brain.run(f.store.claim(20)!);
+    assert.ok(!f.store.logs(100).some(log => log.kind === 'thought_error'));
+  } finally { f.store.close(); }
+});
+
 test('background compaction preserves replies and runtime updates made while its snapshot is summarized', async () => {
   const f = await idleFixture(); const entered = deferred(); const release = deferred();
   let background: Promise<void> | undefined;
